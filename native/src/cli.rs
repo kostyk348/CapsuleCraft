@@ -44,6 +44,8 @@ pub struct Launch {
     pub window_size: Option<[f32; 2]>,
     /// Import an Obsidian vault into CapsuleCraft (.eml) and exit.
     pub import_obsidian: Option<PathBuf>,
+    /// Export the whole vault as a Markdown folder and exit.
+    pub export_markdown: Option<PathBuf>,
     /// Ingest a software project codebase into .capsule and exit.
     pub ingest_project: Option<PathBuf>,
     /// Verify knowledge graph integrity of a project's .capsule and exit.
@@ -125,6 +127,9 @@ pub fn parse(args: &[String]) -> Launch {
             }
             "--import-obsidian" => {
                 launch.import_obsidian = take_value(&mut index).map(PathBuf::from);
+            }
+            "export-markdown" | "--export-markdown" => {
+                launch.export_markdown = take_value(&mut index).map(PathBuf::from);
             }
             "--ingest" | "--ingest-project" => {
                 launch.ingest_project = take_value(&mut index).map(PathBuf::from);
@@ -284,6 +289,21 @@ mod tests {
 
         let flag = parse(&args(&["--import-obsidian=D:/notes2"]));
         assert_eq!(flag.import_obsidian, Some(PathBuf::from("D:/notes2")));
+    }
+
+    #[test]
+    fn parses_export_markdown_flags() {
+        let cmd = parse(&args(&[
+            "export-markdown",
+            "D:/md-out",
+            "--vault",
+            "D:/vault",
+        ]));
+        assert_eq!(cmd.export_markdown, Some(PathBuf::from("D:/md-out")));
+        assert_eq!(cmd.vault, Some(PathBuf::from("D:/vault")));
+
+        let flag = parse(&args(&["--export-markdown=D:/md-out2"]));
+        assert_eq!(flag.export_markdown, Some(PathBuf::from("D:/md-out2")));
     }
 
     #[test]
