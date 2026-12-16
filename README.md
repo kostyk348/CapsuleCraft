@@ -414,3 +414,7 @@ MIT — see [`LICENSE`](LICENSE).
 **CapsuleCraft** — your thoughts, stored as mail.
 
 </div>
+
+## 💬 Feedback wanted
+
+If CapsuleCraft holds your thinking, a star helps other local-first people find it. Bug reports and format-longevity ideas are welcome in issues.
