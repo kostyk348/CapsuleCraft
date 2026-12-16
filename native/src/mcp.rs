@@ -1287,6 +1287,7 @@ impl McpHandler {
                     "due": t.item.due,
                     "start": t.item.start,
                     "priority": t.item.priority(),
+                    "remind_days_before": t.item.remind_days_before,
                     "blocked_by": t.item.blocked_by,
                     "capsule_id": t.capsule_id,
                     "capsule_subject": t.capsule_subject,

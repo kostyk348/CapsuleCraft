@@ -77,13 +77,15 @@ to a single `native-appearance.json`.
 </details>
 
 <details>
-<summary><b>More views</b> — threads, raw MIME, mail preview</summary>
+<summary><b>More views</b> — reminders, Hobonichi templates, threads, raw MIME, mail preview</summary>
 
-| Threads | MIME inspector |
+| Due-date reminders | Hobonichi day page |
 |---|---|
-| ![Reply threads from In-Reply-To](screenshots/capsulecraft-native-threads.png) | ![Raw MIME inspector](screenshots/capsulecraft-native-mime.png) |
-| **Mail view** | |
-| ![A page as a real email](screenshots/capsulecraft-native-mail.png) | |
+| ![Reminder banner in Planning with overdue, today and upcoming tasks](screenshots/capsulecraft-native-reminders.png) | ![Hobonichi-style daily page with mood, one line, tasks and gratitude](screenshots/capsulecraft-native-hobonichi-day.png) |
+| **Hobonichi month tracker** | **Threads** |
+| ![Hobonichi-style monthly habit tracker grid](screenshots/capsulecraft-native-hobonichi-month.png) | ![Reply threads from In-Reply-To](screenshots/capsulecraft-native-threads.png) |
+| **MIME inspector** | **Mail view** |
+| ![Raw MIME inspector](screenshots/capsulecraft-native-mime.png) | ![A page as a real email](screenshots/capsulecraft-native-mail.png) |
 
 </details>
 
@@ -99,7 +101,14 @@ to a single `native-appearance.json`.
 - **Planning** — every task block across the vault aggregated into Agenda,
   Kanban, Gantt (with dependency arrows and cycle protection) and a two-pane
   calendar: click any plan to open its page — row, chip or Gantt bar — and
-  drag a calendar chip onto another day to reschedule it. RFC 5545 ICS export.
+  drag a calendar chip onto another day to reschedule it. Due-date reminders
+  live inside the task's own `.eml` capsule (remind on the day, or 1/3/7 days
+  before, or never): a banner in Planning surfaces what is overdue, due today
+  or coming up, and the RFC 5545 ICS export carries a matching `VALARM`, so
+  your calendar reminds you too. No daemon, no database, no network.
+- **Hobonichi-style templates** — daily page (mood, one line, tasks,
+  gratitude), weekly review with real dates, monthly habit-tracker grid and a
+  year overview, all from the command palette and all plain `.eml` pages.
 - **Scale-proof relationship graph** — one canvas, three LOD levels: zoomed out it is a
   cluster map (one colored bubble per folder, folder-to-folder edges aggregated and weighted,
   labels on the largest clusters, click to fly in); when thousands of nodes crowd the
@@ -146,6 +155,9 @@ to a single `native-appearance.json`.
   no interpreter in a zero-dependency build.
 - **Import** — drop `.eml` files into the window (byte-for-byte), import from
   IMAP or migrate an existing Obsidian vault (`--import-obsidian`).
+- **Markdown export** — `export-markdown <folder> --vault <vault>` writes the
+  whole vault as a Markdown folder, preserving the folder structure, so
+  leaving is always one command. Your notes are never hostage.
 - **AI-agent ready** — expose the vault over [MCP](https://modelcontextprotocol.io)
   so Claude, Cursor or any MCP client can read and search your knowledge base.
   The built-in Co-Thinker argues with your theses offline instead.

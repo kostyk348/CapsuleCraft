@@ -197,6 +197,11 @@ fn render_block(block: &Value, out: &mut String) {
                     if let Some(due) = item.get("due").and_then(Value::as_str) {
                         meta.push(format!("due {due}"));
                     }
+                    if let Some(days) = item.get("remindDaysBefore").and_then(Value::as_i64) {
+                        if days >= 0 {
+                            meta.push(format!("remind {days}d before"));
+                        }
+                    }
                     if let Some(priority) = item.get("priority").and_then(Value::as_str) {
                         if !priority.is_empty() && priority != "normal" {
                             meta.push(priority.to_string());

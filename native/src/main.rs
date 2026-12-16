@@ -269,6 +269,72 @@ enum PageTemplate {
     Meeting,
     Todo,
     Journal,
+    HobonichiDay,
+    HobonichiWeek,
+    HobonichiMonth,
+    HobonichiYear,
+}
+
+
+fn tpl_heading(id: &str, level: u8, text: String) -> serde_json::Value {
+    json!({"id": id, "type": "heading", "data": {"level": level, "text": text}})
+}
+fn tpl_para(id: &str, text: String) -> serde_json::Value {
+    json!({"id": id, "type": "paragraph", "data": {"text": text}})
+}
+fn hobonichi_day(locale: Locale, date: &str) -> (String, Vec<serde_json::Value>) {
+    (
+        date.to_string(),
+        vec![
+            tpl_heading("tpl_h1", 1, date.to_string()),
+            tpl_heading("tpl_mood", 2, t(locale, Key::TemplateMood).to_string()),
+            tpl_para("tpl_mood_p", "○ ○ ○ ○ ○".to_string()),
+            tpl_heading("tpl_line", 2, t(locale, Key::TemplateOneLine).to_string()),
+            tpl_para("tpl_line_p", String::new()),
+            json!({"id": "tpl_todo", "type": "todo_list", "data": {"title": t(locale, Key::TemplateTodoTitle), "items": []}}),
+            tpl_heading("tpl_grat", 2, t(locale, Key::TemplateGratitude).to_string()),
+            tpl_para("tpl_grat_p", String::new()),
+        ],
+    )
+}
+fn hobonichi_week(locale: Locale) -> (String, Vec<serde_json::Value>) {
+    use chrono::Datelike;
+    let today = chrono::Local::now().date_naive();
+    let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+    let mut blocks = vec![tpl_heading("tpl_h1", 1, format!("{} {}", t(locale, Key::TemplateHobonichiWeek), monday.format("%Y-%m-%d")))];
+    for i in 0..7 {
+        let day = monday + chrono::Duration::days(i);
+        blocks.push(tpl_heading(&format!("tpl_d{i}"), 2, day.format("%a %Y-%m-%d").to_string()));
+        blocks.push(tpl_para(&format!("tpl_dp{i}"), String::new()));
+    }
+    blocks.push(tpl_heading("tpl_review", 2, t(locale, Key::TemplateWeekReview).to_string()));
+    blocks.push(tpl_para("tpl_review_p", String::new()));
+    (format!("{} {}", t(locale, Key::TemplateHobonichiWeek), monday.format("%Y-%m-%d")), blocks)
+}
+fn hobonichi_month(locale: Locale) -> (String, Vec<serde_json::Value>) {
+    use chrono::Datelike;
+    let today = chrono::Local::now().date_naive();
+    let days = if today.month() == 12 { 31 } else { (chrono::NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1).unwrap() - chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap()).num_days() };
+    let header: String = (1..=days).map(|d| format!("{d:>3}")).collect();
+    let row = |name: &str| format!("{name:<12}{}", "  ·".repeat(days as usize));
+    let grid = format!("{:<12}{}\n{}\n{}\n{}", t(locale, Key::TemplateHabits), header, row(""), row(""), row(""));
+    (
+        today.format("%Y-%m").to_string(),
+        vec![
+            tpl_heading("tpl_h1", 1, format!("{} {}", t(locale, Key::TemplateHobonichiMonth), today.format("%Y-%m"))),
+            tpl_para("tpl_grid", grid),
+        ],
+    )
+}
+fn hobonichi_year(locale: Locale) -> (String, Vec<serde_json::Value>) {
+    use chrono::Datelike;
+    let year = chrono::Local::now().year();
+    let mut blocks = vec![tpl_heading("tpl_h1", 1, format!("{} {year}", t(locale, Key::TemplateYearGrid)))];
+    for m in 1..=12 {
+        blocks.push(tpl_heading(&format!("tpl_m{m}"), 2, format!("{year}-{m:02}")));
+        blocks.push(tpl_para(&format!("tpl_mp{m}"), String::new()));
+    }
+    (format!("{} {year}", t(locale, Key::TemplateYearGrid)), blocks)
 }
 
 struct NativeApp {
@@ -1530,6 +1596,10 @@ impl NativeApp {
                             json!({"id": "tpl_p1", "type": "paragraph", "data": {"text": ""}}),
                         ],
                     ),
+                    PageTemplate::HobonichiDay => hobonichi_day(self.locale, &date),
+                    PageTemplate::HobonichiWeek => hobonichi_week(self.locale),
+                    PageTemplate::HobonichiMonth => hobonichi_month(self.locale),
+                    PageTemplate::HobonichiYear => hobonichi_year(self.locale),
                 };
                 let Some(capsule) = self.vault.capsules.get_mut(index) else {
                     return;
@@ -3772,6 +3842,10 @@ impl NativeApp {
             PaletteCommand::NewMeetingNote => self.new_page_from_template(PageTemplate::Meeting),
             PaletteCommand::NewTodoList => self.new_page_from_template(PageTemplate::Todo),
             PaletteCommand::NewJournalPage => self.new_page_from_template(PageTemplate::Journal),
+            PaletteCommand::NewHobonichiDay => self.new_page_from_template(PageTemplate::HobonichiDay),
+            PaletteCommand::NewHobonichiWeek => self.new_page_from_template(PageTemplate::HobonichiWeek),
+            PaletteCommand::NewHobonichiMonth => self.new_page_from_template(PageTemplate::HobonichiMonth),
+            PaletteCommand::NewHobonichiYear => self.new_page_from_template(PageTemplate::HobonichiYear),
             PaletteCommand::CopyVaultPath => self.copy_vault_path(ctx),
             PaletteCommand::RevealVaultFolder => self.reveal_vault_folder(),
             PaletteCommand::TogglePin => self.toggle_pin_selected(),
@@ -4028,6 +4102,16 @@ impl NativeApp {
 #[cfg(test)]
 mod app_tests {
     use super::*;
+
+    #[test]
+    fn hobonichi_templates_have_expected_blocks() {
+        let (subject, blocks) = hobonichi_day(Locale::En, "2026-12-16");
+        assert_eq!(subject, "2026-12-16");
+        assert_eq!(blocks.len(), 8);
+        assert_eq!(hobonichi_week(Locale::Ru).1.len(), 17);
+        assert_eq!(hobonichi_month(Locale::En).1.len(), 2);
+        assert_eq!(hobonichi_year(Locale::En).1.len(), 25);
+    }
 
     fn test_app() -> (NativeApp, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(

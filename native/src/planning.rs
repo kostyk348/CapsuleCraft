@@ -22,6 +22,10 @@ pub struct TodoItem {
     pub blocked_by: Vec<String>,
     pub due: Option<String>,
     pub priority: Option<String>,
+    /// Days before `due` to surface a reminder. `None` means the default
+    /// (one day before); `-1` disables reminders for this task. Stored in
+    /// the capsule itself, so the reminder travels with the .eml file.
+    pub remind_days_before: Option<i64>,
 }
 
 impl TodoItem {
@@ -44,6 +48,25 @@ impl TodoItem {
 
     pub fn priority(&self) -> &str {
         self.priority.as_deref().unwrap_or("normal")
+    }
+
+    /// Effective reminder lead time in days, or `None` when disabled.
+    pub fn remind_lead_days(&self) -> Option<i64> {
+        match self.remind_days_before {
+            Some(days) if days < 0 => None,
+            Some(days) => Some(days.min(365)),
+            None => Some(1),
+        }
+    }
+
+    /// First day the reminder should be visible, if the task is open and dated.
+    pub fn reminder_day(&self) -> Option<String> {
+        if self.is_done() {
+            return None;
+        }
+        let due = self.due.as_deref().filter(|d| is_date_key(d))?;
+        let lead = self.remind_lead_days()?;
+        Some(add_days(due, -lead))
     }
 
     /// First day of the task: explicit start, otherwise the due day.
@@ -74,6 +97,9 @@ impl TodoItem {
         }
         if let Some(priority) = &self.priority {
             value["priority"] = json!(priority);
+        }
+        if let Some(days) = self.remind_days_before {
+            value["remindDaysBefore"] = json!(days);
         }
         value
     }
@@ -115,6 +141,10 @@ impl TodoItem {
                 .get("priority")
                 .and_then(Value::as_str)
                 .map(str::to_string),
+            remind_days_before: value
+                .get("remindDaysBefore")
+                .and_then(Value::as_i64)
+                .map(|days| days.clamp(-1, 365)),
         })
     }
 }
@@ -600,6 +630,40 @@ pub fn tasks_on_day(tasks: &[PlannedTask], day: &str, include_done: bool) -> Vec
     sort_tasks(&matching)
 }
 
+#[derive(Clone, Debug)]
+pub struct Reminder {
+    pub task: PlannedTask,
+    pub reminder_day: String,
+    /// Negative when overdue, zero when due today.
+    pub days_until_due: i64,
+}
+
+/// Open dated tasks whose reminder window has started, most urgent first.
+/// Pure and local: no daemon, no network, no separate reminder database.
+pub fn due_reminders(tasks: &[PlannedTask], today: &str) -> Vec<Reminder> {
+    let mut reminders: Vec<Reminder> = tasks
+        .iter()
+        .filter_map(|task| {
+            let reminder_day = task.item.reminder_day()?;
+            if reminder_day.as_str() > today {
+                return None;
+            }
+            let due = task.item.due.as_deref()?;
+            Some(Reminder {
+                task: task.clone(),
+                reminder_day,
+                days_until_due: days_between(today, due),
+            })
+        })
+        .collect();
+    reminders.sort_by(|a, b| {
+        a.days_until_due
+            .cmp(&b.days_until_due)
+            .then_with(|| compare_tasks(&a.task, &b.task))
+    });
+    reminders
+}
+
 // ── Gantt ────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -901,6 +965,19 @@ pub fn build_ics(
         if status == "done" {
             lines.push("PERCENT-COMPLETE:100".into());
         }
+        if status != "done" && task.item.due.as_deref().is_some_and(is_date_key) {
+            if let Some(lead) = task.item.remind_lead_days() {
+                lines.push("BEGIN:VALARM".into());
+                lines.push("ACTION:DISPLAY".into());
+                lines.push(format!("DESCRIPTION:{}", escape_ics_text(&summary)));
+                lines.push(if lead == 0 {
+                    "TRIGGER;RELATED=END:PT0S".into()
+                } else {
+                    format!("TRIGGER;RELATED=END:-P{lead}D")
+                });
+                lines.push("END:VALARM".into());
+            }
+        }
         lines.push("END:VTODO".into());
     }
 
@@ -934,7 +1011,31 @@ pub fn patch_item(block: &mut Value, item_id: &str, patch: &TodoItem) -> bool {
     };
     for item in items.iter_mut() {
         if item.get("id").and_then(Value::as_str) == Some(item_id) {
-            *item = patch.to_json();
+            // Merge instead of replace: unknown fields written by other
+            // tools must survive a CapsuleCraft edit (the .eml is the
+            // contract, not our current schema).
+            let patch_json = patch.to_json();
+            if let (Some(existing), Some(patch_map)) =
+                (item.as_object_mut(), patch_json.as_object())
+            {
+                for key in [
+                    "status",
+                    "start",
+                    "blockedBy",
+                    "due",
+                    "priority",
+                    "remindDaysBefore",
+                ] {
+                    if !patch_map.contains_key(key) {
+                        existing.remove(key);
+                    }
+                }
+                for (key, value) in patch_map {
+                    existing.insert(key.clone(), value.clone());
+                }
+            } else {
+                *item = patch_json;
+            }
             return true;
         }
     }
@@ -961,6 +1062,7 @@ mod tests {
                 blocked_by: vec![],
                 due: due.map(str::to_string),
                 priority: priority.map(str::to_string),
+                remind_days_before: None,
             },
         }
     }
@@ -1099,6 +1201,36 @@ mod tests {
     }
 
     #[test]
+    fn reminders_surface_by_lead_time_and_respect_opt_out() {
+        let today = "2026-10-23";
+        let mut tomorrow = task("a", "tomorrow", Some("2026-10-24"), None);
+        let mut later = task("b", "later", Some("2026-10-30"), None);
+        later.item.remind_days_before = Some(7);
+        let mut muted = task("c", "muted", Some(today), None);
+        muted.item.remind_days_before = Some(-1);
+        let mut done = task("d", "done", Some(today), None);
+        done.item.done = true;
+        let reminders = due_reminders(&[later, muted, done, tomorrow.clone()], today);
+        assert_eq!(reminders.len(), 2);
+        assert_eq!(reminders[0].task.item.id, "a");
+        assert_eq!(reminders[0].days_until_due, 1);
+        assert_eq!(reminders[1].task.item.id, "b");
+        tomorrow.item.remind_days_before = Some(0);
+        assert!(due_reminders(&[tomorrow], today).is_empty());
+    }
+
+    #[test]
+    fn reminder_round_trips_through_json_and_ics_valarm() {
+        let mut item = task("a", "pay", Some("2026-10-25"), None);
+        item.item.remind_days_before = Some(3);
+        let restored = TodoItem::from_json(&item.item.to_json()).unwrap();
+        assert_eq!(restored.remind_days_before, Some(3));
+        let ics = build_ics(&[item], &IcsOptions::default(), chrono::Utc::now());
+        assert!(ics.contains("BEGIN:VALARM"));
+        assert!(ics.contains("TRIGGER;RELATED=END:-P3D"));
+    }
+
+    #[test]
     fn patching_an_item_preserves_unknown_fields() {
         let mut block = json!({
             "id": "blk-1",
@@ -1116,5 +1248,6 @@ mod tests {
         assert_eq!(block["data"]["items"][0]["text"], "new");
         assert_eq!(block["data"]["items"][0]["due"], "2026-10-25");
         assert_eq!(block["data"]["unknown"]["keep"], true);
+        assert_eq!(block["data"]["items"][0]["custom"], 7);
     }
 }

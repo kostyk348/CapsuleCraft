@@ -444,6 +444,16 @@ strings! {
     TodayIs => ("сегодня", "today"),
     SpanDays => ("дн.", "d"),
     BlockedShort => ("зависит", "blocked"),
+    Reminders => ("Напоминания", "Reminders"),
+    Reminder => ("Напомнить", "Remind me"),
+    ReminderOff => ("Не напоминать", "No reminder"),
+    ReminderOnDue => ("В день срока", "On the due day"),
+    Reminder1Day => ("За 1 день", "1 day before"),
+    Reminder3Days => ("За 3 дня", "3 days before"),
+    Reminder7Days => ("За 7 дней", "7 days before"),
+    ReminderOverdue => ("просрочено на", "overdue by"),
+    ReminderDueToday => ("срок сегодня", "due today"),
+    ReminderDueIn => ("срок через", "due in"),
 
     // Graph / threads
     GraphTitle => ("Граф связей", "Relationship graph"),
@@ -852,6 +862,16 @@ strings! {
     TemplateMeetingFollowUp => ("Что дальше", "Follow-up"),
     TemplateTodoTitle => ("Задачи", "Tasks"),
     TemplateJournalDate => ("Дата", "Date"),
+    TemplateHobonichiDay => ("Hobonichi: страница дня", "Hobonichi: day page"),
+    TemplateHobonichiWeek => ("Hobonichi: недельный обзор", "Hobonichi: weekly review"),
+    TemplateHobonichiMonth => ("Hobonichi: трекер привычек на месяц", "Hobonichi: monthly habit tracker"),
+    TemplateHobonichiYear => ("Hobonichi: годовая сетка", "Hobonichi: year grid"),
+    TemplateMood => ("Настроение", "Mood"),
+    TemplateOneLine => ("Одна строка дня", "One line of the day"),
+    TemplateGratitude => ("Благодарность / заметка", "Gratitude / note"),
+    TemplateWeekReview => ("Итоги недели", "Week review"),
+    TemplateHabits => ("Привычки", "Habits"),
+    TemplateYearGrid => ("Год", "Year"),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {

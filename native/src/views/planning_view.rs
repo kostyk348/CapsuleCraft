@@ -131,11 +131,7 @@ pub fn draw(
             t(locale, Key::TasksOpen),
         )
     };
-    header(
-        ui,
-        t(locale, Key::PlanningTitle),
-        &subtitle,
-    );
+    header(ui, t(locale, Key::PlanningTitle), &subtitle);
 
     // Toolbar: mode segments, stats, ICS export.
     let (_, bar_rect) = super::toolbar(ui);
@@ -264,6 +260,7 @@ pub fn draw(
                 );
                 return;
             }
+            reminder_banner(ui, &all_tasks, &today, locale, &mut action);
             match state.mode {
                 Mode::Agenda => agenda(
                     ui,
@@ -295,6 +292,63 @@ pub fn draw(
     let _ = selected;
     apply(vault, &edits, locale, &mut action);
     action
+}
+
+/// Local deadline reminders: open tasks whose reminder window has started.
+/// Clicking one opens its source page. No daemon or network is involved;
+/// the lead time lives in the task inside its .eml capsule.
+fn reminder_banner(
+    ui: &mut Ui,
+    all_tasks: &[PlannedTask],
+    today: &str,
+    locale: Locale,
+    action: &mut ViewAction,
+) {
+    let reminders = planning::due_reminders(all_tasks, today);
+    if reminders.is_empty() {
+        return;
+    }
+    section(
+        ui,
+        &format!("{} · {}", t(locale, Key::Reminders), reminders.len()),
+    );
+    for reminder in reminders.iter().take(5) {
+        let task = &reminder.task;
+        let when = if reminder.days_until_due < 0 {
+            format!(
+                "{} {} {}",
+                t(locale, Key::ReminderOverdue),
+                -reminder.days_until_due,
+                t(locale, Key::SpanDays)
+            )
+        } else if reminder.days_until_due == 0 {
+            t(locale, Key::ReminderDueToday).to_string()
+        } else {
+            format!(
+                "{} {} {}",
+                t(locale, Key::ReminderDueIn),
+                reminder.days_until_due,
+                t(locale, Key::SpanDays)
+            )
+        };
+        let label = format!(
+            "{} — {} · {}",
+            truncate_chars(&task.item.text, 64),
+            when,
+            truncate_chars(&task.capsule_subject, 32)
+        );
+        if text_button(
+            ui,
+            Some(Icon::Calendar),
+            &label,
+            reminder.days_until_due < 0,
+        )
+        .clicked()
+        {
+            action.select = capsule_index(action, &task.capsule_id);
+        }
+    }
+    ui.add_space(8.0);
 }
 
 fn collect(vault: &Vault) -> Vec<PlannedTask> {
@@ -963,6 +1017,21 @@ fn task_row(
             ] {
                 if menu_row(ui, None, label, None, item.priority() == id, true, false).clicked() {
                     item.priority = Some(id.to_string());
+                    touched = true;
+                }
+            }
+            menu_separator(ui);
+            menu_header(ui, t(locale, Key::Reminder));
+            for (days, label) in [
+                (-1, t(locale, Key::ReminderOff)),
+                (0, t(locale, Key::ReminderOnDue)),
+                (1, t(locale, Key::Reminder1Day)),
+                (3, t(locale, Key::Reminder3Days)),
+                (7, t(locale, Key::Reminder7Days)),
+            ] {
+                let current = item.remind_days_before.unwrap_or(1);
+                if menu_row(ui, None, label, None, current == days, true, false).clicked() {
+                    item.remind_days_before = Some(days);
                     touched = true;
                 }
             }
