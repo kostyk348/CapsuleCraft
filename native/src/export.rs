@@ -5,6 +5,10 @@
 //! message without dragging the block model along. Unknown block types are
 //! preserved as HTML comments instead of being dropped.
 
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
 use serde_json::Value;
 
 use crate::mime::{block_type, Capsule};
@@ -49,6 +53,99 @@ pub fn page_markdown(capsule: &Capsule) -> String {
         out.pop();
     }
     out
+}
+
+/// Outcome of exporting a whole vault to a Markdown folder.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct MarkdownExportSummary {
+    pub exported_pages: usize,
+    pub errors: Vec<String>,
+}
+
+/// Export every capsule as a `.md` file under `out_dir`, preserving the
+/// vault's relative folder structure (`notes/a.eml` → `notes/a.md`).
+///
+/// This is the exit door that mirrors the Obsidian importer: a vault can
+/// leave CapsuleCraft as a plain Markdown folder (Obsidian, git, grep)
+/// without opening the GUI. Attachments stay listed in each page, as in
+/// the single-page export; the `.eml` files remain the full-fidelity copy.
+/// Existing files are overwritten, but two capsules never overwrite each
+/// other — name collisions get a `-2`, `-3`, … suffix.
+pub fn export_vault_markdown(
+    capsules: &[Capsule],
+    out_dir: &Path,
+) -> Result<MarkdownExportSummary, String> {
+    fs::create_dir_all(out_dir)
+        .map_err(|err| format!("Cannot create export folder {}: {err}", out_dir.display()))?;
+
+    let mut summary = MarkdownExportSummary::default();
+    let mut used: HashSet<String> = HashSet::new();
+
+    for (index, capsule) in capsules.iter().enumerate() {
+        let relative = markdown_relative_path(capsule, index, &mut used);
+        let destination = out_dir.join(&relative);
+        let write = (|| -> Result<(), String> {
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|err| format!("Cannot create {}: {err}", parent.display()))?;
+            }
+            let mut markdown = page_markdown(capsule);
+            if !markdown.ends_with('\n') {
+                markdown.push('\n');
+            }
+            fs::write(&destination, markdown)
+                .map_err(|err| format!("Cannot write {}: {err}", destination.display()))
+        })();
+        match write {
+            Ok(()) => summary.exported_pages += 1,
+            Err(err) => summary.errors.push(err),
+        }
+    }
+
+    Ok(summary)
+}
+
+/// Map a capsule's vault-relative `.eml` name to a safe `.md` path.
+/// Path traversal and absolute components are dropped, never followed.
+fn markdown_relative_path(capsule: &Capsule, index: usize, used: &mut HashSet<String>) -> PathBuf {
+    let mut parts: Vec<String> = capsule
+        .file_name
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty() && *part != "." && *part != "..")
+        .map(str::to_string)
+        .collect();
+
+    let stem = match parts.pop() {
+        Some(name) => name
+            .strip_suffix(".eml")
+            .or_else(|| name.strip_suffix(".EML"))
+            .unwrap_or(&name)
+            .to_string(),
+        None => format!("untitled-{}", index + 1),
+    };
+    let stem = if stem.trim().is_empty() {
+        format!("untitled-{}", index + 1)
+    } else {
+        stem
+    };
+
+    let mut candidate = PathBuf::new();
+    for part in &parts {
+        candidate.push(part);
+    }
+    candidate.push(format!("{stem}.md"));
+
+    let mut counter = 2;
+    while !used.insert(candidate.to_string_lossy().to_lowercase()) {
+        let mut deduped = PathBuf::new();
+        for part in &parts {
+            deduped.push(part);
+        }
+        deduped.push(format!("{stem}-{counter}.md"));
+        candidate = deduped;
+        counter += 1;
+    }
+    candidate
 }
 
 fn render_block(block: &Value, out: &mut String) {
@@ -267,5 +364,41 @@ mod tests {
         let markdown = page_markdown(&capsule);
         assert!(markdown.contains("## Attachments"));
         assert!(markdown.contains("`data.csv` — text/csv · 7 bytes"));
+    }
+
+    #[test]
+    fn vault_export_preserves_folders_and_dedupes_names() {
+        let out = std::env::temp_dir().join(format!(
+            "capsulecraft-md-export-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&out);
+
+        let mut nested = capsule(vec![]);
+        nested.file_name = "notes/deep/idea.eml".into();
+        let mut first = capsule(vec![]);
+        first.file_name = "same.eml".into();
+        let mut second = capsule(vec![]);
+        second.file_name = "same.EML".into();
+        second.subject = "Second".into();
+
+        let summary = export_vault_markdown(&[nested, first, second], &out).expect("export ok");
+        assert_eq!(summary.exported_pages, 3);
+        assert!(summary.errors.is_empty());
+        assert!(out.join("notes/deep/idea.md").is_file());
+        assert!(out.join("same.md").is_file());
+        let deduped = fs::read_to_string(out.join("same-2.md")).expect("deduped file");
+        assert!(deduped.starts_with("# Second"));
+
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn vault_export_never_follows_path_traversal() {
+        let mut capsule = capsule(vec![]);
+        capsule.file_name = "../../etc/evil.eml".into();
+        let mut used = HashSet::new();
+        let relative = markdown_relative_path(&capsule, 0, &mut used);
+        assert_eq!(relative, PathBuf::from("etc/evil.md"));
     }
 }
