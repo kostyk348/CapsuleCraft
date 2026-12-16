@@ -125,6 +125,36 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    if let Some(out_dir) = launch.export_markdown {
+        let vault_dir = launch.vault.unwrap_or_else(vault::get_active_vault_dir);
+        let vault = Vault::load(vault_dir.clone());
+        match export::export_vault_markdown(&vault.capsules, &out_dir) {
+            Ok(summary) => {
+                println!(
+                    "Exported {} page(s) from {} to {}",
+                    summary.exported_pages,
+                    vault_dir.display(),
+                    out_dir.display()
+                );
+                let warnings: Vec<&String> = vault
+                    .load_errors
+                    .iter()
+                    .chain(summary.errors.iter())
+                    .collect();
+                if !warnings.is_empty() {
+                    eprintln!("Warnings/errors ({}):", warnings.len());
+                    for warning in warnings {
+                        eprintln!("  • {warning}");
+                    }
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Error exporting Markdown: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Window size from the previous run (ui_state.json); the CLI flag and the
     // snapshot preset win over it.
     let initial_ui_state = UiState::load();
