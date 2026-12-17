@@ -1621,6 +1621,26 @@ impl NativeApp {
         }
     }
 
+    /// Open today's day page (subject = ISO date), creating it from the
+    /// Hobonichi template on first use. Idempotent: pressing the chord
+    /// again just re-selects the same page instead of duplicating it.
+    fn open_today(&mut self) {
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if let Some(index) = self
+            .vault
+            .capsules
+            .iter()
+            .position(|capsule| capsule.subject.trim() == date)
+        {
+            if self.save_selected() {
+                self.selected = Some(index);
+                self.refresh_links();
+            }
+            return;
+        }
+        self.new_page_from_template(PageTemplate::HobonichiDay);
+    }
+
     fn toast(&mut self, text: impl Into<String>) {
         self.toast = Some((text.into(), Instant::now()));
     }
@@ -2743,6 +2763,11 @@ impl NativeApp {
         }
         if cmd && ctx.input(|i| i.key_pressed(egui::Key::N)) {
             self.new_page(None);
+        }
+        // Ctrl+Shift+T: today's Hobonichi page — open it if it exists,
+        // create it from the template otherwise. Daily capture in one chord.
+        if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::T)) && !self.palette.open {
+            self.open_today();
         }
         if cmd && ctx.input(|i| i.key_pressed(egui::Key::D)) && !self.palette.open {
             self.duplicate_selected();
@@ -4111,6 +4136,18 @@ mod app_tests {
         assert_eq!(hobonichi_week(Locale::Ru).1.len(), 17);
         assert_eq!(hobonichi_month(Locale::En).1.len(), 2);
         assert_eq!(hobonichi_year(Locale::En).1.len(), 25);
+    }
+
+    #[test]
+    fn open_today_creates_once_and_reselects() {
+        let (mut app, dir) = test_app();
+        app.open_today();
+        let first = app.selected.expect("today page selected");
+        let count = app.vault.capsules.len();
+        app.open_today();
+        assert_eq!(app.selected, Some(first));
+        assert_eq!(app.vault.capsules.len(), count, "no duplicate day page");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn test_app() -> (NativeApp, std::path::PathBuf) {

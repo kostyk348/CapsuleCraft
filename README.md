@@ -6,12 +6,16 @@
 
 ### Your knowledge base is a folder of emails.
 
-**A local-first note editor and planner with no database, no cloud and no accounts —
+**A local-first daily planner and note editor with no database, no cloud and no accounts —
 every note, task and dataset is a plain, RFC 5322 `.eml` file on your disk.**
+
+Built for everyday use: press `Ctrl+Shift+T` for today's Hobonichi-style day page,
+get reminded before deadlines, import your Obsidian vault, and export everything
+back to Markdown with one command. Your files stay readable without the app.
 
 [![Release](https://img.shields.io/github/v/release/kostyk348/CapsuleCraft?sort=semver&color=0ea5e9&label=release)](https://github.com/kostyk348/CapsuleCraft/releases)
 [![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
-[![native tests](https://img.shields.io/badge/native%20tests-313%20passing-22c55e)](native/)
+[![native tests](https://img.shields.io/badge/native%20tests-349%20passing-22c55e)](native/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![No DB](https://img.shields.io/badge/database-none-orange)](#why-eml)
 [![Offline](https://img.shields.io/badge/offline--first-success)](#strengths)

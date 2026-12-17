@@ -32,6 +32,7 @@ const NAVIGATION: &[Row] = &[
 const PAGES: &[Row] = &[
     ("Ctrl N", Key::ShcNew),
     ("N", Key::ShcQuickCapture),
+    ("Ctrl Shift T", Key::ShcToday),
     ("Ctrl S", Key::ShcSave),
     ("Ctrl Z / Ctrl Y", Key::ShcUndo),
     ("Ctrl D", Key::ShcDuplicate),

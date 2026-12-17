@@ -3,6 +3,24 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.13.0] — 2026-12-17 — Everyday planning
+
+### Added
+- **Due-date reminders.** Tasks carry `remindDaysBefore` inside the .eml
+  capsule (default 1 day, opt-out supported); Planning shows a reminders
+  banner, and ICS export emits `VALARM` so your calendar reminds you too.
+- **Hobonichi-style templates** — day (mood, one line, tasks, gratitude),
+  week, month habit tracker and year grid, from the command palette.
+- **Today in one chord.** `Ctrl+Shift+T` opens today's day page, creating
+  it from the template on first use; pressing again never duplicates it.
+- **Whole-vault Markdown export.** `export-markdown <dir> --vault <vault>`
+  mirrors the folder structure, suffixes name collisions and refuses path
+  traversal. Leaving is a feature.
+
+### Fixed
+- Shortcut cheat sheet labelled Ctrl+Shift+A as language switch; it opens
+  the Co-Thinker. The sheet now says so and lists Ctrl+Shift+T.
+
 ## [2.12.4] — 2026-11-08 — Android actually launches
 
 ### Fixed
