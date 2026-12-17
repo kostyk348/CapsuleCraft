@@ -33,6 +33,7 @@ const PAGES: &[Row] = &[
     ("Ctrl N", Key::ShcNew),
     ("N", Key::ShcQuickCapture),
     ("Ctrl Shift T", Key::ShcToday),
+    ("Ctrl Shift I", Key::ShcInbox),
     ("Ctrl Alt ← / →", Key::ShcDayNav),
     ("Ctrl S", Key::ShcSave),
     ("Ctrl Z / Ctrl Y", Key::ShcUndo),
@@ -47,6 +48,7 @@ const PAGES: &[Row] = &[
 
 const VIEW: &[Row] = &[
     ("F11", Key::ShcZen),
+    ("Ctrl Shift R", Key::CmdReading),
     ("Ctrl \\", Key::ShcSidebar),
     ("Ctrl Shift W", Key::ShcWide),
     ("Ctrl + / − / 0", Key::ShcZoom),

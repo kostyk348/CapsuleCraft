@@ -22,6 +22,7 @@ mod cli;
 mod components;
 mod cothinker;
 mod crypto;
+mod daily;
 mod export;
 mod graph;
 mod history;
@@ -273,6 +274,9 @@ enum PageTemplate {
     HobonichiWeek,
     HobonichiMonth,
     HobonichiYear,
+    Evening,
+    FutureLetter,
+    Person,
 }
 
 
@@ -423,6 +427,9 @@ struct NativeApp {
     show_integrations: bool,
     /// Keyboard-shortcuts cheat sheet (Shift+/ or the palette command).
     show_shortcuts_modal: bool,
+    inbox_open: bool,
+    inbox_text: String,
+    saved_search_cursor: usize,
     /// Open attachment viewer (image/PDF overlay).
     viewer: Option<viewer::ViewerState>,
     /// Inline page previews (images + PDF first pages), cached per session.
@@ -637,6 +644,9 @@ impl NativeApp {
             components: components::Manager::load(),
             show_integrations: false,
             show_shortcuts_modal: false,
+            inbox_open: false,
+            inbox_text: String::new(),
+            saved_search_cursor: 0,
             viewer: None,
             previews: preview::PreviewCache::default(),
             ocr: None,
@@ -1600,6 +1610,41 @@ impl NativeApp {
                     PageTemplate::HobonichiWeek => hobonichi_week(self.locale),
                     PageTemplate::HobonichiMonth => hobonichi_month(self.locale),
                     PageTemplate::HobonichiYear => hobonichi_year(self.locale),
+                    PageTemplate::Evening => (
+                        format!("{} {}", t(self.locale, Key::TemplateEvening), date),
+                        vec![
+                            tpl_heading("tpl_h1", 1, format!("{} {}", t(self.locale, Key::TemplateEvening), date)),
+                            tpl_heading("tpl_done", 2, t(self.locale, Key::TemplateEveningDone).to_string()),
+                            tpl_para("tpl_done_p", String::new()),
+                            tpl_heading("tpl_tomorrow", 2, t(self.locale, Key::TemplateEveningTomorrow).to_string()),
+                            json!({"id": "tpl_todo", "type": "todo_list", "data": {"title": "", "items": []}}),
+                            tpl_heading("tpl_grat", 2, t(self.locale, Key::TemplateGratitude).to_string()),
+                            tpl_para("tpl_grat_p", String::new()),
+                        ],
+                    ),
+                    PageTemplate::FutureLetter => {
+                        let open = (chrono::Local::now().date_naive() + chrono::Duration::days(365)).format("%Y-%m-%d").to_string();
+                        (
+                            format!("{} {}", t(self.locale, Key::TemplateFutureLetter), open),
+                            vec![
+                                tpl_heading("tpl_h1", 1, t(self.locale, Key::TemplateFutureLetter).to_string()),
+                                tpl_para("tpl_open", format!("{}: {}", t(self.locale, Key::TemplateFutureOpen), open)),
+                                tpl_para("tpl_p1", String::new()),
+                            ],
+                        )
+                    }
+                    PageTemplate::Person => (
+                        t(self.locale, Key::TemplatePerson).to_string(),
+                        vec![
+                            tpl_heading("tpl_h1", 1, t(self.locale, Key::TemplatePerson).to_string()),
+                            tpl_heading("tpl_dates", 2, t(self.locale, Key::TemplatePersonDates).to_string()),
+                            tpl_para("tpl_dates_p", "01-01 \u{2014} ".to_string()),
+                            tpl_heading("tpl_meet", 2, t(self.locale, Key::TemplatePersonMeetings).to_string()),
+                            tpl_para("tpl_meet_p", String::new()),
+                            tpl_heading("tpl_gifts", 2, t(self.locale, Key::TemplatePersonGifts).to_string()),
+                            tpl_para("tpl_gifts_p", String::new()),
+                        ],
+                    ),
                 };
                 let Some(capsule) = self.vault.capsules.get_mut(index) else {
                     return;
@@ -1691,6 +1736,127 @@ impl NativeApp {
                 self.status = err;
                 self.status_error = true;
             }
+        }
+    }
+
+    fn draw_inbox(&mut self, ctx: &egui::Context) {
+        if !self.inbox_open { return; }
+        let mut open = true;
+        let mut submit = false;
+        egui::Window::new(t(self.locale, Key::CmdInbox)).open(&mut open)
+            .collapsible(false).resizable(false).show(ctx, |ui| {
+                let resp = ui.add(egui::TextEdit::singleline(&mut self.inbox_text)
+                    .hint_text(t(self.locale, Key::InboxHint)).desired_width(360.0));
+                resp.request_focus();
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) { submit = true; }
+            });
+        if !open { self.inbox_open = false; }
+        if submit {
+            let text = self.inbox_text.trim().to_string();
+            self.inbox_text.clear();
+            self.inbox_open = false;
+            if !text.is_empty() { self.capture_inbox(&text); }
+        }
+    }
+
+    /// Append one timestamped line to today's day page (creating it).
+    fn capture_inbox(&mut self, text: &str) {
+        self.open_today();
+        let Some(index) = self.selected else { return };
+        let time = chrono::Local::now().format("%H:%M").to_string();
+        let id = format!("inbox_{}", chrono::Local::now().timestamp_millis());
+        if let Some(capsule) = self.vault.capsules.get_mut(index) {
+            capsule.blocks.push(tpl_para(&id, daily::inbox_line(&time, text)));
+        }
+        self.dirty = true;
+        self.save_selected();
+        self.refresh_links();
+        self.toast(t(self.locale, Key::InboxSaved));
+    }
+
+    fn open_on_this_day(&mut self) {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let subjects: Vec<String> = self.vault.capsules.iter().map(|c| c.subject.clone()).collect();
+        match daily::on_this_day(&subjects, &today).first() {
+            Some(date) => { let date = date.clone(); self.open_day(&date); }
+            None => self.toast(t(self.locale, Key::OnThisDayNone)),
+        }
+    }
+
+    fn check_future_letters(&mut self) {
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        let due: Vec<usize> = self.vault.capsules.iter().enumerate()
+            .filter(|(_, c)| c.subject.rsplit(' ').next().map(|d| daily::letter_due(d, &today)).unwrap_or(false)
+                && (c.subject.contains("через год") || c.subject.contains("in a year")))
+            .map(|(i, _)| i).collect();
+        if let Some(index) = due.first() {
+            self.selected = Some(*index);
+            self.refresh_links();
+        }
+        self.toast(format!("{}: {}", t(self.locale, Key::FutureLettersDue), due.len()));
+    }
+
+    /// Collect mood scores from this month's day pages into the month page.
+    fn save_mood_month(&mut self) {
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
+        let prefix = today.format("%Y-%m-").to_string();
+        let mut scores = Vec::new();
+        for (i, capsule) in self.vault.capsules.iter().enumerate() {
+            if let Some(day) = capsule.subject.trim().strip_prefix(&prefix).and_then(|d| d.parse::<u32>().ok()) {
+                let text = self.page_texts.get(i).cloned().unwrap_or_default();
+                if let Some(score) = daily::mood_score(&text) { scores.push((day, score)); }
+            }
+        }
+        let days = if today.month() == 12 { 31 } else {
+            (chrono::NaiveDate::from_ymd_opt(today.year(), today.month() + 1, 1).unwrap()
+                - chrono::NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap()).num_days() as u32
+        };
+        let strip = daily::mood_strip(days, &scores);
+        let month = today.format("%Y-%m").to_string();
+        self.open_day(&month);
+        if let Some(index) = self.selected {
+            if let Some(capsule) = self.vault.capsules.get_mut(index) {
+                capsule.blocks.retain(|b| b.get("id").and_then(|v| v.as_str()) != Some("mood_strip"));
+                capsule.blocks.push(tpl_para("mood_strip", format!("{}: {}", t(self.locale, Key::TemplateMood), strip)));
+            }
+            self.dirty = true;
+            self.save_selected();
+            self.refresh_links();
+        }
+        self.toast(t(self.locale, Key::MoodMonthSaved));
+    }
+
+    fn toggle_large_font(&mut self, ctx: &egui::Context) {
+        self.ui_state.zoom_factor = if self.ui_state.zoom_factor >= 1.35 { 1.1 } else { 1.4 };
+        ctx.set_zoom_factor(self.ui_state.zoom_factor);
+        self.ui_state.save();
+        self.toast(format!("{}: {}%", t(self.locale, Key::ZoomLevel), (self.ui_state.zoom_factor * 100.0).round() as u32));
+    }
+
+    fn reading_mode(&mut self, ctx: &egui::Context) {
+        if !self.zen_mode { self.toggle_zen_mode(); }
+        if self.ui_state.zoom_factor < 1.35 { self.toggle_large_font(ctx); }
+    }
+
+    fn export_week_eml(&mut self) {
+        use chrono::Datelike;
+        let today = chrono::Local::now().date_naive();
+        let monday = today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64);
+        let mut pages = Vec::new();
+        for i in 0..7 {
+            let date = (monday + chrono::Duration::days(i)).format("%Y-%m-%d").to_string();
+            if let Some(capsule) = self.vault.capsules.iter().find(|c| c.subject.trim() == date) {
+                pages.push((date, export::page_markdown(capsule)));
+            }
+        }
+        let Some(path) = crate::util::dialog::FileDialog::new()
+            .set_title(t(self.locale, Key::CmdExportWeek))
+            .set_file_name(&format!("week-{}.eml", monday.format("%Y-%m-%d")))
+            .add_filter("email", &["eml"]).save_file() else { return };
+        match std::fs::write(path, daily::week_eml(&monday.format("%Y-%m-%d").to_string(), &pages)) {
+            Ok(()) => self.toast(t(self.locale, Key::WeekExported)),
+            Err(err) => { self.status = err.to_string(); self.status_error = true; }
         }
     }
 
@@ -2822,6 +2988,13 @@ impl NativeApp {
         if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::T)) && !self.palette.open {
             self.open_today();
         }
+        if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::I)) && !self.palette.open {
+            self.inbox_open = true;
+        }
+        if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::R)) && !self.palette.open {
+            self.reading_mode(&ctx);
+        }
+        self.draw_inbox(&ctx);
         // Ctrl+Alt+arrows: previous/next diary day page.
         let alt = ctx.input(|i| i.modifiers.alt);
         if cmd && alt && !self.palette.open {
@@ -3937,6 +4110,30 @@ impl NativeApp {
             PaletteCommand::OpenToday => self.open_today(),
             PaletteCommand::OpenYesterday => self.open_day_offset(-1),
             PaletteCommand::OpenTomorrow => self.open_day_offset(1),
+            PaletteCommand::Inbox => self.inbox_open = true,
+            PaletteCommand::OnThisDay => self.open_on_this_day(),
+            PaletteCommand::NewEveningReview => self.new_page_from_template(PageTemplate::Evening),
+            PaletteCommand::NewFutureLetter => self.new_page_from_template(PageTemplate::FutureLetter),
+            PaletteCommand::CheckFutureLetters => self.check_future_letters(),
+            PaletteCommand::NewPersonPage => self.new_page_from_template(PageTemplate::Person),
+            PaletteCommand::MoodMonth => self.save_mood_month(),
+            PaletteCommand::SaveSearch => {
+                daily::add_saved_search(&mut self.ui_state.saved_searches, &self.search.clone());
+                self.ui_state.save();
+                self.toast(t(self.locale, Key::SearchSaved));
+            }
+            PaletteCommand::CycleSavedSearch => {
+                if self.ui_state.saved_searches.is_empty() {
+                    self.toast(t(self.locale, Key::NoSavedSearches));
+                } else {
+                    let list = self.ui_state.saved_searches.clone();
+                    self.search = list[self.saved_search_cursor % list.len()].clone();
+                    self.saved_search_cursor += 1;
+                }
+            }
+            PaletteCommand::ToggleLargeFont => self.toggle_large_font(ctx),
+            PaletteCommand::ReadingMode => self.reading_mode(ctx),
+            PaletteCommand::ExportWeekEml => self.export_week_eml(),
             PaletteCommand::CopyVaultPath => self.copy_vault_path(ctx),
             PaletteCommand::RevealVaultFolder => self.reveal_vault_folder(),
             PaletteCommand::TogglePin => self.toggle_pin_selected(),

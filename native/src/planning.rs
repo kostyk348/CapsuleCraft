@@ -26,6 +26,11 @@ pub struct TodoItem {
     /// (one day before); `-1` disables reminders for this task. Stored in
     /// the capsule itself, so the reminder travels with the .eml file.
     pub remind_days_before: Option<i64>,
+    /// Recurrence: daily | weekly | monthly | yearly. Completing a
+    /// recurring task rolls `due` forward instead of closing it.
+    pub repeat: Option<String>,
+    /// Reminder snoozed until this day (inclusive suppression before it).
+    pub snooze_until: Option<String>,
 }
 
 impl TodoItem {
@@ -66,7 +71,43 @@ impl TodoItem {
         }
         let due = self.due.as_deref().filter(|d| is_date_key(d))?;
         let lead = self.remind_lead_days()?;
-        Some(add_days(due, -lead))
+        let day = add_days(due, -lead);
+        Some(match &self.snooze_until {
+            Some(until) if is_date_key(until) && until.as_str() > day.as_str() => until.clone(),
+            _ => day,
+        })
+    }
+
+    /// Next due day for a recurring task, strictly after `today`.
+    pub fn next_due(&self, today: &str) -> Option<String> {
+        let repeat = self.repeat.as_deref()?;
+        let mut date = parse_key(self.due.as_deref().filter(|d| is_date_key(d)).unwrap_or(today))?;
+        loop {
+            date = match repeat {
+                "daily" => date + chrono::Duration::days(1),
+                "weekly" => date + chrono::Duration::days(7),
+                "monthly" => date.checked_add_months(chrono::Months::new(1))?,
+                "yearly" => date.checked_add_months(chrono::Months::new(12))?,
+                _ => return None,
+            };
+            if to_key(date).as_str() > today { return Some(to_key(date)); }
+        }
+    }
+
+    /// Complete a recurring task: roll due forward, stay open, clear
+    /// snooze. Returns false for one-off tasks (caller closes them).
+    pub fn complete_recurring(&mut self, today: &str) -> bool {
+        let Some(next) = self.next_due(today) else { return false };
+        self.due = Some(next);
+        self.done = false;
+        self.status = Some("todo".into());
+        self.snooze_until = None;
+        true
+    }
+
+    /// Snooze the reminder until tomorrow.
+    pub fn snooze_tomorrow(&mut self, today: &str) {
+        self.snooze_until = Some(add_days(today, 1));
     }
 
     /// First day of the task: explicit start, otherwise the due day.
@@ -100,6 +141,12 @@ impl TodoItem {
         }
         if let Some(days) = self.remind_days_before {
             value["remindDaysBefore"] = json!(days);
+        }
+        if let Some(repeat) = &self.repeat {
+            value["repeat"] = json!(repeat);
+        }
+        if let Some(until) = &self.snooze_until {
+            value["snoozeUntil"] = json!(until);
         }
         value
     }
@@ -145,6 +192,11 @@ impl TodoItem {
                 .get("remindDaysBefore")
                 .and_then(Value::as_i64)
                 .map(|days| days.clamp(-1, 365)),
+            repeat: value.get("repeat").and_then(Value::as_str)
+                .filter(|r| ["daily", "weekly", "monthly", "yearly"].contains(r))
+                .map(str::to_string),
+            snooze_until: value.get("snoozeUntil").and_then(Value::as_str)
+                .filter(|v| is_date_key(v)).map(str::to_string),
         })
     }
 }
@@ -1063,6 +1115,8 @@ mod tests {
                 due: due.map(str::to_string),
                 priority: priority.map(str::to_string),
                 remind_days_before: None,
+                repeat: None,
+                snooze_until: None,
             },
         }
     }
@@ -1249,5 +1303,18 @@ mod tests {
         assert_eq!(block["data"]["items"][0]["due"], "2026-10-25");
         assert_eq!(block["data"]["unknown"]["keep"], true);
         assert_eq!(block["data"]["items"][0]["custom"], 7);
+    }
+
+    #[test]
+    fn recurring_rolls_forward_and_snooze_hides_reminder() {
+        let mut item = TodoItem::from_json(&json!({"id":"a","text":"water","done":false,"due":"2026-12-10","repeat":"weekly"})).unwrap();
+        assert!(item.complete_recurring("2026-12-17"));
+        assert_eq!(item.due.as_deref(), Some("2026-12-24"));
+        assert!(!item.is_done());
+        assert_eq!(item.to_json()["repeat"], json!("weekly"));
+        item.snooze_tomorrow("2026-12-23");
+        assert_eq!(item.reminder_day().as_deref(), Some("2026-12-24"));
+        let mut once = TodoItem::from_json(&json!({"id":"b","text":"x","done":false})).unwrap();
+        assert!(!once.complete_recurring("2026-12-17"));
     }
 }

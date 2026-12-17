@@ -15,6 +15,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
   it from the template on first use; pressing again never duplicates it.
   `Ctrl+Alt+←/→` walks previous/next diary days, and the command palette
   gained Today / Yesterday / Tomorrow day-page commands.
+- **Everyday diary pack.** `Ctrl+Shift+I` inbox capture into today,
+  on-this-day, evening review, letter-to-myself-in-a-year with due check,
+  person page with important dates, month mood strip, saved searches,
+  large-font/reading mode (`Ctrl+Shift+R`), and export the week as one
+  `.eml` you can mail to yourself and re-import by drag-and-drop.
+- **Recurring tasks and snooze.** Tasks carry `repeat`
+  (daily/weekly/monthly/yearly) and `snoozeUntil` inside the capsule;
+  completing a recurring task rolls it to the next due day, and the
+  reminders banner can snooze until tomorrow.
 - **Whole-vault Markdown export.** `export-markdown <dir> --vault <vault>`
   mirrors the folder structure, suffixes name collisions and refuses path
   traversal. Leaving is a feature.

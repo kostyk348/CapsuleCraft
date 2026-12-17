@@ -260,7 +260,7 @@ pub fn draw(
                 );
                 return;
             }
-            reminder_banner(ui, &all_tasks, &today, locale, &mut action);
+            reminder_banner(ui, &all_tasks, &today, locale, &mut action, &mut edits);
             match state.mode {
                 Mode::Agenda => agenda(
                     ui,
@@ -303,6 +303,7 @@ fn reminder_banner(
     today: &str,
     locale: Locale,
     action: &mut ViewAction,
+    edits: &mut Vec<Edit>,
 ) {
     let reminders = planning::due_reminders(all_tasks, today);
     if reminders.is_empty() {
@@ -346,6 +347,11 @@ fn reminder_banner(
         .clicked()
         {
             action.select = capsule_index(action, &task.capsule_id);
+        }
+        if text_button(ui, None, t(locale, Key::ReminderSnooze), false).clicked() {
+            let mut item = task.item.clone();
+            item.snooze_tomorrow(today);
+            edits.push(Edit::Patch(task.capsule_id.clone(), task.block_id.clone(), item));
         }
     }
     ui.add_space(8.0);
@@ -904,8 +910,12 @@ fn task_row(
 
     let mut done = item.is_done();
     if checkbox(ui, &mut done).changed() {
-        item.done = done;
-        item.status = Some(if done { "done".into() } else { "todo".into() });
+        if done && item.complete_recurring(today) {
+            // Recurring task rolled to its next due day, stays open.
+        } else {
+            item.done = done;
+            item.status = Some(if done { "done".into() } else { "todo".into() });
+        }
         edits.push(Edit::Toggle(
             task.capsule_id.clone(),
             task.block_id.clone(),
@@ -1032,6 +1042,20 @@ fn task_row(
                 let current = item.remind_days_before.unwrap_or(1);
                 if menu_row(ui, None, label, None, current == days, true, false).clicked() {
                     item.remind_days_before = Some(days);
+                    touched = true;
+                }
+            }
+            menu_separator(ui);
+            menu_header(ui, t(locale, Key::Repeat));
+            for (id, label) in [
+                (None, t(locale, Key::RepeatOff)),
+                (Some("daily"), t(locale, Key::RepeatDaily)),
+                (Some("weekly"), t(locale, Key::RepeatWeekly)),
+                (Some("monthly"), t(locale, Key::RepeatMonthly)),
+                (Some("yearly"), t(locale, Key::RepeatYearly)),
+            ] {
+                if menu_row(ui, None, label, None, item.repeat.as_deref() == id, true, false).clicked() {
+                    item.repeat = id.map(str::to_string);
                     touched = true;
                 }
             }

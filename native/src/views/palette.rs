@@ -89,6 +89,18 @@ pub enum Command {
     TogglePin,
     ShowShortcuts,
     SortPages(crate::ui_state::PageSort),
+    Inbox,
+    OnThisDay,
+    NewEveningReview,
+    NewFutureLetter,
+    CheckFutureLetters,
+    NewPersonPage,
+    MoodMonth,
+    SaveSearch,
+    CycleSavedSearch,
+    ToggleLargeFont,
+    ReadingMode,
+    ExportWeekEml,
 }
 
 impl Command {
@@ -155,6 +167,18 @@ impl Command {
             Command::TogglePin => "toggle_pin",
             Command::ShowShortcuts => "shortcuts",
             Command::SortPages(_) => "sort_pages",
+            Command::Inbox => "inbox",
+            Command::OnThisDay => "on_this_day",
+            Command::NewEveningReview => "tpl_evening",
+            Command::NewFutureLetter => "tpl_future_letter",
+            Command::CheckFutureLetters => "future_letters",
+            Command::NewPersonPage => "tpl_person",
+            Command::MoodMonth => "mood_month",
+            Command::SaveSearch => "save_search",
+            Command::CycleSavedSearch => "saved_searches",
+            Command::ToggleLargeFont => "large_font",
+            Command::ReadingMode => "reading_mode",
+            Command::ExportWeekEml => "export_week",
         }
     }
 }
@@ -855,6 +879,18 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 shortcut: None,
             },
         ),
+        (Command::Inbox, PaletteCommand { id: "inbox", title: t(locale, Key::CmdInbox).into(), hint: t(locale, Key::InboxHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["inbox","capture","quick","note"], &["инбокс","быстрая","запись","захват"]), shortcut: Some("Ctrl+Shift+I".into()) }),
+        (Command::OnThisDay, PaletteCommand { id: "on_this_day", title: t(locale, Key::CmdOnThisDay).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["memory","past","years","diary"], &["память","прошлые","годы","дневник"]), shortcut: None }),
+        (Command::NewEveningReview, PaletteCommand { id: "tpl_evening", title: t(locale, Key::TemplateEvening).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["evening","review","diary"], &["вечерний","обзор","дневник"]), shortcut: None }),
+        (Command::NewFutureLetter, PaletteCommand { id: "tpl_future_letter", title: t(locale, Key::TemplateFutureLetter).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["future","letter","year"], &["письмо","себе","год"]), shortcut: None }),
+        (Command::CheckFutureLetters, PaletteCommand { id: "future_letters", title: t(locale, Key::CmdFutureLetters).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["future","letter","due"], &["письма","наступило"]), shortcut: None }),
+        (Command::NewPersonPage, PaletteCommand { id: "tpl_person", title: t(locale, Key::TemplatePerson).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["person","birthday","dates"], &["человек","день","рождения","даты"]), shortcut: None }),
+        (Command::MoodMonth, PaletteCommand { id: "mood_month", title: t(locale, Key::CmdMoodMonth).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["mood","month","strip"], &["настроение","месяц","полоска"]), shortcut: None }),
+        (Command::SaveSearch, PaletteCommand { id: "save_search", title: t(locale, Key::CmdSaveSearch).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["save","search"], &["сохранить","поиск"]), shortcut: None }),
+        (Command::CycleSavedSearch, PaletteCommand { id: "saved_searches", title: t(locale, Key::CmdCycleSearch).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["saved","search"], &["сохранённые","поиски"]), shortcut: None }),
+        (Command::ToggleLargeFont, PaletteCommand { id: "large_font", title: t(locale, Key::CmdLargeFont).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["large","font","accessibility"], &["крупный","шрифт"]), shortcut: None }),
+        (Command::ReadingMode, PaletteCommand { id: "reading_mode", title: t(locale, Key::CmdReading).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["reading","zen","large"], &["чтение","крупный"]), shortcut: Some("Ctrl+Shift+R".into()) }),
+        (Command::ExportWeekEml, PaletteCommand { id: "export_week", title: t(locale, Key::CmdExportWeek).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["export","week","email","eml"], &["экспорт","неделя","письмо"]), shortcut: None }),
         (
             Command::CopyVaultPath,
             PaletteCommand {

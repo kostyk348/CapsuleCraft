@@ -94,6 +94,9 @@ pub struct UiState {
     /// Desktop window size from the previous run, applied on startup.
     #[serde(default)]
     pub window_size: Option<[f32; 2]>,
+    /// Saved sidebar searches, newest first (capped in daily.rs).
+    #[serde(default)]
+    pub saved_searches: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -174,6 +177,7 @@ impl Default for UiState {
             palette_recents: Vec::new(),
             wrap_body: true,
             window_size: None,
+            saved_searches: Vec::new(),
         }
     }
 }
@@ -364,6 +368,7 @@ mod tests {
             palette_recents: Vec::new(),
             wrap_body: true,
             window_size: None,
+            saved_searches: vec!["diary".to_string()],
         };
         let json = serde_json::to_string(&state).unwrap();
         let decoded: UiState = serde_json::from_str(&json).unwrap();
