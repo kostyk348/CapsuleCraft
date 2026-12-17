@@ -14,6 +14,9 @@ pub enum EncryptMode {
     Encrypt { file_name: String },
     /// Decrypt this `.eml.asc` file and import the `.eml` inside.
     Decrypt { file_name: String },
+    /// Lock the capsule inside the vault: write `.eml.asc` beside it and
+    /// remove the plaintext (only after a decrypt check in the shell).
+    Lock { file_name: String },
 }
 
 #[derive(Default)]
@@ -60,7 +63,7 @@ pub fn draw_encrypt_modal(
         return EncryptAction::None;
     }
     let mut action = EncryptAction::None;
-    let encrypting = matches!(state.mode, Some(EncryptMode::Encrypt { .. }));
+    let encrypting = matches!(state.mode, Some(EncryptMode::Encrypt { .. } | EncryptMode::Lock { .. }));
 
     egui::Area::new(egui::Id::new("encrypt-modal"))
         .order(egui::Order::Foreground)
@@ -96,7 +99,9 @@ pub fn draw_encrypt_modal(
             );
             if let Some(mode) = &state.mode {
                 let file_name = match mode {
-                    EncryptMode::Encrypt { file_name } | EncryptMode::Decrypt { file_name } => {
+                    EncryptMode::Encrypt { file_name }
+                    | EncryptMode::Decrypt { file_name }
+                    | EncryptMode::Lock { file_name } => {
                         file_name
                     }
                 };

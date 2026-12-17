@@ -34,6 +34,8 @@ const PAGES: &[Row] = &[
     ("N", Key::ShcQuickCapture),
     ("Ctrl Shift T", Key::ShcToday),
     ("Ctrl Shift I", Key::ShcInbox),
+    ("Ctrl Shift O", Key::ShcOcr),
+    ("Ctrl Shift V", Key::ShcVoice),
     ("Ctrl Alt ← / →", Key::ShcDayNav),
     ("Ctrl S", Key::ShcSave),
     ("Ctrl Z / Ctrl Y", Key::ShcUndo),

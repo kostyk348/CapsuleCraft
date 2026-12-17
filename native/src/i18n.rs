@@ -912,6 +912,20 @@ strings! {
     RepeatWeekly => ("Каждую неделю", "Weekly"),
     RepeatMonthly => ("Каждый месяц", "Monthly"),
     RepeatYearly => ("Каждый год", "Yearly"),
+    CmdOcrImage => ("OCR: распознать картинку или скриншот в страницу", "OCR: recognize an image or screenshot into the page"),
+    CmdOcrHint => ("Нужна локальная модель OCR из каталога компонентов; без неё честно откроется каталог", "Needs the local OCR model from the components catalog; without it the catalog opens"),
+    CmdVoiceNote => ("Голосовая заметка в сегодняшний день", "Voice note into today"),
+    CmdVoiceHint => ("Запись в .eml-вложение; транскрипт — только если установлена локальная модель Whisper", "Records into an .eml attachment; transcript only if a local Whisper model is installed"),
+    VoiceRecording => ("Идёт запись — останови в блоке голосовой заметки", "Recording — stop it in the voice-note block"),
+    VoiceNoStt => ("Голос сохранён как аудио. Транскрипта нет: модель Whisper не установлена (каталог компонентов)", "Voice saved as audio. No transcript: no Whisper model installed (components catalog)"),
+    VoiceMicFailed => ("Микрофон недоступен — блок заметки создан, запись не началась", "Microphone unavailable — note block created, recording did not start"),
+    CmdLockPage => ("Запереть страницу: зашифровать в хранилище (.eml.asc)", "Lock page: encrypt it inside the vault (.eml.asc)"),
+    CmdLockHint => ("Открытый .eml удаляется только после проверки расшифровки; пароль не восстановить", "The plaintext .eml is removed only after a decrypt check; the passphrase cannot be recovered"),
+    CmdUnlockPage => ("Отпереть страницу: расшифровать .eml.asc из хранилища", "Unlock page: decrypt an .eml.asc from the vault"),
+    PageLocked => ("Страница заперта в хранилище", "Page locked inside the vault"),
+    LockFailed => ("Не удалось запереть страницу — открытый файл не тронут", "Could not lock the page — the plaintext file is untouched"),
+    ShcOcr => ("OCR картинки в страницу", "OCR an image into the page"),
+    ShcVoice => ("Голосовая заметка в сегодняшний день", "Voice note into today"),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {

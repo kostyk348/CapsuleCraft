@@ -70,6 +70,9 @@ pub struct EditorAction {
     pub speak: bool,
     /// Transcribe the audio attachment with this cid.
     pub transcribe: Option<String>,
+    /// Transcribe came from a voice-note take (auto), not the button:
+    /// a missing Whisper model is a toast, not the catalog modal.
+    pub transcribe_auto: bool,
 }
 
 impl EditorAction {
@@ -87,6 +90,7 @@ impl EditorAction {
         self.toggle_wide |= other.toggle_wide;
         self.attachments.extend(other.attachments);
         self.speak |= other.speak;
+        self.transcribe_auto |= other.transcribe_auto;
         self.transcribe = other.transcribe.or_else(|| self.transcribe.take());
     }
 }
@@ -545,14 +549,29 @@ pub fn draw_document(
                                     b64,
                                     size,
                                 } => {
+                                    let auto = capsule.blocks.iter().any(|block| {
+                                        block.get("data").is_some_and(|data| {
+                                            data.get("autoTranscribe")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(false)
+                                                && data
+                                                    .get("audioCid")
+                                                    .and_then(|v| v.as_str())
+                                                    == Some(format!("cid:{cid}").as_str())
+                                        })
+                                    });
                                     capsule.attachments.push(crate::mime::Attachment {
                                         name,
-                                        cid,
+                                        cid: cid.clone(),
                                         mime_type: mime,
                                         content: String::new(),
                                         size_bytes: size,
                                         raw_b64: Some(b64),
                                     });
+                                    if auto {
+                                        action.transcribe = Some(cid);
+                                        action.transcribe_auto = true;
+                                    }
                                     action.changed = true;
                                 }
                                 BlockOp::AttachImage {

@@ -24,6 +24,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
   (daily/weekly/monthly/yearly) and `snoozeUntil` inside the capsule;
   completing a recurring task rolls it to the next due day, and the
   reminders banner can snooze until tomorrow.
+- **OCR / voice / lock in the daily flow.** `Ctrl+Shift+O` (or dropping an
+  image/screenshot on the window) OCRs it into the open page; without the
+  local OCR component the catalog opens instead of pretending.
+  `Ctrl+Shift+V` records a voice note into today's page as an `.eml`
+  attachment and auto-transcribes with local Whisper when a model is
+  installed — without one the audio stays audio and the app says so.
+  Lock page encrypts a page inside the vault (`.eml.asc`, OpenPGP
+  AES-256): the plaintext is removed only after a decrypt roundtrip
+  check, and unlocking (palette or dropping the `.eml.asc`) moves it back.
 - **Whole-vault Markdown export.** `export-markdown <dir> --vault <vault>`
   mirrors the folder structure, suffixes name collisions and refuses path
   traversal. Leaving is a feature.

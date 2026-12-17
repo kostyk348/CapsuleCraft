@@ -17,6 +17,7 @@ mod audio_player;
 mod audio_recorder;
 mod blocks;
 mod brand;
+mod capture;
 mod chrome;
 mod cli;
 mod components;
@@ -789,6 +790,66 @@ impl NativeApp {
             .is_ok()
         {
             self.toast(t(self.locale, Key::Transcribing));
+        }
+    }
+
+    /// Auto-transcribe after a voice-note take: same local whisper, but a
+    /// missing model is a plain honest toast (audio stays audio), not the
+    /// Integrations modal hijacking the capture flow.
+    fn transcribe_audio_auto(&mut self, cid: &str) {
+        if ai::stt::best_model_dir(&self.components, self.ui_state.custom_models.stt.as_deref())
+            .is_none()
+        {
+            self.toast(t(self.locale, Key::VoiceNoStt));
+            return;
+        }
+        self.transcribe_audio(cid);
+    }
+
+    /// Palette / Ctrl+Shift+O: pick an image or screenshot and OCR it into
+    /// the open page. Without the local OCR component, start_ocr opens the
+    /// catalog instead of pretending.
+    fn ocr_image_file(&mut self, ctx: &egui::Context) {
+        let Some(path) = crate::util::dialog::FileDialog::new()
+            .set_title(t(self.locale, Key::CmdOcrImage))
+            .add_filter("image", &["png", "jpg", "jpeg", "webp", "gif", "bmp"])
+            .pick_file()
+        else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image")
+            .to_string();
+        match std::fs::read(&path) {
+            Ok(bytes) => self.start_ocr(&name, bytes, ctx),
+            Err(err) => {
+                self.status = err.to_string();
+                self.status_error = true;
+            }
+        }
+    }
+
+    /// Palette / Ctrl+Shift+V: voice note into today's page. The block
+    /// lands first (so the take has a home), recording starts immediately,
+    /// stopping in the block attaches the WAV to the .eml and auto-runs
+    /// local whisper when a model is installed.
+    fn voice_note_today(&mut self) {
+        self.open_today();
+        let Some(index) = self.selected else { return };
+        let id = format!("audio_{}", chrono::Local::now().timestamp_millis());
+        let author = t(self.locale, Key::NativeBadge).to_lowercase();
+        if let Some(capsule) = self.vault.capsules.get_mut(index) {
+            capsule.blocks.push(capture::voice_block(&id, &author));
+        }
+        self.dirty = true;
+        self.save_selected();
+        self.refresh_links();
+        audio_player::stop();
+        match audio_recorder::record() {
+            Ok(()) => self.toast(t(self.locale, Key::VoiceRecording)),
+            Err(_) => self.toast(t(self.locale, Key::VoiceMicFailed)),
         }
     }
 
@@ -2409,6 +2470,62 @@ impl NativeApp {
         }
     }
 
+    /// Palette: lock the selected page inside the vault.
+    fn begin_lock_page(&mut self) {
+        if !self.save_selected() {
+            return;
+        }
+        let Some(capsule) = self.selected.and_then(|i| self.vault.capsules.get(i)) else {
+            return;
+        };
+        let file_name = capsule.file_name.clone();
+        self.encrypt.open(modals::EncryptMode::Lock { file_name });
+    }
+
+    /// Write `<page>.eml.asc` into the vault, prove it decrypts with the
+    /// passphrase, and only then remove the plaintext .eml. Any failure
+    /// leaves the page exactly as it was.
+    fn finish_lock_page(&mut self, file_name: &str, passphrase: &str) {
+        let Some(capsule) = self.selected.and_then(|i| self.vault.capsules.get(i)) else {
+            return;
+        };
+        let plain = capsule.export_eml();
+        let locked = (|| -> Result<PathBuf, String> {
+            let armored = crypto::encrypt_to_armored(plain.as_bytes(), passphrase)
+                .map_err(|e| e.to_string())?;
+            // Roundtrip proof before anything is deleted.
+            let back = crypto::decrypt_from_armored(&armored, passphrase)
+                .map_err(|e| e.to_string())?;
+            if back != plain.as_bytes() {
+                return Err("roundtrip mismatch".into());
+            }
+            let target = unique_path(&self.vault.dir, &capture::locked_name(file_name));
+            std::fs::write(&target, armored).map_err(|e| e.to_string())?;
+            Ok(target)
+        })();
+        match locked {
+            Ok(target) => {
+                let plain_path = self.vault.dir.join(file_name);
+                if std::fs::remove_file(&plain_path).is_ok() {
+                    self.dirty = false;
+                    self.snapshot = None;
+                    self.vault.reload();
+                    self.selected = self.vault.selected_root();
+                    self.refresh_links();
+                    let name = target
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("page.eml.asc");
+                    self.toast(format!("{}: {name}", t(self.locale, Key::PageLocked)));
+                } else {
+                    let _ = std::fs::remove_file(&target);
+                    self.toast(t(self.locale, Key::LockFailed));
+                }
+            }
+            Err(_) => self.toast(t(self.locale, Key::LockFailed)),
+        }
+    }
+
     /// Palette: pick an `.eml.asc`, then ask for the passphrase.
     fn begin_decrypt_asc(&mut self) {
         if !self.save_selected() {
@@ -2416,6 +2533,7 @@ impl NativeApp {
         }
         let Some(path) = crate::util::dialog::FileDialog::new()
             .set_title(t(self.locale, Key::DecryptEmlCmd))
+            .set_directory(&self.vault.dir)
             .add_filter("PGP armored message", &["asc"])
             .pick_file()
         else {
@@ -2444,10 +2562,14 @@ impl NativeApp {
         };
         match crypto::decrypt_from_armored(&text, passphrase) {
             Ok(eml_bytes) => {
-                let target_name = file_name.trim_end_matches(".asc").to_string();
-                let target = unique_path(&self.vault.dir, &target_name);
+                let target = unique_path(&self.vault.dir, &capture::unlocked_name(file_name));
                 match std::fs::write(&target, &eml_bytes) {
                     Ok(()) => {
+                        // Unlocking a page locked inside this vault moves it
+                        // back: the .asc goes away once the .eml is written.
+                        if path.parent() == Some(self.vault.dir.as_path()) {
+                            let _ = std::fs::remove_file(&path);
+                        }
                         self.pending_decrypt_path = None;
                         self.reload();
                         self.toast(t(self.locale, Key::DecryptDone));
@@ -2559,7 +2681,7 @@ impl NativeApp {
         else {
             return;
         };
-        self.import_paths(paths);
+        self.import_paths(paths, None);
     }
 
     fn import_obsidian_dialog(&mut self) {
@@ -2599,21 +2721,44 @@ impl NativeApp {
     /// Copy `.eml` files into the vault. Dropped files and the import dialog
     /// share this path, so both behave the same and both keep the original
     /// bytes (an imported mail is never re-encoded on the way in).
-    fn import_paths(&mut self, paths: Vec<PathBuf>) {
+    fn import_paths(&mut self, paths: Vec<PathBuf>, ctx: Option<&egui::Context>) {
         if !self.save_selected() {
             return;
         }
         let mut imported = 0usize;
         let mut skipped = 0usize;
         for path in paths {
-            let is_eml = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("eml"))
-                .unwrap_or(false);
-            if !is_eml {
-                skipped += 1;
-                continue;
+            match capture::classify_drop(&path) {
+                capture::DropKind::Encrypted => {
+                    // Dropped locked page: passphrase modal, decrypt into vault.
+                    let file_name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("capsule.eml.asc")
+                        .to_string();
+                    self.pending_decrypt_path = Some(path);
+                    self.encrypt
+                        .open(modals::EncryptMode::Decrypt { file_name });
+                    continue;
+                }
+                capture::DropKind::Image => {
+                    // Dropped screenshot/photo: OCR into the open page.
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("image")
+                        .to_string();
+                    match (std::fs::read(&path), ctx) {
+                        (Ok(bytes), Some(ctx)) => self.start_ocr(&name, bytes, ctx),
+                        _ => skipped += 1,
+                    }
+                    continue;
+                }
+                capture::DropKind::Other => {
+                    skipped += 1;
+                    continue;
+                }
+                capture::DropKind::Eml => {}
             }
             let Ok(bytes) = std::fs::read(&path) else {
                 skipped += 1;
@@ -2887,7 +3032,7 @@ impl NativeApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            self.import_paths(dropped);
+            self.import_paths(dropped, Some(&ctx));
         }
         self.draw_drop_hint(&ctx);
 
@@ -2993,6 +3138,12 @@ impl NativeApp {
         }
         if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::R)) && !self.palette.open {
             self.reading_mode(&ctx);
+        }
+        if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::O)) && !self.palette.open {
+            self.ocr_image_file(&ctx);
+        }
+        if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::V)) && !self.palette.open {
+            self.voice_note_today();
         }
         self.draw_inbox(&ctx);
         // Ctrl+Alt+arrows: previous/next diary day page.
@@ -3691,7 +3842,11 @@ impl NativeApp {
             self.speak_selected_page();
         }
         if let Some(cid) = editor.transcribe {
-            self.transcribe_audio(&cid);
+            if editor.transcribe_auto {
+                self.transcribe_audio_auto(&cid);
+            } else {
+                self.transcribe_audio(&cid);
+            }
         }
         self.poll_ai_jobs(&ctx);
         // Attachment viewer overlay: may ask to OCR the open image.
@@ -3945,6 +4100,9 @@ impl NativeApp {
                         modals::EncryptMode::Decrypt { file_name } => {
                             self.finish_decrypt_asc(&file_name, &passphrase);
                         }
+                        modals::EncryptMode::Lock { file_name } => {
+                            self.finish_lock_page(&file_name, &passphrase);
+                        }
                     }
                 }
                 self.encrypt.close();
@@ -4134,6 +4292,10 @@ impl NativeApp {
             PaletteCommand::ToggleLargeFont => self.toggle_large_font(ctx),
             PaletteCommand::ReadingMode => self.reading_mode(ctx),
             PaletteCommand::ExportWeekEml => self.export_week_eml(),
+            PaletteCommand::OcrImageFile => self.ocr_image_file(ctx),
+            PaletteCommand::VoiceNoteToday => self.voice_note_today(),
+            PaletteCommand::LockPage => self.begin_lock_page(),
+            PaletteCommand::UnlockPage => self.begin_decrypt_asc(),
             PaletteCommand::CopyVaultPath => self.copy_vault_path(ctx),
             PaletteCommand::RevealVaultFolder => self.reveal_vault_folder(),
             PaletteCommand::TogglePin => self.toggle_pin_selected(),

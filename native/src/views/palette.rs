@@ -101,6 +101,10 @@ pub enum Command {
     ToggleLargeFont,
     ReadingMode,
     ExportWeekEml,
+    OcrImageFile,
+    VoiceNoteToday,
+    LockPage,
+    UnlockPage,
 }
 
 impl Command {
@@ -179,6 +183,10 @@ impl Command {
             Command::ToggleLargeFont => "large_font",
             Command::ReadingMode => "reading_mode",
             Command::ExportWeekEml => "export_week",
+            Command::OcrImageFile => "ocr_image",
+            Command::VoiceNoteToday => "voice_note_today",
+            Command::LockPage => "lock_page",
+            Command::UnlockPage => "unlock_page",
         }
     }
 }
@@ -891,6 +899,10 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (Command::ToggleLargeFont, PaletteCommand { id: "large_font", title: t(locale, Key::CmdLargeFont).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["large","font","accessibility"], &["крупный","шрифт"]), shortcut: None }),
         (Command::ReadingMode, PaletteCommand { id: "reading_mode", title: t(locale, Key::CmdReading).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["reading","zen","large"], &["чтение","крупный"]), shortcut: Some("Ctrl+Shift+R".into()) }),
         (Command::ExportWeekEml, PaletteCommand { id: "export_week", title: t(locale, Key::CmdExportWeek).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["export","week","email","eml"], &["экспорт","неделя","письмо"]), shortcut: None }),
+        (Command::OcrImageFile, PaletteCommand { id: "ocr_image", title: t(locale, Key::CmdOcrImage).into(), hint: t(locale, Key::CmdOcrHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["ocr","image","screenshot","scan","recognize","text"], &["ocr","картинка","скриншот","скан","распознать","текст"]), shortcut: Some("Ctrl+Shift+O".into()) }),
+        (Command::VoiceNoteToday, PaletteCommand { id: "voice_note_today", title: t(locale, Key::CmdVoiceNote).into(), hint: t(locale, Key::CmdVoiceHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["voice","record","mic","audio","dictate","whisper"], &["голос","запись","микрофон","аудио","диктовка"]), shortcut: Some("Ctrl+Shift+V".into()) }),
+        (Command::LockPage, PaletteCommand { id: "lock_page", title: t(locale, Key::CmdLockPage).into(), hint: t(locale, Key::CmdLockHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["lock","encrypt","password","pgp","secret","private"], &["запереть","шифрование","пароль","секрет","приватно"]), shortcut: None }),
+        (Command::UnlockPage, PaletteCommand { id: "unlock_page", title: t(locale, Key::CmdUnlockPage).into(), hint: t(locale, Key::EncryptHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["unlock","decrypt","password","pgp","asc"], &["отпереть","расшифровать","пароль"]), shortcut: None }),
         (
             Command::CopyVaultPath,
             PaletteCommand {
