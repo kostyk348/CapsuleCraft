@@ -9,7 +9,7 @@
 **A local-first daily planner and note editor with no database, no cloud and no accounts —
 every note, task and dataset is a plain, RFC 5322 `.eml` file on your disk.**
 
-Built for everyday use: press `Ctrl+Shift+T` for today's Hobonichi-style day page,
+Built for everyday use: press `Ctrl+Shift+T` for today's Hobonichi-style day page (`Ctrl+Alt+←/→` walks diary days),
 get reminded before deadlines, import your Obsidian vault, and export everything
 back to Markdown with one command. Your files stay readable without the app.
 

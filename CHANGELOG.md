@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), ver
   week, month habit tracker and year grid, from the command palette.
 - **Today in one chord.** `Ctrl+Shift+T` opens today's day page, creating
   it from the template on first use; pressing again never duplicates it.
+  `Ctrl+Alt+←/→` walks previous/next diary days, and the command palette
+  gained Today / Yesterday / Tomorrow day-page commands.
 - **Whole-vault Markdown export.** `export-markdown <dir> --vault <vault>`
   mirrors the folder structure, suffixes name collisions and refuses path
   traversal. Leaving is a feature.

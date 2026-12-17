@@ -1625,7 +1625,37 @@ impl NativeApp {
     /// Hobonichi template on first use. Idempotent: pressing the chord
     /// again just re-selects the same page instead of duplicating it.
     fn open_today(&mut self) {
-        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        self.open_day_offset(0);
+    }
+
+    /// Open the Hobonichi day page `offset` days from today (yesterday,
+    /// tomorrow, ...), creating it on first use. Idempotent per date:
+    /// an existing page for that date is re-selected, never duplicated.
+    fn open_day_offset(&mut self, offset: i64) {
+        let date = (chrono::Local::now().date_naive() + chrono::Duration::days(offset))
+            .format("%Y-%m-%d")
+            .to_string();
+        self.open_day(&date);
+    }
+
+    /// Step to the previous/next diary day relative to the open day page
+    /// (or today when a non-day page is open): Ctrl+Alt+arrows walk the
+    /// diary like turning pages.
+    fn open_adjacent_day(&mut self, delta: i64) {
+        let base = self
+            .selected
+            .and_then(|index| self.vault.capsules.get(index))
+            .and_then(|capsule| {
+                chrono::NaiveDate::parse_from_str(capsule.subject.trim(), "%Y-%m-%d").ok()
+            })
+            .unwrap_or_else(|| chrono::Local::now().date_naive());
+        let date = (base + chrono::Duration::days(delta))
+            .format("%Y-%m-%d")
+            .to_string();
+        self.open_day(&date);
+    }
+
+    fn open_day(&mut self, date: &str) {
         if let Some(index) = self
             .vault
             .capsules
@@ -1638,7 +1668,30 @@ impl NativeApp {
             }
             return;
         }
-        self.new_page_from_template(PageTemplate::HobonichiDay);
+        if !self.save_selected() {
+            return;
+        }
+        match self.vault.create_page(None) {
+            Ok(index) => {
+                let (subject, blocks) = hobonichi_day(self.locale, date);
+                let Some(capsule) = self.vault.capsules.get_mut(index) else {
+                    return;
+                };
+                capsule.subject = subject;
+                capsule.blocks = blocks;
+                self.selected = Some(index);
+                self.dirty = true;
+                self.status = t(self.locale, Key::TemplateCreated).to_string();
+                self.status_error = false;
+                self.save_selected();
+                self.refresh_links();
+                self.toast(t(self.locale, Key::TemplateCreated));
+            }
+            Err(err) => {
+                self.status = err;
+                self.status_error = true;
+            }
+        }
     }
 
     fn toast(&mut self, text: impl Into<String>) {
@@ -2769,6 +2822,16 @@ impl NativeApp {
         if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::T)) && !self.palette.open {
             self.open_today();
         }
+        // Ctrl+Alt+arrows: previous/next diary day page.
+        let alt = ctx.input(|i| i.modifiers.alt);
+        if cmd && alt && !self.palette.open {
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft)) {
+                self.open_adjacent_day(-1);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::ArrowRight)) {
+                self.open_adjacent_day(1);
+            }
+        }
         if cmd && ctx.input(|i| i.key_pressed(egui::Key::D)) && !self.palette.open {
             self.duplicate_selected();
         }
@@ -3871,6 +3934,9 @@ impl NativeApp {
             PaletteCommand::NewHobonichiWeek => self.new_page_from_template(PageTemplate::HobonichiWeek),
             PaletteCommand::NewHobonichiMonth => self.new_page_from_template(PageTemplate::HobonichiMonth),
             PaletteCommand::NewHobonichiYear => self.new_page_from_template(PageTemplate::HobonichiYear),
+            PaletteCommand::OpenToday => self.open_today(),
+            PaletteCommand::OpenYesterday => self.open_day_offset(-1),
+            PaletteCommand::OpenTomorrow => self.open_day_offset(1),
             PaletteCommand::CopyVaultPath => self.copy_vault_path(ctx),
             PaletteCommand::RevealVaultFolder => self.reveal_vault_folder(),
             PaletteCommand::TogglePin => self.toggle_pin_selected(),
@@ -4147,6 +4213,23 @@ mod app_tests {
         app.open_today();
         assert_eq!(app.selected, Some(first));
         assert_eq!(app.vault.capsules.len(), count, "no duplicate day page");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn adjacent_day_walks_the_diary_without_duplicates() {
+        let (mut app, dir) = test_app();
+        app.open_today();
+        let today = app.selected.expect("today selected");
+        app.open_adjacent_day(1);
+        let tomorrow = app.selected.expect("tomorrow selected");
+        assert_ne!(today, tomorrow);
+        let count = app.vault.capsules.len();
+        app.open_adjacent_day(-1);
+        assert_eq!(app.selected, Some(today), "back to the same today page");
+        app.open_day_offset(1);
+        assert_eq!(app.selected, Some(tomorrow), "tomorrow re-selected");
+        assert_eq!(app.vault.capsules.len(), count, "no duplicate day pages");
         let _ = std::fs::remove_dir_all(dir);
     }
 
