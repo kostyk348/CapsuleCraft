@@ -9,8 +9,8 @@ android {
         applicationId = "com.capsulecraft"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "2.12.4"
+        versionCode = 3
+        versionName = "2.13.0"
         ndk {
             // The Rust lib is built for arm64 by CI (cargo ndk); x86_64 can
             // be added for emulator runs.
