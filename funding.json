@@ -1,0 +1,66 @@
+{
+  "$schema": "https://fundingjson.org/schema/v1.1.1.json",
+  "entity": {
+    "description": "Automation engineer in Saint Petersburg (MSc in Control in Technical Systems, LETI, 2025) maintaining open-source industrial and local-first software independently. Architecture and product decisions are mine; implementation is AI-assisted and disclosed as such.",
+    "email": "lain90269@gmail.com",
+    "name": "Konstantin Parashchuk",
+    "role": "maintainer",
+    "type": "individual",
+    "webpageUrl": {
+      "url": "https://github.com/kostyk348"
+    }
+  },
+  "funding": {
+    "channels": [
+      {
+        "address": "",
+        "description": "Direct bank transfer to the maintainer as an individual. Account details shared privately on request to lain90269@gmail.com.",
+        "guid": "bank-transfer",
+        "type": "bank"
+      }
+    ],
+    "plans": [
+      {
+        "amount": 10000,
+        "channels": [
+          "bank-transfer"
+        ],
+        "currency": "USD",
+        "description": "One year of part-time maintainer work: releases across desktop and Android, documentation, importers/exporters, and stewardship of the .eml-based format so user data stays portable for decades.",
+        "frequency": "yearly",
+        "guid": "maintainer-time",
+        "name": "Maintainer time and release engineering",
+        "status": "active"
+      }
+    ]
+  },
+  "projects": [
+    {
+      "description": "Local-first, zero-database knowledge base and daily planner (Rust/egui + React, MIT) where every note is a plain RFC 5322 .eml file, so the data outlives the app and stays readable by any mail tool. Diary pages, tasks with reminders and recurrence, whole-vault Markdown export, Obsidian import, OCR and voice notes with local models, OpenPGP-encrypted pages. Current release v2.13.0. Funding would support maintainer time for releases (including signed Android builds), documentation, importers/exporters and long-term format stewardship.",
+      "guid": "capsulecraft",
+      "licenses": [
+        "spdx:MIT"
+      ],
+      "name": "CapsuleCraft",
+      "repositoryUrl": {
+        "url": "https://github.com/kostyk348/CapsuleCraft"
+      },
+      "tags": [
+        "local-first",
+        "knowledge-base",
+        "note-taking",
+        "pkm",
+        "offline-first",
+        "eml",
+        "diary",
+        "rust",
+        "egui",
+        "privacy"
+      ],
+      "webpageUrl": {
+        "url": "https://github.com/kostyk348/CapsuleCraft"
+      }
+    }
+  ],
+  "version": "v1.1.1"
+}
