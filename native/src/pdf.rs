@@ -52,6 +52,10 @@ pub fn is_bound() -> bool {
     ENGINE.with(|cell| cell.get().is_some())
 }
 
+/// Drop cached parsed documents for an attachment whose bytes were replaced
+/// in place (same cid, new content). Stub: replaced by the document cache.
+pub(crate) fn invalidate_doc(_cid: &str) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

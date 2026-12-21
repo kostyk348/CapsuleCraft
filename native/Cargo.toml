@@ -58,6 +58,15 @@ tokenizers = "0.21"
 # stays on 0.8 — both coexist.
 rand09 = { package = "rand", version = "0.9" }
 
+# Issue #77 — native document formats. Pure Rust, offline:
+# latex-rust is vendored (native/vendor/latex-rust) only because the
+# crates.io 3.0.3 pins egui/epaint to =0.36.2; the vendored copy sets
+# both pins to =0.37.0 and compiles unchanged (0 source edits).
+latex-rust = { path = "vendor/latex-rust", features = ["egui"] }
+roxmltree = "0.21"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+calamine = { version = "0.40", default-features = false, features = ["dates"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 

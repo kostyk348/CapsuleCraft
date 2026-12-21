@@ -41,8 +41,23 @@ pub enum AttachmentAction {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// Open the PDF viewer at a specific page (from a PDF embed block).
+    ViewAt {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+        page: usize,
+    },
     /// Send an image through the OCR engine.
     Ocr { name: String, bytes: Vec<u8> },
+    /// Expand an office attachment (.docx/.xlsx) into native blocks on the
+    /// currently open page. The original attachment stays untouched.
+    ImportOffice {
+        name: String,
+        cid: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
 }
 
 #[derive(Default)]
@@ -73,6 +88,8 @@ pub struct EditorAction {
     /// Transcribe came from a voice-note take (auto), not the button:
     /// a missing Whisper model is a toast, not the catalog modal.
     pub transcribe_auto: bool,
+    /// A block asked for the Integrations catalog (PDF block with no pdfium).
+    pub integrations: bool,
 }
 
 impl EditorAction {
@@ -92,6 +109,7 @@ impl EditorAction {
         self.speak |= other.speak;
         self.transcribe_auto |= other.transcribe_auto;
         self.transcribe = other.transcribe.or_else(|| self.transcribe.take());
+        self.integrations |= other.integrations;
     }
 }
 
@@ -444,6 +462,7 @@ pub fn draw_document(
                                 &mut capsule.attachments,
                                 locale,
                                 wrap_body,
+                                pdfium,
                             );
                             if highlighted {
                                 // Scroll the fresh OCR paragraph into view and
@@ -617,6 +636,51 @@ pub fn draw_document(
                                 }
                                 BlockOp::RequestTranscribe(cid) => {
                                     action.transcribe = Some(cid);
+                                }
+                                BlockOp::AttachFile {
+                                    name,
+                                    cid,
+                                    mime,
+                                    b64,
+                                    size,
+                                } => {
+                                    // Same contract as AttachImage: one copy of
+                                    // the bytes per cid, replacing in place.
+                                    let attachment = crate::mime::Attachment {
+                                        name,
+                                        cid: cid.clone(),
+                                        mime_type: mime,
+                                        content: String::new(),
+                                        size_bytes: size,
+                                        raw_b64: Some(b64),
+                                    };
+                                    match capsule
+                                        .attachments
+                                        .iter_mut()
+                                        .find(|existing| existing.cid == cid)
+                                    {
+                                        Some(existing) => *existing = attachment,
+                                        None => capsule.attachments.push(attachment),
+                                    }
+                                    crate::pdf::invalidate_doc(&cid);
+                                    action.changed = true;
+                                }
+                                BlockOp::OpenViewerAt { cid, page } => {
+                                    if let Some(attachment) =
+                                        capsule.attachments.iter().find(|a| a.cid == cid)
+                                    {
+                                        if let Some(bytes) = attachment_bytes(attachment) {
+                                            action.attachments.push(AttachmentAction::ViewAt {
+                                                name: attachment.name.clone(),
+                                                mime: attachment.mime_type.clone(),
+                                                bytes,
+                                                page,
+                                            });
+                                        }
+                                    }
+                                }
+                                BlockOp::OpenIntegrations => {
+                                    action.integrations = true;
                                 }
                                 BlockOp::SplitParagraph {
                                     before,
@@ -1244,6 +1308,11 @@ pub fn attachments_editor(
             attachment.mime_type.starts_with("image/") || attachment.mime_type == "application/pdf";
         let ocrable =
             attachment.mime_type.starts_with("image/") && attachment.mime_type != "image/svg+xml";
+        let importable = matches!(
+            crate::importers::office::document_kind(&attachment.name),
+            crate::importers::office::DocumentKind::Docx
+                | crate::importers::office::DocumentKind::Xlsx
+        );
         ui.horizontal(|ui| {
             icons::paint(
                 ui.painter(),
@@ -1270,6 +1339,25 @@ pub fn attachments_editor(
                 .clicked()
                 {
                     remove = Some(index);
+                }
+                if importable
+                    && icon_button(
+                        ui,
+                        Icon::Download,
+                        t(locale, Key::ImportIntoPage),
+                        true,
+                        false,
+                    )
+                    .clicked()
+                {
+                    if let Some(bytes) = attachment_bytes(attachment) {
+                        actions.push(AttachmentAction::ImportOffice {
+                            name: attachment.name.clone(),
+                            cid: attachment.cid.clone(),
+                            mime: attachment.mime_type.clone(),
+                            bytes,
+                        });
+                    }
                 }
                 if ocrable
                     && icon_button(
@@ -1346,6 +1434,9 @@ pub(crate) fn guess_mime(name: &str) -> String {
         "svg" => "image/svg+xml",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "drawio" => "application/vnd.jgraph.mxfile",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "ogg" => "audio/ogg",
