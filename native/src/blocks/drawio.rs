@@ -29,6 +29,8 @@ const MAX_DRAWIO_BYTES: usize = 16 * 1024 * 1024;
 /// Above this size the block shows the raw XML editor instead of painting,
 /// so a pathological file cannot stall the frame.
 const MAX_RENDER_BYTES: usize = 512 * 1024;
+/// How many characters of an oversized XML the read-only preview shows.
+const XML_PREVIEW_CHARS: usize = 4000;
 
 // ── Model ───────────────────────────────────────────────────────────────
 
@@ -301,6 +303,12 @@ fn parse_color(raw: &str) -> Option<Color32> {
         return None;
     }
     let hex = value.strip_prefix('#')?;
+    // The length/slice math below is byte-indexed: bail out before touching
+    // it when the payload is not pure ASCII (e.g. `#€`) so we never slice
+    // through a multibyte character.
+    if !hex.is_ascii() {
+        return None;
+    }
     match hex.len() {
         3 => {
             let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
@@ -365,8 +373,17 @@ fn unescape_html(input: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         rest = &rest[pos..];
-        let window = &rest[..rest.len().min(12)];
+        // Char-boundary-safe window: `rest.len().min(12)` is a byte count and
+        // would panic when byte 12 lands inside a multibyte character.
+        let window_end = rest
+            .char_indices()
+            .nth(12)
+            .map(|(index, _)| index)
+            .unwrap_or(rest.len());
+        let window = &rest[..window_end];
         if let Some(semi) = window.find(';') {
+            // `semi` is the byte offset of an ASCII ';', and `rest[0]` is '&'
+            // (also ASCII), so both slices are on char boundaries.
             let entity = &rest[1..semi];
             let replacement: Option<char> = match entity.to_ascii_lowercase().as_str() {
                 "amp" => Some('&'),
@@ -834,7 +851,46 @@ pub fn parse_mxgraph(xml: &str) -> Result<Diagram, String> {
 
 // ── Cache ───────────────────────────────────────────────────────────────
 
-static DIAGRAMS: OnceLock<Mutex<HashMap<u64, Arc<Diagram>>>> = OnceLock::new();
+static DIAGRAMS: OnceLock<Mutex<DiagramCache>> = OnceLock::new();
+/// Maximum entries in `DIAGRAMS` (successes and errors alike).
+const DIAGRAM_CACHE_CAP: usize = 32;
+
+struct DiagramCache {
+    entries: HashMap<u64, Result<Arc<Diagram>, String>>,
+    /// Insertion order for FIFO eviction; oldest key first.
+    order: std::collections::VecDeque<u64>,
+}
+
+impl DiagramCache {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn get(&self, hash: u64) -> Option<Result<Arc<Diagram>, String>> {
+        self.entries.get(&hash).cloned()
+    }
+
+    fn insert(&mut self, hash: u64, value: Result<Arc<Diagram>, String>) {
+        if !self.entries.contains_key(&hash) {
+            // FIFO eviction of a single oldest entry — clearing the whole map
+            // would thrash when a document holds more than `DIAGRAM_CACHE_CAP`
+            // diagrams and re-parse all of them every frame.
+            while self.entries.len() >= DIAGRAM_CACHE_CAP {
+                match self.order.pop_front() {
+                    Some(oldest) => {
+                        self.entries.remove(&oldest);
+                    }
+                    None => break,
+                }
+            }
+            self.order.push_back(hash);
+        }
+        self.entries.insert(hash, value);
+    }
+}
 
 fn hash_xml(xml: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -842,25 +898,30 @@ fn hash_xml(xml: &str) -> u64 {
     hasher.finish()
 }
 
-/// Parsed-diagram cache keyed by a hash of the XML. Errors are never cached.
+/// Parsed-diagram cache keyed by a hash of the XML. Both successes and
+/// failures are cached so a malformed diagram is not re-parsed every frame.
 pub(crate) fn diagram_for(xml: &str) -> Result<Arc<Diagram>, String> {
     let hash = hash_xml(xml);
-    let cache = DIAGRAMS.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache = DIAGRAMS.get_or_init(|| Mutex::new(DiagramCache::new()));
     {
         let map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(diagram) = map.get(&hash) {
-            return Ok(Arc::clone(diagram));
+        if let Some(hit) = map.get(hash) {
+            return hit;
         }
     }
-    let diagram = Arc::new(parse_mxgraph(xml)?);
+    let result = parse_mxgraph(xml).map(Arc::new);
     {
         let mut map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if map.len() >= 32 {
-            map.clear();
-        }
-        map.insert(hash, Arc::clone(&diagram));
+        map.insert(hash, result.clone());
     }
-    Ok(diagram)
+    result
+}
+
+#[cfg(test)]
+fn diagram_cache_len() -> usize {
+    let cache = DIAGRAMS.get_or_init(|| Mutex::new(DiagramCache::new()));
+    let map = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    map.entries.len()
 }
 
 // ── Painting helpers ────────────────────────────────────────────────────
@@ -1012,6 +1073,12 @@ fn save_suggested_name(source_name: &str) -> String {
     }
 }
 
+/// Char-boundary-safe prefix of at most `max_chars` characters, used to show
+/// a bounded read-only summary instead of laying out a multi-megabyte XML.
+fn preview_prefix(content: &str, max_chars: usize) -> String {
+    content.chars().take(max_chars).collect()
+}
+
 fn draw_xml_editor(ui: &mut Ui, content: &mut String, block_id: &str, locale: Locale) -> bool {
     let mut changed = false;
     ScrollArea::vertical()
@@ -1032,6 +1099,47 @@ fn draw_xml_editor(ui: &mut Ui, content: &mut String, block_id: &str, locale: Lo
             }
         });
     changed
+}
+
+/// Read-only, size-bounded preview for oversized XML. Never hands the full
+/// string to `TextEdit`, so galley layout stays cheap.
+fn draw_xml_preview(ui: &mut Ui, preview: &str, block_id: &str) {
+    ScrollArea::vertical()
+        .id_salt(("drawio-xml-preview-scroll", block_id))
+        .max_height(220.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            let mut read_only = preview.to_string();
+            ui.add(
+                TextEdit::multiline(&mut read_only)
+                    .font(FontId::new(11.0, theme::mono()))
+                    .text_color(theme::ink())
+                    .desired_rows(8)
+                    .desired_width(f32::INFINITY)
+                    .interactive(false),
+            );
+        });
+}
+
+fn save_drawio_dialog(
+    ui: &mut Ui,
+    content: &str,
+    source_name: &str,
+    saved_key: egui::Id,
+    locale: Locale,
+) {
+    let suggested = save_suggested_name(source_name);
+    if let Some(path) = crate::util::dialog::FileDialog::new()
+        .set_title(t(locale, Key::DrawioSaveFile))
+        .add_filter("draw.io", &["drawio"])
+        .set_file_name(suggested)
+        .save_file()
+    {
+        if std::fs::write(&path, content.as_bytes()).is_ok() {
+            let now = ui.input(|input| input.time);
+            ui.data_mut(|data| data.insert_temp(saved_key, now));
+        }
+    }
 }
 
 fn paint_diagram(ui: &mut Ui, diagram: &Diagram, zoom: u64, block_id: &str) {
@@ -1349,18 +1457,7 @@ pub fn draw_drawio_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool
                         )
                         .clicked()
                     {
-                        let suggested = save_suggested_name(&source_name);
-                        if let Some(path) = crate::util::dialog::FileDialog::new()
-                            .set_title(t(locale, Key::DrawioSaveFile))
-                            .add_filter("draw.io", &["drawio"])
-                            .set_file_name(suggested)
-                            .save_file()
-                        {
-                            if std::fs::write(&path, content.as_bytes()).is_ok() {
-                                let now = ui.input(|input| input.time);
-                                ui.data_mut(|data| data.insert_temp(saved_key, now));
-                            }
-                        }
+                        save_drawio_dialog(ui, &content, &source_name, saved_key, locale);
                     }
                     let edit_label = if edit_mode {
                         t(locale, Key::DrawioDone)
@@ -1371,13 +1468,29 @@ pub fn draw_drawio_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool
                         edit_mode = !edit_mode;
                         ui.data_mut(|data| data.insert_temp(edit_key, edit_mode));
                     }
-                    if icon_button(ui, Icon::Plus, "Zoom in", zoom < 200, false).clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Plus,
+                        t(locale, Key::CommandZoomIn),
+                        zoom < 200,
+                        false,
+                    )
+                    .clicked()
+                    {
                         zoom = (zoom + 25).min(200);
                         block["data"]["zoom"] = json!(zoom);
                         changed = true;
                     }
                     let _ = hud(ui, &format!("{zoom}%"), theme::muted());
-                    if icon_button(ui, Icon::Minus, "Zoom out", zoom > 50, false).clicked() {
+                    if icon_button(
+                        ui,
+                        Icon::Minus,
+                        t(locale, Key::CommandZoomOut),
+                        zoom > 50,
+                        false,
+                    )
+                    .clicked()
+                    {
                         zoom = zoom.saturating_sub(25).max(50);
                         block["data"]["zoom"] = json!(zoom);
                         changed = true;
@@ -1440,19 +1553,29 @@ pub fn draw_drawio_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool
                     }
                 }
             } else if too_large {
+                // Never feed a >512 KiB string to `TextEdit`: egui layouts the
+                // whole text and would stall the frame. Show a bounded,
+                // char-boundary-safe read-only preview; the stored
+                // `data.content` is left untouched.
                 let _ = hud(ui, t(locale, Key::DrawioFallback), theme::muted());
                 ui.add_space(6.0);
-                if draw_xml_editor(ui, &mut content, &block_id, locale) {
-                    block["data"]["content"] = json!(content);
-                    changed = true;
-                }
+                let preview = preview_prefix(&content, XML_PREVIEW_CHARS);
+                draw_xml_preview(ui, &preview, &block_id);
                 ui.add_space(6.0);
                 let _ = hud(ui, t(locale, Key::DrawioOpenHint), theme::faint());
                 ui.add_space(4.0);
-                if text_button(ui, Some(Icon::Copy), t(locale, Key::DrawioCopyXml), false).clicked()
-                {
-                    ui.ctx().copy_text(content.clone());
-                }
+                ui.horizontal(|ui| {
+                    if text_button(ui, Some(Icon::Copy), t(locale, Key::DrawioCopyXml), false)
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(content.clone());
+                    }
+                    if text_button(ui, Some(Icon::Download), t(locale, Key::DrawioSaveFile), false)
+                        .clicked()
+                    {
+                        save_drawio_dialog(ui, &content, &source_name, saved_key, locale);
+                    }
+                });
             } else if content.trim().is_empty() || edit_mode || parsed.is_err() {
                 let parse_error = !content.trim().is_empty() && parsed.is_err();
                 if parse_error {
@@ -1710,6 +1833,58 @@ mod tests {
     }
 
     #[test]
+    fn color_parsing_rejects_non_ascii_without_panicking() {
+        assert_eq!(parse_color("#€"), None);
+        assert_eq!(parse_color("#€€"), None);
+        assert_eq!(parse_color("#ффф"), None);
+        assert_eq!(parse_color("#12345€"), None);
+        assert_eq!(parse_color("#é"), None);
+        // Valid ASCII forms keep working.
+        assert_eq!(parse_color("#fff"), Some(Color32::from_rgb(255, 255, 255)));
+        assert_eq!(parse_color("#000000"), Some(Color32::from_rgb(0, 0, 0)));
+    }
+
+    #[test]
+    fn unescape_html_handles_multibyte_after_entities() {
+        assert_eq!(unescape_html("&amp;фффффффф"), "&фффффффф");
+        assert_eq!(unescape_html("&nbsp;привет мир"), " привет мир");
+        assert_eq!(unescape_html("a &amp; б &lt; в"), "a & б < в");
+        assert_eq!(
+            unescape_html("&lt;яяяяяяяяяяяяяя&gt;"),
+            "<яяяяяяяяяяяяяя>"
+        );
+        // Unterminated entity before multibyte text stays literal.
+        assert_eq!(unescape_html("&ampфффффффф"), "&ampфффффффф");
+        assert_eq!(unescape_html("&фффффффффффффф"), "&фффффффффффффф");
+    }
+
+    #[test]
+    fn labels_with_entities_before_multibyte_text_parse() {
+        let xml = r#"<mxGraphModel><root>
+<mxCell id="0"/><mxCell id="1" parent="0"/>
+<mxCell id="2" value="&amp;amp;фффффффф" vertex="1" parent="1"><mxGeometry x="0" y="0" width="80" height="40"/></mxCell>
+<mxCell id="3" value="&amp;nbsp;привет мир" vertex="1" parent="1"><mxGeometry x="90" y="0" width="80" height="40"/></mxCell>
+</root></mxGraphModel>"#;
+        let diagram = parse_mxgraph(xml).unwrap();
+        assert_eq!(diagram.vertices.len(), 2);
+        assert_eq!(diagram.vertices[0].label, "&фффффффф");
+        // clean_label trims the decoded label, so the &nbsp; space is dropped.
+        assert_eq!(diagram.vertices[1].label, "привет мир");
+    }
+
+    #[test]
+    fn preview_prefix_is_char_boundary_safe_and_bounded() {
+        let text = "€".repeat(XML_PREVIEW_CHARS + 100);
+        let preview = preview_prefix(&text, XML_PREVIEW_CHARS);
+        assert!(preview.chars().count() <= XML_PREVIEW_CHARS);
+        assert_eq!(preview.chars().count(), XML_PREVIEW_CHARS);
+        assert!(text.starts_with(&preview));
+        assert!(preview.len() > XML_PREVIEW_CHARS); // multibyte: bytes > chars
+        assert_eq!(preview_prefix("abc", 10), "abc");
+        assert_eq!(preview_prefix("", 10), "");
+    }
+
+    #[test]
     fn style_parsing_covers_shapes_align_and_dashes() {
         let xml = r#"<mxGraphModel><root>
 <mxCell id="0"/><mxCell id="1" parent="0"/>
@@ -1785,15 +1960,84 @@ mod tests {
         assert!(decode_drawio_file(&huge).is_err());
     }
 
+    static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn diagram_cache_hit_returns_same_arc() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let xml = format!("{SIMPLE}<!-- cache-{} -->", 42);
         let first = diagram_for(&xml).unwrap();
         let second = diagram_for(&xml).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
-        // Errors are not cached as successes.
-        assert!(diagram_for("<not xml").is_err());
-        assert!(diagram_for("<not xml").is_err());
+        // Errors are cached as errors (not dropped, not mistaken for success).
+        let bad = "<mxGraphModel><root><!-- cache-error -->";
+        let err_a = diagram_for(bad).unwrap_err();
+        let err_b = diagram_for(bad).unwrap_err();
+        assert_eq!(err_a, err_b);
+        assert!(!err_a.is_empty());
+    }
+
+    #[test]
+    fn diagram_cache_evicts_oldest_entry_and_stays_capped() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut first_arc = None;
+        let mut last_xml = String::new();
+        let mut last_arc = None;
+        for index in 0..(DIAGRAM_CACHE_CAP + 8) {
+            let xml = format!("{SIMPLE}<!-- fifo-{index} -->");
+            let arc = diagram_for(&xml).unwrap();
+            if index == 0 {
+                first_arc = Some(Arc::clone(&arc));
+            }
+            last_xml = xml;
+            last_arc = Some(arc);
+        }
+        // The cap holds: inserting 40 diagrams never exceeds 32 entries and
+        // never clears the whole map.
+        assert!(diagram_cache_len() <= DIAGRAM_CACHE_CAP);
+        assert_eq!(diagram_cache_len(), DIAGRAM_CACHE_CAP);
+        // The newest entry is still a cache hit...
+        let again = diagram_for(&last_xml).unwrap();
+        assert!(Arc::ptr_eq(&again, last_arc.as_ref().unwrap()));
+        // ...while the oldest was evicted FIFO, so it parses into a fresh Arc.
+        let oldest_xml = format!("{SIMPLE}<!-- fifo-0 -->");
+        let reread = diagram_for(&oldest_xml).unwrap();
+        assert!(!Arc::ptr_eq(&reread, first_arc.as_ref().unwrap()));
+        assert!(diagram_cache_len() <= DIAGRAM_CACHE_CAP);
+    }
+
+    #[test]
+    fn oversized_block_shows_preview_and_keeps_content_untouched() {
+        let big = format!(
+            "<mxGraphModel><root><!-- {} --></root></mxGraphModel>",
+            "ф".repeat(MAX_RENDER_BYTES) // 2 bytes per char → well over the cap
+        );
+        assert!(big.len() > MAX_RENDER_BYTES);
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 800.0))),
+            ..Default::default()
+        };
+        let mut block = json!({
+            "id": "blk-huge",
+            "type": "drawio",
+            "data": {"content": big.clone(), "zoom": 100, "caption": "", "source_name": "huge.drawio"}
+        });
+        let mut changed = true;
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::new("drawio-huge-test"))
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    changed = draw_drawio_block(ui, &mut block, Locale::En);
+                });
+        });
+        out.textures_delta.clear();
+        assert!(!changed, "oversized preview is read-only");
+        assert_eq!(
+            block["data"]["content"].as_str(),
+            Some(big.as_str()),
+            "stored content must be untouched"
+        );
     }
 
     #[test]

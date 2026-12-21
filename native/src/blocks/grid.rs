@@ -135,21 +135,114 @@ fn cell_text(value: &Value) -> String {
     }
 }
 
+/// Parsed-inline-rows cache: same pattern as [`CSV_CACHE`], keyed by block id
+/// and a hash of the serialized `data.rows` value. Every frame we hash the
+/// rows value (O(cells) bytes, no String allocation thanks to the [`HashSink`]
+/// writer), and only re-parse the JSON into the string table when the hash
+/// changes. The cached table is still cloned once per frame for in-place cell
+/// editing; the snapshot clone is skipped unless the table has formulas.
+const INLINE_CACHE_CAP: usize = 8;
+
+struct InlineRowsEntry {
+    hash: u64,
+    rows: Vec<Vec<String>>,
+    hits: u32,
+}
+
+type InlineCache = HashMap<String, InlineRowsEntry>;
+
+static INLINE_CACHE: OnceLock<Mutex<InlineCache>> = OnceLock::new();
+
+fn inline_cache() -> &'static Mutex<InlineCache> {
+    INLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `std::io::Write` adapter that feeds bytes straight into a `Hasher`, so
+/// `serde_json::to_writer` hashes a JSON value without first building the
+/// serialized String (which would allocate the whole table every frame).
+struct HashSink(std::collections::hash_map::DefaultHasher);
+
+impl std::io::Write for HashSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Hasher::write(&mut self.0, buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Content hash of a JSON rows value. `DefaultHasher` is deterministic within
+/// the process, which is all an in-process cache needs.
+fn rows_hash(rows: &Value) -> u64 {
+    let mut sink = HashSink(std::collections::hash_map::DefaultHasher::new());
+    // Serializing failures (e.g. non-string map keys) are practically
+    // impossible for `data.rows`; whatever was written still feeds the hash.
+    let _ = serde_json::to_writer(&mut sink, rows);
+    sink.0.finish()
+}
+
+fn parse_inline_rows(rows: &[Value]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| {
+            row.as_array()
+                .map(|cells| cells.iter().map(cell_text).collect())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
 /// `data.rows` from an XLSX/DOCX import as a string table, when present.
+#[cfg(test)]
 fn inline_rows(block: &Value) -> Option<Vec<Vec<String>>> {
     let rows = block.get("data")?.get("rows")?.as_array()?;
-    Some(
-        rows.iter()
-            .map(|row| {
-                row.as_array()
-                    .map(|cells| cells.iter().map(cell_text).collect())
-                    .unwrap_or_default()
-            })
-            .collect(),
-    )
+    Some(parse_inline_rows(rows))
+}
+
+/// `data.rows` for drawing, served from the cache while the block id and rows
+/// hash are unchanged. Returns an owned table because cells are edited in
+/// place; only the JSON → string table parse is skipped on a hit.
+fn cached_inline_rows(block: &Value) -> Option<Vec<Vec<String>>> {
+    let rows_value = block.get("data")?.get("rows")?;
+    let rows = rows_value.as_array()?;
+    let block_id = block.get("id").and_then(Value::as_str).unwrap_or("");
+    let hash = rows_hash(rows_value);
+    if let Ok(mut guard) = inline_cache().lock() {
+        if let Some(entry) = guard.get_mut(block_id) {
+            if entry.hash == hash {
+                entry.hits += 1;
+                return Some(entry.rows.clone());
+            }
+        }
+    }
+    let table = parse_inline_rows(rows);
+    store_inline_cache(block_id, hash, &table);
+    Some(table)
+}
+
+/// Insert or refresh the cache entry. At capacity, drop one existing entry
+/// (arbitrary key — HashMap order) instead of clearing the whole map.
+fn store_inline_cache(block_id: &str, hash: u64, table: &[Vec<String>]) {
+    if let Ok(mut guard) = inline_cache().lock() {
+        if guard.len() >= INLINE_CACHE_CAP && !guard.contains_key(block_id) {
+            if let Some(oldest) = guard.keys().next().cloned() {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(
+            block_id.to_string(),
+            InlineRowsEntry {
+                hash,
+                rows: table.to_vec(),
+                hits: 0,
+            },
+        );
+    }
 }
 
 /// True when the block reads its table from inline `data.rows`.
+#[cfg(test)]
 fn uses_inline_rows(block: &Value) -> bool {
     inline_rows(block).is_some_and(|rows| !rows.is_empty())
 }
@@ -171,10 +264,20 @@ fn save_table(
     table: &[Vec<String>],
 ) -> bool {
     if inline {
+        let block_id = block
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let Some(data) = block.get_mut("data").and_then(Value::as_object_mut) else {
             return false;
         };
-        data.insert("rows".to_string(), json!(table));
+        let rows_value = json!(table);
+        let hash = rows_hash(&rows_value);
+        data.insert("rows".to_string(), rows_value);
+        // Refresh the parse cache so the next frame's hash matches and the
+        // freshly edited table is served without re-parsing.
+        store_inline_cache(&block_id, hash, table);
         return true;
     }
     let Some(index) = found else {
@@ -209,7 +312,7 @@ pub fn draw_grid_block(
             || attachment.name == clean
     });
 
-    let inline = inline_rows(block).filter(|rows| !rows.is_empty());
+    let inline = cached_inline_rows(block).filter(|rows| !rows.is_empty());
     let has_rows = inline.is_some();
     let sheet = block
         .get("data")
@@ -269,7 +372,7 @@ pub fn draw_grid_block(
                 return;
             }
 
-            let mut table = match inline.clone() {
+            let mut table = match inline {
                 Some(rows) => rows,
                 None => cached_csv_table(&attachments[found.expect("source_missing checked")]),
             };
@@ -315,8 +418,13 @@ pub fn draw_grid_block(
                 .unwrap_or("")
                 .to_string();
             // Immutable copy for formula resolution: a formula may reference
-            // cells edited in this very frame; they resolve next frame.
-            let snapshot = table.clone();
+            // cells edited in this very frame; they resolve next frame. Only
+            // clone when a formula cell exists (row 0 is the header and is
+            // never evaluated) — plain tables skip this copy entirely.
+            let has_formulas = table.iter().skip(1).any(|row| {
+                row.iter().any(|cell| cell.trim_start().starts_with('='))
+            });
+            let snapshot = has_formulas.then(|| table.clone());
 
             ScrollArea::horizontal()
                 .id_salt((
@@ -347,7 +455,10 @@ pub fn draw_grid_block(
                                     let computed = if expr.is_empty() {
                                         None
                                     } else {
-                                        js_engine::eval_formula(&expr, &snapshot, 0)
+                                        let snapshot = snapshot
+                                            .as_deref()
+                                            .expect("formula scan saw a formula cell");
+                                        js_engine::eval_formula(&expr, snapshot, 0)
                                     };
                                     let text = computed.clone().unwrap_or_else(|| "#ERR".into());
                                     let failed = computed.is_none();
@@ -622,5 +733,79 @@ mod tests {
         assert_eq!(cached_csv_table(&updated), parse_csv("A,B\n1,3"));
         store_csv_cache(&base.cid, "A,B\n9,9", &parse_csv("A,B\n9,9"));
         assert_eq!(cached_csv_table(&base), parse_csv("A,B\n1,2"));
+    }
+
+    /// Hit counter for the inline-rows cache entry owned by `block_id`; a new
+    /// entry (first parse or hash change) starts back at zero.
+    fn inline_cache_hits(block_id: &str) -> u32 {
+        inline_cache()
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(block_id).map(|entry| entry.hits))
+            .unwrap_or(0)
+    }
+
+    /// Identical rows reuse the cached string table; editing a cell changes
+    /// the rows hash and forces a re-parse.
+    #[test]
+    fn inline_rows_cache_reuses_and_invalidates_on_edit() {
+        let mut block = grid_block(json!({
+            "rows": [["A", "B"], ["1", "2"]],
+            "sheet": "S"
+        }));
+        block["id"] = json!("grid-inline-cache-unit");
+
+        let first = cached_inline_rows(&block).expect("rows parsed");
+        assert_eq!(first[1], vec!["1", "2"]);
+        assert_eq!(inline_cache_hits("grid-inline-cache-unit"), 0, "first parse is a miss");
+
+        let second = cached_inline_rows(&block).expect("rows served from cache");
+        assert_eq!(second, first);
+        assert_eq!(inline_cache_hits("grid-inline-cache-unit"), 1, "identical rows must hit the cache");
+
+        block["data"]["rows"][1][1] = json!("3");
+        let edited = cached_inline_rows(&block).expect("rows re-parsed");
+        assert_eq!(edited[1], vec!["1", "3"]);
+        assert_eq!(
+            inline_cache_hits("grid-inline-cache-unit"),
+            0,
+            "changed rows must miss (fresh entry)"
+        );
+    }
+
+    /// Two consecutive draws of the same untouched inline-rows block: the
+    /// first parses, the second hits the cache; editing `data.rows` invalidates.
+    #[test]
+    fn consecutive_frames_reuse_inline_rows_cache() {
+        let mut block = grid_block(json!({
+            "rows": [["H1", "H2"], ["a", "b"], ["c", "d"]]
+        }));
+        block["id"] = json!("grid-frame-cache-test");
+        let mut attachments: Vec<Attachment> = Vec::new();
+        let before = block.clone();
+
+        assert!(!draw_headless(&mut block, &mut attachments));
+        assert_eq!(inline_cache_hits("grid-frame-cache-test"), 0, "frame 1 parses");
+        assert!(!draw_headless(&mut block, &mut attachments));
+        assert_eq!(inline_cache_hits("grid-frame-cache-test"), 1, "frame 2 reuses cache");
+        assert_eq!(block, before, "idle frames never mutate the block");
+
+        // A cell edit lands in `data.rows`; the changed hash must not hit.
+        block["data"]["rows"][1][0] = json!("z");
+        assert!(!draw_headless(&mut block, &mut attachments));
+        assert_eq!(inline_cache_hits("grid-frame-cache-test"), 0, "edited rows re-parse");
+    }
+
+    /// Formula grids take the snapshot path; plain grids skip it. Both render
+    /// headlessly without mutating the block.
+    #[test]
+    fn formula_grid_renders_headlessly() {
+        let mut block = grid_block(json!({
+            "rows": [["Price", "Qty"], ["10", 2], ["30", 4], ["=SUM(A2:A3)", ""]]
+        }));
+        let before = block.clone();
+        let mut attachments: Vec<Attachment> = Vec::new();
+        assert!(!draw_headless(&mut block, &mut attachments));
+        assert_eq!(block, before);
     }
 }

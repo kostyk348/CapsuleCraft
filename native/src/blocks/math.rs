@@ -26,10 +26,21 @@ use crate::{hud, icon_button, text_button};
 /// to the raw-source error view instead of feeding the parser unbounded input.
 const MAX_SOURCE_CHARS: usize = 4096;
 
+/// Worst-case UTF-8 bytes per char (4). A source longer than this many bytes
+/// is oversized by definition, so the byte-length guard skips the char scan.
+const MAX_SOURCE_BYTES: usize = MAX_SOURCE_CHARS * 4;
+
+/// Longest raw-source snippet the error fallback lays out with egui. The full
+/// source stays untouched in `data.content`; this only bounds per-frame text
+/// layout so a pasted megabyte `.tex` file cannot stall the UI.
+const MAX_FALLBACK_CHARS: usize = 300;
+
 /// Em size passed to the typesetter, in points.
 const FONT_SIZE_PT: i64 = 17;
 
-/// Bounded shape cache: cleared wholesale when it reaches this many entries.
+/// Bounded shape cache: when it reaches this many entries, one existing entry
+/// is evicted per insert (never a wholesale clear, which would thrash a page
+/// holding more than this many distinct formulas).
 const CACHE_CAPACITY: usize = 64;
 
 /// Vertical breathing room around the typeset formula, in logical points.
@@ -50,6 +61,32 @@ enum Rendered {
 /// The normalized form is what the cache key hashes and what gets typeset.
 fn normalized_content(source: &str) -> &str {
     source.trim()
+}
+
+/// True when the source exceeds [`MAX_SOURCE_CHARS`]. A byte-length fast path
+/// rejects anything longer than `MAX_SOURCE_CHARS * 4` bytes (worst-case
+/// UTF-8) without scanning a single char; shorter strings count chars once.
+fn is_oversized(source: &str) -> bool {
+    source.len() > MAX_SOURCE_BYTES || source.chars().count() > MAX_SOURCE_CHARS
+}
+
+/// Display-only preview of the raw source for the error fallback: at most
+/// [`MAX_FALLBACK_CHARS`] chars, with a trailing `…` when cut. Returns the
+/// preview and whether truncation happened. `data.content` is never modified.
+fn fallback_preview(source: &str) -> (String, bool) {
+    let preview = crate::util::truncate_chars(normalized_content(source), MAX_FALLBACK_CHARS);
+    // `truncate_chars` only appends `…` when it actually cut text, so a
+    // preview exceeding the cap means the source was truncated.
+    let truncated = preview.chars().count() > MAX_FALLBACK_CHARS;
+    (preview, truncated)
+}
+
+/// Hint shown under a truncated fallback preview (no dedicated i18n key yet).
+fn truncated_hint(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ru => "Исходник обрезан для предпросмотра",
+        Locale::En => "Source truncated for preview",
+    }
 }
 
 /// Load STIX Two Math once per process. Font-loading failure is cached too and
@@ -77,6 +114,27 @@ fn cache_key(content: &str, font_size_pt: i64, ppp: f32, ink: Color32, display: 
 fn shape_cache() -> &'static Mutex<HashMap<u64, RenderedShapes>> {
     static CACHE: OnceLock<Mutex<HashMap<u64, RenderedShapes>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Store `rendered` under `key` and return the entry now cached for it. If
+/// another render won the race, keep its `Arc` (so every later hit shares one
+/// Arc). At capacity, evict a single existing entry instead of clearing the
+/// whole map.
+fn insert_shape(
+    map: &mut HashMap<u64, RenderedShapes>,
+    key: u64,
+    rendered: RenderedShapes,
+) -> RenderedShapes {
+    if let Some(existing) = map.get(&key) {
+        return Arc::clone(existing);
+    }
+    if map.len() >= CACHE_CAPACITY {
+        if let Some(oldest) = map.keys().next().copied() {
+            map.remove(&oldest);
+        }
+    }
+    map.insert(key, Arc::clone(&rendered));
+    rendered
 }
 
 /// Typeset `content`, or return the cached shapes if the same inputs were
@@ -110,15 +168,9 @@ fn shapes_for(
     let rendered: RenderedShapes = Arc::new((shapes, rect));
     if let Ok(mut map) = cache.lock() {
         // Another thread may have rendered the same key while this one was
-        // busy: keep the entry already in the map so every later hit shares
-        // one Arc, and skip inserting a duplicate.
-        if let Some(existing) = map.get(&key) {
-            return Ok(Arc::clone(existing));
-        }
-        if map.len() >= CACHE_CAPACITY {
-            map.clear();
-        }
-        map.insert(key, Arc::clone(&rendered));
+        // busy: `insert_shape` keeps the entry already in the map so every
+        // later hit shares one Arc, and evicts at most one old entry.
+        return Ok(insert_shape(&mut map, key, rendered));
     }
     Ok(rendered)
 }
@@ -130,7 +182,7 @@ fn render_source(source: &str, ink: Color32, display: bool, ppp: f32) -> Rendere
     if source.is_empty() {
         return Rendered::Empty;
     }
-    if source.chars().count() > MAX_SOURCE_CHARS {
+    if is_oversized(source) {
         return Rendered::Error(format!(
             "LaTeX source exceeds {MAX_SOURCE_CHARS} characters"
         ));
@@ -208,6 +260,9 @@ fn draw_preview(
             with_cursor(response, interactive)
         }
         Rendered::Error(err) => {
+            // The raw source can be a pasted megabyte file: lay out a bounded
+            // preview instead of every character, every frame.
+            let (preview, truncated) = fallback_preview(source);
             let area = ui
                 .vertical(|ui| {
                     let badge = hud(ui, t(locale, Key::MathError), theme::bad());
@@ -215,12 +270,16 @@ fn draw_preview(
                     ui.add_space(4.0);
                     ui.add(
                         Label::new(
-                            RichText::new(normalized_content(source))
+                            RichText::new(preview)
                                 .font(FontId::new(12.0, theme::mono()))
                                 .color(theme::muted()),
                         )
                         .wrap(),
                     );
+                    if truncated {
+                        ui.add_space(2.0);
+                        let _ = hud(ui, truncated_hint(locale), theme::faint());
+                    }
                 })
                 .response;
             let response = if interactive {
@@ -255,12 +314,6 @@ pub fn draw_math_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
             bottom: 12,
         })
         .show(ui, |ui| {
-            let mut content = block
-                .get("data")
-                .and_then(|data| data.get("content"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
             let display = block
                 .get("data")
                 .and_then(|data| data.get("display"))
@@ -296,6 +349,12 @@ pub fn draw_math_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
             ui.add_space(8.0);
 
             if editing {
+                let mut content = block
+                    .get("data")
+                    .and_then(|data| data.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let rows = content.lines().count().max(2);
                 let editor = ui.add(
                     TextEdit::multiline(&mut content)
@@ -324,7 +383,14 @@ pub fn draw_math_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
                 // Live preview: edits update the typeset formula every frame.
                 let _ = draw_preview(ui, &content, display, locale, false);
             } else {
-                let preview = draw_preview(ui, &content, display, locale, true);
+                // Borrow the stored source instead of cloning it every frame:
+                // a pasted megabyte `.tex` file must not be copied per frame.
+                let content = block
+                    .get("data")
+                    .and_then(|data| data.get("content"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let preview = draw_preview(ui, content, display, locale, true);
                 if preview.clicked() {
                     editing = true;
                     ui.memory_mut(|m| m.request_focus(editor_id));
@@ -539,5 +605,100 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
+    }
+
+    /// Fallback previews are bounded: long sources get a `…`-terminated
+    /// snippet of at most `MAX_FALLBACK_CHARS` chars, short ones stay intact.
+    #[test]
+    fn fallback_preview_bounds_long_sources_and_keeps_short_ones() {
+        let (short, short_truncated) = fallback_preview("\\frac{");
+        assert!(!short_truncated, "short source must not be marked truncated");
+        assert_eq!(short, "\\frac{");
+
+        let exact = "x".repeat(MAX_FALLBACK_CHARS);
+        let (exact_preview, exact_truncated) = fallback_preview(&exact);
+        assert!(!exact_truncated);
+        assert_eq!(exact_preview.chars().count(), MAX_FALLBACK_CHARS);
+        assert!(!exact_preview.ends_with('…'));
+
+        let over = "y".repeat(MAX_FALLBACK_CHARS + 1);
+        let (over_preview, over_truncated) = fallback_preview(&over);
+        assert!(over_truncated);
+        assert_eq!(over_preview.chars().count(), MAX_FALLBACK_CHARS + 1);
+        assert!(over_preview.ends_with('…'));
+
+        // Multi-byte source: truncation counts chars, not bytes.
+        let wide = "é".repeat(100_000);
+        let (wide_preview, wide_truncated) = fallback_preview(&wide);
+        assert!(wide_truncated);
+        assert_eq!(wide_preview.chars().count(), MAX_FALLBACK_CHARS + 1);
+
+        // Byte-length fast path and char count agree on the boundary.
+        assert!(!is_oversized(&"é".repeat(MAX_SOURCE_CHARS)));
+        assert!(is_oversized(&"é".repeat(MAX_SOURCE_CHARS + 1)));
+        assert!(is_oversized(&"x".repeat(100_000)));
+    }
+
+    /// A 100k-char source renders headlessly without panicking, shows a
+    /// bounded snippet, and leaves the stored `data.content` untouched.
+    #[test]
+    fn oversized_source_renders_headlessly_without_panic() {
+        let huge = "\\frac{a}{b}\n".repeat(10_000);
+        assert!(huge.chars().count() > 100_000);
+        assert_eq!(
+            fallback_preview(&huge).0.chars().count(),
+            MAX_FALLBACK_CHARS + 1
+        );
+
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        let mut block = json!({
+            "id": "math-huge",
+            "type": "math",
+            "data": { "content": huge.clone(), "display": true }
+        });
+        let before = block.clone();
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(!draw_math_block(ui, &mut block, Locale::En));
+            });
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty(), "fallback must still paint something");
+        assert_eq!(block, before, "oversized render must not touch data.content");
+    }
+
+    /// Shape cache eviction drops one entry at capacity; it never clears the
+    /// whole map, and duplicate inserts keep the stored Arc.
+    #[test]
+    fn shape_cache_evicts_one_entry_instead_of_clearing() {
+        let fake = || -> RenderedShapes {
+            Arc::new((Vec::new(), Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0))))
+        };
+        let mut map: HashMap<u64, RenderedShapes> = HashMap::new();
+        for key in 0..CACHE_CAPACITY as u64 {
+            insert_shape(&mut map, key, fake());
+        }
+        assert_eq!(map.len(), CACHE_CAPACITY);
+
+        let inserted = insert_shape(&mut map, CACHE_CAPACITY as u64, fake());
+        assert_eq!(
+            map.len(),
+            CACHE_CAPACITY,
+            "evicts exactly one entry, not the whole map"
+        );
+        assert!(map.contains_key(&(CACHE_CAPACITY as u64)));
+        let survivors = (0..CACHE_CAPACITY as u64)
+            .filter(|key| map.contains_key(key))
+            .count();
+        assert_eq!(survivors, CACHE_CAPACITY - 1, "all but one old entry survive");
+
+        // Re-inserting an existing key returns the already-cached Arc.
+        let again = insert_shape(&mut map, CACHE_CAPACITY as u64, fake());
+        assert!(Arc::ptr_eq(&inserted, &again));
+        assert_eq!(map.len(), CACHE_CAPACITY);
     }
 }

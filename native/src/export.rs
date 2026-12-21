@@ -325,7 +325,7 @@ fn render_block(block: &Value, out: &mut String) {
             let page = data
                 .get("page")
                 .and_then(Value::as_u64)
-                .map(|p| p + 1)
+                .map(|p| p.saturating_add(1))
                 .unwrap_or(1);
             out.push_str(&format!(
                 "> 📄 **PDF** — attachment: `{}` (p. {page})\n\n",

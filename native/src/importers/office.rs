@@ -7,7 +7,9 @@
 //! already in the crate tree); XLSX is read with `calamine` (values, dates
 //! and merged cells handled correctly).
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::{Cursor, Read, Seek};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -34,13 +36,15 @@ pub enum DocumentKind {
 }
 
 /// Sniff the document kind from a file name (lowercased extension).
+/// `.xls`/`.xlsb`/`.ods` route to the same spreadsheet path as `.xlsx` —
+/// `calamine::open_workbook_auto_from_rs` reads all four formats.
 pub fn document_kind(name: &str) -> DocumentKind {
     let lower = name.to_ascii_lowercase();
     match lower.rsplit('.').next().unwrap_or("") {
         "pdf" => DocumentKind::Pdf,
         "drawio" => DocumentKind::Drawio,
         "docx" => DocumentKind::Docx,
-        "xlsx" => DocumentKind::Xlsx,
+        "xlsx" | "xls" | "xlsb" | "ods" => DocumentKind::Xlsx,
         "csv" => DocumentKind::Csv,
         "md" | "markdown" => DocumentKind::Markdown,
         _ => DocumentKind::Unknown,
@@ -63,9 +67,54 @@ pub struct OfficeImport {
 const MAX_XLSX_ROWS: usize = 5000;
 /// Hard cap on columns imported from one worksheet.
 const MAX_XLSX_COLS: usize = 128;
+/// Zip-bomb pre-check: refuse a workbook whose worksheet XML parts declare
+/// more uncompressed bytes than this. calamine materialises whole sheets in
+/// memory before the row/column caps above apply, so the caps alone do not
+/// bound a tiny, highly-compressed file that expands to gigabytes.
+const MAX_XLSX_SHEET_UNCOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+/// Ceiling on the summed uncompressed size of every worksheet part.
+const MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Refuse a workbook before calamine materialises it when any worksheet XML
+/// part (`xl/worksheets/*.xml`) declares an uncompressed size above
+/// `max_sheet_bytes`, or the sheets together exceed
+/// `MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES`. Reads only the zip directory sizes, so
+/// nothing is inflated here.
+fn check_xlsx_zip_bomb(bytes: &[u8], max_sheet_bytes: u64) -> Result<(), String> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|err| {
+        format!("could not read the spreadsheet (not a valid .xlsx/.ods workbook?): {err}")
+    })?;
+    let mut total: u64 = 0;
+    for index in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(index) else {
+            continue;
+        };
+        let Ok(name) = entry.name() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !(lower.starts_with("xl/worksheets/") && lower.ends_with(".xml")) {
+            continue;
+        }
+        let size = entry.size();
+        if size > max_sheet_bytes {
+            return Err(format!(
+                "the spreadsheet is too large to import: worksheet `{name}` expands to {size} bytes (limit {max_sheet_bytes} bytes)"
+            ));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES {
+            return Err(format!(
+                "the spreadsheet is too large to import: its worksheets expand to more than {MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Parse a `.xlsx` into one `data_grid_view` block per sheet (inline `rows`).
 pub fn xlsx_to_blocks(bytes: &[u8], source_cid: &str) -> Result<OfficeImport, String> {
+    check_xlsx_zip_bomb(bytes, MAX_XLSX_SHEET_UNCOMPRESSED_BYTES)?;
     let mut workbook = open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|err| {
         format!("could not read the spreadsheet (not a valid .xlsx/.ods workbook?): {err}")
     })?;
@@ -295,6 +344,7 @@ pub fn docx_to_blocks(bytes: &[u8], source_cid: &str) -> Result<OfficeImport, St
     let mut ctx = DocxCtx {
         archive,
         source_cid: source_cid.to_string(),
+        media_scope: format!("media-{:016x}", source_hash(source_cid)),
         styles,
         numbering,
         rels,
@@ -776,9 +826,24 @@ fn image_magic_ok(extension: &str, bytes: &[u8]) -> bool {
 
 // ---- document walking context ---------------------------------------------
 
+/// Short, stable fingerprint of a source document cid, used to scope embedded
+/// media cids: two different `.docx` files that both embed
+/// `word/media/image1.png` must never collide (the second import would
+/// otherwise show or overwrite the first document's picture), while
+/// re-importing the SAME document still yields identical cids so the shell
+/// replaces its attachments in place.
+fn source_hash(source_cid: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    source_cid.hash(&mut hasher);
+    hasher.finish()
+}
+
 struct DocxCtx<'a> {
     archive: ZipArchive<Cursor<&'a [u8]>>,
     source_cid: String,
+    /// `media-<16 hex digits of source_hash(source_cid)>`: prefix that scopes
+    /// every embedded media cid to this document.
+    media_scope: String,
     styles: HashMap<String, StyleInfo>,
     numbering: Numbering,
     rels: HashMap<String, Rel>,
@@ -871,7 +936,7 @@ impl<'a> DocxCtx<'a> {
                 self.blocks.push(json!({
                     "id": new_block_id("image"),
                     "type": "image",
-                    "data": { "cid": format!("cid:<{cid}>"), "caption": "", "width": 100 }
+                    "data": { "cid": format!("cid:{cid}"), "caption": "", "width": 100 }
                 }));
             }
         }
@@ -936,7 +1001,7 @@ impl<'a> DocxCtx<'a> {
             .unwrap_or("image")
             .to_string();
         let ordinal = self.attachments.len() + 1;
-        let cid = format!("media-{ordinal}-{file_name}@capsuleos");
+        let cid = format!("{}-{ordinal}-{file_name}@capsuleos", self.media_scope);
         let encoded = BASE64.encode(&bytes);
         self.attachments.push(Attachment {
             name: file_name,
@@ -1189,6 +1254,16 @@ mod tests {
         block.get("type").and_then(Value::as_str).unwrap_or("")
     }
 
+    /// The media cid the DOCX importer assigns to an embedded file of
+    /// `source_cid`: scoped by a short hash of the source document so two
+    /// documents never collide, but stable across re-imports of the same one.
+    fn media_cid(source_cid: &str, ordinal: usize, file: &str) -> String {
+        format!(
+            "media-{:016x}-{ordinal}-{file}@capsuleos",
+            source_hash(source_cid)
+        )
+    }
+
     // ---- DOCX fixtures ---------------------------------------------------
 
     const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
@@ -1285,7 +1360,7 @@ mod tests {
         assert_eq!(imported.attachments.len(), 1);
         assert_eq!(
             imported.attachments[0].cid,
-            "media-1-image1.png@capsuleos"
+            media_cid("cid-deflate", 1, "image1.png")
         );
     }
 
@@ -1360,17 +1435,86 @@ mod tests {
         assert_eq!(imported.attachments.len(), 1);
         let attachment = &imported.attachments[0];
         assert_eq!(attachment.name, "image1.png");
-        assert_eq!(attachment.cid, "media-1-image1.png@capsuleos");
+        assert_eq!(attachment.cid, media_cid("src-cid-1", 1, "image1.png"));
         assert_eq!(attachment.mime_type, "image/png");
         assert_eq!(attachment.size_bytes, tiny_png().len());
         assert!(attachment.content.is_empty());
         let raw = attachment.raw_b64.as_deref().expect("raw_b64 present");
         assert_eq!(BASE64.decode(raw).expect("valid base64"), tiny_png());
 
-        assert_eq!(blocks[12]["data"]["cid"], "cid:<media-1-image1.png@capsuleos>");
-        assert_eq!(blocks[13]["data"]["cid"], "cid:<media-1-image1.png@capsuleos>");
+        // Image blocks reference the attachment cid as "cid:" followed by the
+        // attachment cid — no angle brackets (blocks/image.rs trims only the
+        // "cid:" prefix, so brackets made the lookup fail and the picture
+        // render as empty).
+        let expected_cid = format!("cid:{}", media_cid("src-cid-1", 1, "image1.png"));
+        assert_eq!(blocks[12]["data"]["cid"], expected_cid.as_str());
+        assert_eq!(blocks[13]["data"]["cid"], expected_cid.as_str());
+        assert!(
+            !expected_cid.contains('<') && !expected_cid.contains('>'),
+            "image cid must not carry angle brackets: {expected_cid}"
+        );
         assert_eq!(blocks[12]["data"]["caption"], "");
         assert_eq!(blocks[12]["data"]["width"], 100);
+    }
+
+    #[test]
+    fn docx_embedded_media_cids_are_scoped_to_the_source_document() {
+        let bytes = sample_docx();
+
+        // Two different documents that both embed word/media/image1.png must
+        // get different cids, or the second import would show (and overwrite)
+        // the first document's picture.
+        let first = docx_to_blocks(&bytes, "first.docx@capsuleos").expect("first docx");
+        let second = docx_to_blocks(&bytes, "second.docx@capsuleos").expect("second docx");
+        assert_eq!(first.attachments.len(), 1);
+        assert_eq!(second.attachments.len(), 1);
+        let first_cid = first.attachments[0].cid.clone();
+        let second_cid = second.attachments[0].cid.clone();
+        assert_ne!(
+            first_cid, second_cid,
+            "media cids must not collide across source documents"
+        );
+        assert_eq!(first_cid, media_cid("first.docx@capsuleos", 1, "image1.png"));
+        assert_eq!(
+            second_cid,
+            media_cid("second.docx@capsuleos", 1, "image1.png")
+        );
+        for cid in [&first_cid, &second_cid] {
+            assert!(cid.starts_with("media-"), "unexpected cid prefix: {cid}");
+            assert!(
+                cid.ends_with("-1-image1.png@capsuleos"),
+                "unexpected cid suffix: {cid}"
+            );
+        }
+
+        // Re-importing the SAME document yields identical cids (and image-block
+        // references), so the shell's replace-in-place updates the same
+        // attachment instead of accumulating copies.
+        let again = docx_to_blocks(&bytes, "first.docx@capsuleos").expect("re-import");
+        assert_eq!(again.attachments.len(), 1);
+        assert_eq!(again.attachments[0].cid, first_cid);
+        let image_cids = |imported: &OfficeImport| -> Vec<String> {
+            imported
+                .blocks
+                .iter()
+                .filter(|block| block_type(block) == "image")
+                .map(|block| {
+                    block["data"]["cid"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect()
+        };
+        let expected_image_cid = format!("cid:{first_cid}");
+        assert_eq!(
+            image_cids(&first),
+            vec![expected_image_cid.clone(), expected_image_cid.clone()]
+        );
+        assert_eq!(image_cids(&again), image_cids(&first));
+        // The image block's cid is literally "cid:" + the attachment cid.
+        assert_eq!(first.blocks[12]["data"]["cid"], expected_image_cid.as_str());
+        assert_eq!(second.blocks[12]["data"]["cid"], format!("cid:{second_cid}"));
     }
 
     #[test]
@@ -1595,6 +1739,83 @@ mod tests {
         assert_eq!(rows.len(), MAX_XLSX_ROWS);
         assert_eq!(rows[0], json!(["1"]));
         assert_eq!(rows[MAX_XLSX_ROWS - 1], json!(["5000"]));
+    }
+
+    /// Patch the declared uncompressed size of one zip entry in both the local
+    /// file header and the central directory header — lets a test simulate a
+    /// zip bomb (tiny archive, huge declared expansion) without generating
+    /// 64 MB of real data. Returns false if the entry was not found.
+    fn bump_declared_uncompressed_size(archive: &mut [u8], entry: &str, size: u32) -> bool {
+        let mut patched = false;
+        let mut offset = 0;
+        while offset + 4 <= archive.len() {
+            let sig = &archive[offset..offset + 4];
+            // (name-len field, extra-len field, size field, name start)
+            let (name_len_at, extra_len_at, size_at, name_at) = if sig == b"PK\x03\x04" {
+                if offset + 30 > archive.len() {
+                    break;
+                }
+                (offset + 26, offset + 28, offset + 22, offset + 30)
+            } else if sig == b"PK\x01\x02" {
+                if offset + 46 > archive.len() {
+                    break;
+                }
+                (offset + 28, offset + 30, offset + 24, offset + 46)
+            } else {
+                offset += 1;
+                continue;
+            };
+            let name_len = u16::from_le_bytes([archive[name_len_at], archive[name_len_at + 1]]) as usize;
+            let extra_len = u16::from_le_bytes([archive[extra_len_at], archive[extra_len_at + 1]]) as usize;
+            if name_at + name_len <= archive.len()
+                && &archive[name_at..name_at + name_len] == entry.as_bytes()
+            {
+                archive[size_at..size_at + 4].copy_from_slice(&size.to_le_bytes());
+                patched = true;
+                offset = name_at + name_len + extra_len;
+            } else {
+                offset += 4;
+            }
+        }
+        patched
+    }
+
+    #[test]
+    fn xlsx_zip_bomb_sheets_are_refused_before_materialising() {
+        // A normal workbook passes the production pre-check.
+        let bytes = sample_xlsx();
+        assert!(
+            check_xlsx_zip_bomb(&bytes, MAX_XLSX_SHEET_UNCOMPRESSED_BYTES).is_ok(),
+            "a normal workbook must pass the zip-bomb pre-check"
+        );
+
+        // A sheet over the cap is refused with a clear, named error (a tiny
+        // cap lets the real fixture exercise the rejection path).
+        let err = check_xlsx_zip_bomb(&bytes, 8).expect_err("oversized sheet must be refused");
+        let lower = err.to_lowercase();
+        assert!(
+            lower.contains("too large") && err.contains("worksheet"),
+            "error should name the worksheet and say it is too large: {err}"
+        );
+
+        // Zip bomb: a tiny archive whose worksheet entry CLAIMS to expand past
+        // the 64 MB cap. xlsx_to_blocks must refuse it from the zip metadata
+        // alone, before calamine inflates anything.
+        let mut bomb = sample_xlsx();
+        assert!(
+            bump_declared_uncompressed_size(
+                &mut bomb,
+                "xl/worksheets/sheet1.xml",
+                (MAX_XLSX_SHEET_UNCOMPRESSED_BYTES + 1) as u32
+            ),
+            "fixture should contain the sheet entry"
+        );
+        let err = xlsx_to_blocks(&bomb, "cid-bomb").expect_err("zip bomb must be refused");
+        assert!(
+            err.to_lowercase().contains("too large")
+                && err.contains("xl/worksheets/sheet1.xml"),
+            "error should name the oversized worksheet: {err}"
+        );
     }
 
     #[test]

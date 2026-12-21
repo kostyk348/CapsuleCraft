@@ -101,11 +101,37 @@ fn pick_pdf(locale: Locale) -> Option<(String, String, String, usize)> {
     Some((name, cid, b64, size))
 }
 
+/// The current rendered page for one `(cid, size, generation)`. The struct
+/// lives in egui's temp store so only ONE full-page GPU texture is pinned per
+/// attachment: flipping to another page or width bucket overwrites the entry
+/// and the dropped [`egui::TextureHandle`] frees the old texture (the old
+/// per-page keys kept ~one full-page texture alive for every page visited).
+#[derive(Clone)]
+struct CurrentPage {
+    page: usize,
+    bucket: u32,
+    pages: usize,
+    handle: egui::TextureHandle,
+}
+
 /// The rendered page texture and page count for `(cid, size, page, bucket)`.
-/// The texture and the decoded bytes live in egui's temp store, so the
-/// per-frame path is a hash lookup: base64 is decoded once per attachment and
-/// pdfium only runs on a texture-cache miss (and even then the parsed document
-/// comes from `crate::pdf`'s LRU).
+/// The texture, the decoded bytes and the failure message live in egui's temp
+/// store, so the per-frame path is a hash lookup: base64 is decoded once per
+/// attachment, a failed render is remembered instead of re-entering pdf.rs
+/// every frame, and pdfium only runs on a texture-cache miss (and even then
+/// the parsed document comes from `crate::pdf`'s LRU).
+///
+/// Every key carries `crate::pdf::generation(cid)`: `invalidate_doc` bumps it
+/// when an attachment is replaced in place, so a same-length replacement
+/// cannot be served the previous document's bytes, texture or error.
+///
+/// Choice of error key: the failure is cached per `(cid, size, generation,
+/// page, bucket)` (the finding-1 key), NOT per document. A valid document can
+/// fail for one stale out-of-range page, and the block recovers by probing
+/// page 0 and clamping; a document-wide error entry would poison that probe
+/// and strand the block on the error card forever. Per-page entries are a
+/// handful of small strings (the block renders one page at a time), so they
+/// are not the unbounded GPU-resource problem the texture cache was.
 fn page_texture(
     ui: &Ui,
     cid: &str,
@@ -115,48 +141,76 @@ fn page_texture(
     bucket: u32,
 ) -> Result<(egui::TextureHandle, usize), String> {
     let size = attachment.size_bytes;
-    let tex_id = egui::Id::new(("pdf-embed-tex", cid, size, page, bucket));
-    let pages_id = egui::Id::new(("pdf-embed-pages", cid, size));
-    if let Some(handle) = ui.data(|data| data.get_temp::<egui::TextureHandle>(tex_id)) {
-        if let Some(pages) = ui.data(|data| data.get_temp::<usize>(pages_id)) {
-            return Ok((handle, pages));
+    let generation = crate::pdf::generation(cid);
+    let current_id = egui::Id::new(("pdf-embed-current", cid, size, generation));
+    let err_id = egui::Id::new(("pdf-embed-err", cid, size, generation, page, bucket));
+
+    // Negative cache first: a corrupt document or a bad pdfium path must not
+    // re-decode, re-open and re-render on every frame.
+    if let Some(message) = ui.data(|data| data.get_temp::<String>(err_id)) {
+        return Err(message);
+    }
+    if let Some(current) = ui.data(|data| data.get_temp::<CurrentPage>(current_id)) {
+        if current.page == page && current.bucket == bucket {
+            return Ok((current.handle, current.pages));
         }
-        // Texture without its page count (the temp store evicted one and not
-        // the other): fall through and render again — the new texture
-        // replaces the orphaned entry below.
-        drop(handle);
+        // Another page/bucket falls through; the entry stored below replaces
+        // it on success, dropping (and freeing) the old GPU texture.
     }
 
-    let bytes_id = egui::Id::new(("pdf-embed-bytes", cid, size));
-    let bytes: Arc<Vec<u8>> = match ui.data(|data| data.get_temp::<Arc<Vec<u8>>>(bytes_id)) {
-        Some(bytes) => bytes,
-        None => {
-            let raw = attachment.raw_b64.as_deref().unwrap_or("");
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(raw)
-                .map_err(|error| format!("pdf decode: {error}"))?;
-            if decoded.is_empty() {
-                return Err("pdf: attachment has no bytes".to_string());
+    let outcome = (|| -> Result<(egui::TextureHandle, usize), String> {
+        let bytes_id = egui::Id::new(("pdf-embed-bytes", cid, size, generation));
+        let bytes: Arc<Vec<u8>> = match ui.data(|data| data.get_temp::<Arc<Vec<u8>>>(bytes_id)) {
+            Some(bytes) => bytes,
+            None => {
+                let raw = attachment.raw_b64.as_deref().unwrap_or("");
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(raw)
+                    .map_err(|error| format!("pdf decode: {error}"))?;
+                if decoded.is_empty() {
+                    return Err("pdf: attachment has no bytes".to_string());
+                }
+                let bytes = Arc::new(decoded);
+                ui.data_mut(|data| data.insert_temp(bytes_id, bytes.clone()));
+                bytes
             }
-            let bytes = Arc::new(decoded);
-            ui.data_mut(|data| data.insert_temp(bytes_id, bytes.clone()));
-            bytes
-        }
-    };
+        };
 
-    let key = crate::pdf::cache_key(cid, size);
-    let (image, pages) =
-        crate::pdf::render_page_cached(&key, lib, bytes.as_slice(), page, bucket as f32)?;
-    let handle = ui.ctx().load_texture(
-        format!("pdf-embed-{cid}-{page}-{bucket}"),
-        image,
-        egui::TextureOptions::LINEAR,
-    );
-    ui.data_mut(|data| {
-        data.insert_temp(tex_id, handle.clone());
-        data.insert_temp(pages_id, pages);
-    });
-    Ok((handle, pages))
+        let key = crate::pdf::cache_key(cid, size);
+        let (image, pages) =
+            crate::pdf::render_page_cached(&key, lib, bytes.as_slice(), page, bucket as f32)?;
+        let handle = ui.ctx().load_texture(
+            format!("pdf-embed-{cid}-{generation}-{page}-{bucket}"),
+            image,
+            egui::TextureOptions::LINEAR,
+        );
+        // Overwriting replaces (and drops) any other page/bucket entry, so
+        // at most one full-page texture is alive per attachment.
+        ui.data_mut(|data| {
+            data.insert_temp(
+                current_id,
+                CurrentPage {
+                    page,
+                    bucket,
+                    pages,
+                    handle: handle.clone(),
+                },
+            );
+        });
+        Ok((handle, pages))
+    })();
+
+    match outcome {
+        Ok(ok) => {
+            // A later success clears a failure remembered for this page/bucket.
+            ui.data_mut(|data| data.remove::<String>(err_id));
+            Ok(ok)
+        }
+        Err(message) => {
+            ui.data_mut(|data| data.insert_temp(err_id, message.clone()));
+            Err(message)
+        }
+    }
 }
 
 /// Single-line caption field bound to `data.caption`.
@@ -677,6 +731,142 @@ mod tests {
         assert!(!changed);
         assert!(op.is_none());
         assert_eq!(block, before);
+    }
+
+    fn broken_pdf_attachment(cid: &str) -> Attachment {
+        let bytes = b"definitely not a pdf";
+        Attachment {
+            name: "broken.pdf".to_string(),
+            cid: cid.to_string(),
+            mime_type: "application/pdf".to_string(),
+            content: String::new(),
+            size_bytes: bytes.len(),
+            raw_b64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+        }
+    }
+
+    /// Run one headless egui pass against `ctx` and return what the closure
+    /// produced. Texture uploads are dropped instead of painted.
+    fn run_pass<R>(ctx: &egui::Context, f: impl FnOnce(&mut Ui) -> R) -> R {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut f = Some(f);
+        let mut slot: Option<R> = None;
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::new("pdf-embed-page-texture-test"))
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(ctx, |ui| {
+                    ui.vertical(|ui| {
+                        if let Some(f) = f.take() {
+                            slot = Some(f(ui));
+                        }
+                    });
+                });
+        });
+        out.textures_delta.clear();
+        slot.expect("the pass must run the closure once")
+    }
+
+    /// `expect_err` without requiring `Debug` on the `TextureHandle` in `Ok`.
+    fn expect_failure(result: Result<(egui::TextureHandle, usize), String>, what: &str) -> String {
+        match result {
+            Ok((_, pages)) => panic!("{what} (got a page texture with {pages} pages)"),
+            Err(message) => message,
+        }
+    }
+
+    #[test]
+    fn page_texture_caches_a_failed_render_across_frames() {
+        // Garbage bytes + a non-existent pdfium library: the failure must be
+        // remembered, so the second call returns the cached error string
+        // without re-decoding or re-entering pdf.rs.
+        let cid = "broken.pdf@capsuleos";
+        let attachment = broken_pdf_attachment(cid);
+        let lib = Path::new("/definitely/not/here/libpdfium.so");
+        let ctx = egui::Context::default();
+        let first = expect_failure(
+            run_pass(&ctx, |ui| page_texture(ui, cid, &attachment, lib, 0, 512)),
+            "a missing engine must fail",
+        );
+        let second = expect_failure(
+            run_pass(&ctx, |ui| page_texture(ui, cid, &attachment, lib, 0, 512)),
+            "the cached failure must stay a failure",
+        );
+        assert_eq!(first, second, "second call must return the cached error");
+        assert!(
+            first.contains("pdfium"),
+            "the error should name the engine: {first}"
+        );
+        let err_id = egui::Id::new((
+            "pdf-embed-err",
+            cid,
+            attachment.size_bytes,
+            crate::pdf::generation(cid),
+            0usize,
+            512u32,
+        ));
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<String>(err_id)).as_deref(),
+            Some(first.as_str())
+        );
+    }
+
+    #[test]
+    fn replacing_the_attachment_ignores_the_old_generation_error() {
+        let cid = "replaced.pdf@capsuleos";
+        let attachment = broken_pdf_attachment(cid);
+        let lib = Path::new("/definitely/not/here/libpdfium.so");
+        let ctx = egui::Context::default();
+        let bucket = 512u32;
+        let sentinel = "sentinel: stale failure".to_string();
+        let old_id = egui::Id::new((
+            "pdf-embed-err",
+            cid,
+            attachment.size_bytes,
+            crate::pdf::generation(cid),
+            0usize,
+            bucket,
+        ));
+        // Seed the negative cache for the current generation: the block must
+        // return the sentinel without touching pdf.rs.
+        ctx.data_mut(|data| data.insert_temp(old_id, sentinel.clone()));
+        let cached = expect_failure(
+            run_pass(&ctx, |ui| page_texture(ui, cid, &attachment, lib, 0, bucket)),
+            "the seeded failure must come back",
+        );
+        assert_eq!(cached, sentinel);
+
+        // An in-place replace bumps the generation: the sentinel is
+        // unreachable and a fresh render is attempted (and cached under the
+        // new generation's key).
+        crate::pdf::invalidate_doc(cid);
+        let fresh = expect_failure(
+            run_pass(&ctx, |ui| page_texture(ui, cid, &attachment, lib, 0, bucket)),
+            "a missing engine still fails after a replace",
+        );
+        assert_ne!(fresh, sentinel, "old generation's error must not be reused");
+        assert!(
+            fresh.contains("pdfium"),
+            "the fresh attempt should reach pdf.rs: {fresh}"
+        );
+        let new_id = egui::Id::new((
+            "pdf-embed-err",
+            cid,
+            attachment.size_bytes,
+            crate::pdf::generation(cid),
+            0usize,
+            bucket,
+        ));
+        assert_ne!(new_id, old_id);
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<String>(new_id)).as_deref(),
+            Some(fresh.as_str())
+        );
     }
 }
 

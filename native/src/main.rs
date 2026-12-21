@@ -433,6 +433,10 @@ struct NativeApp {
     saved_search_cursor: usize,
     /// Open attachment viewer (image/PDF overlay).
     viewer: Option<viewer::ViewerState>,
+    /// Cached pdfium library path (`None` = not probed yet, `Some(None)` =
+    /// probe ran and the component is not installed). Probed once instead of
+    /// walking the components directory on every frame of every page.
+    pdfium_path: Option<Option<PathBuf>>,
     /// Inline page previews (images + PDF first pages), cached per session.
     previews: preview::PreviewCache,
     /// Running local OCR engine actor (process lives in a worker thread).
@@ -650,6 +654,7 @@ impl NativeApp {
             saved_search_cursor: 0,
             viewer: None,
             previews: preview::PreviewCache::default(),
+            pdfium_path: None,
             ocr: None,
             ocr_model_dir: None,
             ocr_job: None,
@@ -2746,12 +2751,26 @@ impl NativeApp {
             .set_title(t(self.locale, Key::ImportDocumentTitle))
             .add_filter(
                 t(self.locale, Key::CommandImportDocHint),
-                &["pdf", "drawio", "docx", "xlsx", "csv", "md", "markdown"],
+                &["pdf", "drawio", "docx", "xlsx", "xls", "xlsb", "ods", "csv", "md", "markdown"],
             )
             .pick_file()
         else {
             return;
         };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            self.toast(t(self.locale, Key::ImportDocFailed));
+            return;
+        };
+        // Guard before reading: a huge file would be read whole and
+        // base64-encoded (2.5× memory). 32 MiB covers real notes, decks
+        // and PDFs without letting a stray archive freeze the app.
+        if metadata.len() > 32 * 1024 * 1024 {
+            self.toast(format!(
+                "{}: file is larger than 32 MiB",
+                t(self.locale, Key::ImportDocFailed)
+            ));
+            return;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             self.toast(t(self.locale, Key::ImportDocFailed));
             return;
@@ -2850,6 +2869,11 @@ impl NativeApp {
                 return Err(t(locale, Key::ImportDocUnsupported).to_string());
             }
         }
+        if new_blocks.is_empty() {
+            // Nothing readable in the document: fail BEFORE touching the page,
+            // so a re-import of an empty file never deletes earlier blocks.
+            return Err("document has no readable content".to_string());
+        }
         let Some(index) = self.selected else {
             return Err(t(locale, Key::NoPageForImport).to_string());
         };
@@ -2873,9 +2897,6 @@ impl NativeApp {
                 !(from_import && same_source)
             });
         }
-        if new_blocks.is_empty() {
-            return Err("document has no readable content".to_string());
-        }
         capsule.blocks.extend(new_blocks);
         for attachment in new_attachments {
             match capsule
@@ -2887,6 +2908,9 @@ impl NativeApp {
                 None => capsule.attachments.push(attachment),
             }
         }
+        // The original file may have replaced an attachment in place (same
+        // cid, new bytes): drop cached parsed documents/textures for it.
+        crate::pdf::invalidate_doc(&cid);
         Ok(())
     }
 
@@ -2909,6 +2933,15 @@ impl NativeApp {
                 return;
             }
         };
+        if outcome.blocks.is_empty() {
+            // An empty document must not wipe an earlier import of the same
+            // attachment: fail before the retain below touches the page.
+            self.toast(format!(
+                "{}: document has no readable content",
+                t(self.locale, Key::ImportDocFailed)
+            ));
+            return;
+        }
         let Some(index) = self.selected else {
             return;
         };
@@ -2974,6 +3007,51 @@ impl NativeApp {
                     match (std::fs::read(&path), ctx) {
                         (Ok(bytes), Some(ctx)) => self.start_ocr(&name, bytes, ctx),
                         _ => skipped += 1,
+                    }
+                    continue;
+                }
+                capture::DropKind::Document => {
+                    // Dropped document (issue #77): route through the same
+                    // import flow as Ctrl+K "Import document…" so a dropped
+                    // PDF/DOCX/XLSX/drawio/CSV/MD lands as native blocks on
+                    // the open page instead of "attach failed".
+                    let name = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("document")
+                        .to_string();
+                    if self.selected.is_none() {
+                        self.toast(t(self.locale, Key::NoPageForImport));
+                        skipped += 1;
+                        continue;
+                    }
+                    let too_big = std::fs::metadata(&path)
+                        .map(|m| m.len() > 32 * 1024 * 1024)
+                        .unwrap_or(true);
+                    if too_big {
+                        self.toast(format!(
+                            "{}: file is larger than 32 MiB",
+                            t(self.locale, Key::ImportDocFailed)
+                        ));
+                        skipped += 1;
+                        continue;
+                    }
+                    let Ok(bytes) = std::fs::read(&path) else {
+                        skipped += 1;
+                        continue;
+                    };
+                    match self.insert_document(&name, &bytes) {
+                        Ok(()) => {
+                            self.save_selected();
+                            self.toast(t(self.locale, Key::ImportDocInserted));
+                        }
+                        Err(err) => {
+                            self.toast(format!(
+                                "{}: {err}",
+                                t(self.locale, Key::ImportDocFailed)
+                            ));
+                            skipped += 1;
+                        }
                     }
                     continue;
                 }
@@ -3861,9 +3939,15 @@ impl NativeApp {
                                     scroll_initial,
                                     self.ui_state.wide_canvas,
                                     &mut self.previews,
-                                    self.components
-                                        .lib_path(components::ComponentId::PdfEngine, "pdfium")
-                                        .as_deref(),
+                                    {
+                                        if self.pdfium_path.is_none() {
+                                            self.pdfium_path = Some(
+                                                self.components
+                                                    .lib_path(components::ComponentId::PdfEngine, "pdfium"),
+                                            );
+                                        }
+                                        self.pdfium_path.as_ref().and_then(|p| p.as_deref())
+                                    },
                                     self.ocr_highlight.as_ref().map(|(id, _)| id.as_str()),
                                     self.ui_state.wrap_body,
                                     edited_hint
@@ -4240,7 +4324,13 @@ impl NativeApp {
             &ctx,
         ) {
             modals::integrations::IntegrationsAction::Close => self.show_integrations = false,
-            modals::integrations::IntegrationsAction::Changed => self.ui_state.save(),
+            modals::integrations::IntegrationsAction::Changed => {
+                // A component may have been installed or removed: re-probe the
+                // pdfium path on the next page draw instead of trusting the
+                // cached value forever.
+                self.pdfium_path = None;
+                self.ui_state.save();
+            }
             modals::integrations::IntegrationsAction::None => {}
         }
 

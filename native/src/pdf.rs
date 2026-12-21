@@ -19,8 +19,14 @@
 //! or zoom preset was the slow part. One entry pins one parsed PDF in pdfium
 //! memory; replacing an attachment's bytes in place drops its entries through
 //! [`invalidate_doc`].
+//!
+//! [`invalidate_doc`] also bumps a per-cid generation counter (bounded to 64
+//! cids): the block keys its egui temp-store entries (bytes, texture, error)
+//! on it, so a replace with identical byte length — same cache key — still
+//! starts from fresh entries instead of serving the old document.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 use pdfium_render::prelude::{Pdfium, PdfiumError};
@@ -30,6 +36,11 @@ use crate::viewer::PdfDoc;
 /// How many parsed documents stay pinned. Four covers a page with a couple of
 /// PDF blocks (plus the full-screen viewer) without unbounded growth.
 const DOC_CACHE_CAP: usize = 4;
+
+/// How many attachments keep an invalidation generation. Replacements are
+/// rare user actions and only the UI's own temp-store keys read this, so a
+/// small cap is plenty; the oldest cid is dropped once it fills.
+const GENERATION_CAP: usize = 64;
 
 /// Cache key for a parsed attachment: its clean cid plus the byte length. A
 /// re-saved attachment changes the size, so the stale parse is never reused.
@@ -53,11 +64,63 @@ struct DocEntry {
     doc: PdfDoc,
 }
 
+/// Per-cid invalidation counter, bounded to [`GENERATION_CAP`] entries.
+/// `invalidate_doc` bumps the counter so every temp-store key that embeds it
+/// (in `blocks::pdf_embed`) becomes unreachable — an in-place replace with
+/// identical byte length would otherwise reuse a stale texture or error.
+struct GenerationTable {
+    entries: HashMap<String, u64>,
+    order: VecDeque<String>,
+}
+
+impl GenerationTable {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&self, cid: &str) -> u64 {
+        self.entries.get(cid).copied().unwrap_or(0)
+    }
+
+    fn bump(&mut self, cid: &str) {
+        if let Some(value) = self.entries.get_mut(cid) {
+            *value = value.saturating_add(1);
+            return;
+        }
+        while self.entries.len() >= GENERATION_CAP {
+            let victim = self
+                .order
+                .pop_front()
+                .or_else(|| self.entries.keys().next().cloned());
+            match victim {
+                Some(old) => {
+                    self.entries.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.entries.insert(cid.to_string(), 1);
+        self.order.push_back(cid.to_string());
+    }
+}
+
 thread_local! {
     /// Bound once per thread; the leaked box lives for the process lifetime.
     static ENGINE: Cell<Option<&'static Pdfium>> = const { Cell::new(None) };
     /// Parsed documents, most-recently-used first.
     static DOCS: RefCell<Vec<DocEntry>> = const { RefCell::new(Vec::new()) };
+    /// Invalidation generation per cid; starts at 0 (never replaced).
+    static GENERATIONS: RefCell<GenerationTable> = RefCell::new(GenerationTable::new());
+}
+
+/// The invalidation generation of `cid`: 0 before its first replace, +1 on
+/// every [`invalidate_doc`]. Callers embed it in cache keys so a replace with
+/// identical byte length still opens fresh entries.
+pub(crate) fn generation(cid: &str) -> u64 {
+    GENERATIONS.with(|table| table.borrow().get(cid))
 }
 
 /// Bind the pdfium shared library at `lib_path`, or return the engine already
@@ -154,7 +217,9 @@ pub(crate) fn render_page_cached(
 }
 
 /// Drop cached parsed documents for an attachment whose bytes were replaced
-/// in place (same cid, new content).
+/// in place (same cid, new content) and bump its generation so any cache key
+/// built from the old generation (e.g. `blocks::pdf_embed`'s temp store) is no
+/// longer read.
 pub(crate) fn invalidate_doc(cid: &str) {
     if cid.is_empty() {
         return;
@@ -163,6 +228,7 @@ pub(crate) fn invalidate_doc(cid: &str) {
         docs.borrow_mut()
             .retain(|entry| !should_invalidate(&entry.key, cid));
     });
+    GENERATIONS.with(|table| table.borrow_mut().bump(cid));
 }
 
 #[cfg(test)]
@@ -238,5 +304,47 @@ mod tests {
         assert_eq!(keys, vec!["b", "c", "a"]);
         assert!(lru_touch(&mut keys, "a", |key| key.as_str()));
         assert_eq!(keys, vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn an_unknown_cid_has_generation_zero() {
+        assert_eq!(generation("never-replaced@capsuleos"), 0);
+        assert_eq!(generation(""), 0);
+    }
+
+    #[test]
+    fn invalidate_doc_bumps_the_generation() {
+        let cid = "bump@capsuleos";
+        assert_eq!(generation(cid), 0);
+        invalidate_doc(cid);
+        assert_eq!(generation(cid), 1);
+        // Another attachment's counter is untouched by the replace.
+        assert_eq!(generation("bump@capsuleos-2"), 0);
+    }
+
+    #[test]
+    fn two_invalidations_increase_the_generation() {
+        let cid = "twice@capsuleos";
+        invalidate_doc(cid);
+        let first = generation(cid);
+        invalidate_doc(cid);
+        let second = generation(cid);
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+        assert!(second > first, "each replace must mint a fresh generation");
+    }
+
+    #[test]
+    fn the_generation_table_stays_bounded() {
+        for index in 0..(GENERATION_CAP * 2) {
+            invalidate_doc(&format!("cap-{index}@capsuleos"));
+        }
+        let len = GENERATIONS.with(|table| table.borrow().entries.len());
+        assert!(
+            len <= GENERATION_CAP,
+            "generation table grew past its cap: {len}"
+        );
+        // The newest cid is still tracked after the oldest were evicted.
+        assert_eq!(generation(&format!("cap-{}@capsuleos", GENERATION_CAP * 2 - 1)), 1);
     }
 }
