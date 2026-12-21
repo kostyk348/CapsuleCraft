@@ -84,6 +84,8 @@ pub fn draw_faq_modal(show: bool, locale: Locale, ctx: &egui::Context) -> bool {
                 (Key::FaqQ6, Key::FaqA6),
                 (Key::FaqQ7, Key::FaqA7),
                 (Key::FaqQ8, Key::FaqA8),
+                (Key::FaqQ9, Key::FaqA9),
+                (Key::FaqQ10, Key::FaqA10),
             ];
             ScrollArea::vertical()
                 .max_height(panel.height() - 175.0)

@@ -14,6 +14,10 @@ pub enum DropKind {
     Encrypted,
     /// A picture/screenshot: OCR it into the open page.
     Image,
+    /// A document CapsuleCraft can expand into blocks: PDF, .drawio, DOCX,
+    /// XLSX/XLS/ODS, CSV, Markdown — inserted into the open page by the
+    /// "Import document…" flow instead of being silently skipped.
+    Document,
     Other,
 }
 
@@ -34,6 +38,10 @@ pub fn classify_drop(path: &Path) -> DropKind {
     {
         Some("eml") => DropKind::Eml,
         Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") => DropKind::Image,
+        Some(
+            "pdf" | "drawio" | "docx" | "xlsx" | "xls" | "xlsb" | "ods" | "csv" | "md"
+            | "markdown",
+        ) => DropKind::Document,
         _ => DropKind::Other,
     }
 }
@@ -92,6 +100,23 @@ mod tests {
         );
         assert_eq!(classify_drop(&PathBuf::from("shot.PNG")), DropKind::Image);
         assert_eq!(classify_drop(&PathBuf::from("photo.jpeg")), DropKind::Image);
+        // Issue #77: documents dropped on the window route to the import flow.
+        for name in [
+            "report.pdf",
+            "arch.drawio",
+            "spec.docx",
+            "budget.xlsx",
+            "legacy.xls",
+            "sheet.ods",
+            "rows.csv",
+            "notes.md",
+        ] {
+            assert_eq!(
+                classify_drop(&PathBuf::from(name)),
+                DropKind::Document,
+                "{name} should route to the document importer"
+            );
+        }
         assert_eq!(classify_drop(&PathBuf::from("notes.txt")), DropKind::Other);
     }
 

@@ -46,6 +46,7 @@ pub enum Icon {
     Image,
     Pen,
     More,
+    Sigma,
 }
 
 fn at(rect: Rect, x: f32, y: f32) -> Pos2 {
@@ -308,6 +309,13 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(0.44, 0.28), (0.27, 0.66)]);
             line(&[(0.56, 0.28), (0.73, 0.66)]);
             line(&[(0.29, 0.78), (0.71, 0.78)]);
+        }
+        Icon::Sigma => {
+            // Σ — the math block mark: top bar, diagonal inward, bottom bar.
+            line(&[(0.78, 0.22), (0.22, 0.22)]);
+            line(&[(0.22, 0.22), (0.56, 0.5)]);
+            line(&[(0.56, 0.5), (0.22, 0.78)]);
+            line(&[(0.22, 0.78), (0.78, 0.78)]);
         }
         Icon::Calendar => {
             p.rect_stroke(

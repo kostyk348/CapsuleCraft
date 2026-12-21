@@ -148,6 +148,57 @@ fn markdown_relative_path(capsule: &Capsule, index: usize, used: &mut HashSet<St
     candidate
 }
 
+/// Render inline grid `rows` (issue #77 — XLSX/DOCX tables stored as strings
+/// inside the block) as a GitHub-flavoured Markdown table.
+fn markdown_table(rows: &[Value]) -> String {
+    let cells: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            row.as_array()
+                .map(|cells| {
+                    cells
+                        .iter()
+                        .map(|cell| {
+                            let raw = match cell {
+                                Value::String(s) => s.clone(),
+                                Value::Null => String::new(),
+                                other => other.to_string(),
+                            };
+                            raw.replace('|', "\\|")
+                                .replace('\r', "")
+                                .replace('\n', "<br>")
+                                .trim()
+                                .to_string()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let columns = cells.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (index, row) in cells.iter().enumerate() {
+        out.push('|');
+        for column in 0..columns {
+            out.push(' ');
+            out.push_str(row.get(column).map(String::as_str).unwrap_or(""));
+            out.push_str(" |");
+        }
+        out.push('\n');
+        if index == 0 {
+            out.push('|');
+            for _ in 0..columns {
+                out.push_str(" --- |");
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
 fn render_block(block: &Value, out: &mut String) {
     let kind = block_type(block).to_string();
     let data = block.get("data").cloned().unwrap_or(Value::Null);
@@ -242,10 +293,64 @@ fn render_block(block: &Value, out: &mut String) {
         }
         "data_grid_view" => {
             let source = text("source_cid");
+            let sheet = text("sheet");
+            let header = if sheet.is_empty() {
+                "> 📊 **Data table**".to_string()
+            } else {
+                format!("> 📊 **Data table** — sheet: {sheet}")
+            };
+            let has_rows = data
+                .get("rows")
+                .and_then(Value::as_array)
+                .is_some_and(|rows| !rows.is_empty());
+            if has_rows {
+                out.push_str(&header);
+                if !source.is_empty() {
+                    out.push_str(&format!(" · source: `{source}`"));
+                }
+                out.push_str("\n\n");
+                out.push_str(&markdown_table(
+                    data.get("rows").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]),
+                ));
+                out.push('\n');
+            } else {
+                out.push_str(&format!(
+                    "{header} — source attachment: `{}`\n\n",
+                    if source.is_empty() { "none" } else { &source }
+                ));
+            }
+        }
+        "pdf_embed" => {
+            let source = text("cid");
+            let page = data
+                .get("page")
+                .and_then(Value::as_u64)
+                .map(|p| p.saturating_add(1))
+                .unwrap_or(1);
             out.push_str(&format!(
-                "> 📊 **Data table** — source attachment: `{}`\n\n",
+                "> 📄 **PDF** — attachment: `{}` (p. {page})\n\n",
                 if source.is_empty() { "none" } else { &source }
             ));
+        }
+        "drawio" => {
+            let caption = text("caption");
+            if !caption.is_empty() {
+                out.push_str(&format!("**{caption}**\n\n"));
+            }
+            out.push_str("> 🧭 **draw.io diagram**\n\n```xml\n");
+            out.push_str(&text("content"));
+            out.push_str("\n```\n\n");
+        }
+        "math" => {
+            let body = text("content");
+            if body.is_empty() {
+                return;
+            }
+            if data.get("display").and_then(Value::as_bool).unwrap_or(true) {
+                out.push_str(&format!("$$\n{body}\n$$\n\n"));
+            } else {
+                out.push_str(&format!("${body}$\n\n"));
+            }
         }
         "audio_note" => {
             let duration = text("duration");
@@ -405,5 +510,39 @@ mod tests {
         let mut used = HashSet::new();
         let relative = markdown_relative_path(&capsule, 0, &mut used);
         assert_eq!(relative, PathBuf::from("etc/evil.md"));
+    }
+
+    #[test]
+    fn issue77_pdf_drawio_math_export() {
+        let markdown = page_markdown(&capsule(vec![
+            json!({"id": "p1", "type": "pdf_embed", "data": {"cid": "cid:scan.pdf", "page": 2}}),
+            json!({"id": "d1", "type": "drawio", "data": {"content": "<mxGraphModel/>", "caption": "Flow"}}),
+            json!({"id": "m1", "type": "math", "data": {"content": "\\frac{a}{b}", "display": true}}),
+            json!({"id": "m2", "type": "math", "data": {"content": "x^2", "display": false}}),
+        ]));
+        assert!(markdown.contains("> 📄 **PDF** — attachment: `cid:scan.pdf` (p. 3)"));
+        assert!(markdown.contains("**Flow**"));
+        assert!(markdown.contains("```xml\n<mxGraphModel/>\n```"));
+        assert!(markdown.contains("$$\n\\frac{a}{b}\n$$"));
+        assert!(markdown.contains("$x^2$"));
+    }
+
+    #[test]
+    fn issue77_inline_grid_rows_export_as_markdown_table() {
+        let markdown = page_markdown(&capsule(vec![json!({
+            "id": "g1",
+            "type": "data_grid_view",
+            "data": {
+                "source_cid": "budget.xlsx@capsuleos",
+                "sheet": "Q4",
+                "rows": [["Item", "Amount"], ["Rent", "1200"], ["a|b", "x\ny"]]
+            }
+        })]));
+        assert!(markdown.contains("sheet: Q4"));
+        assert!(markdown.contains("| Item | Amount |\n| --- | --- |"));
+        assert!(markdown.contains("| Rent | 1200 |"));
+        // Pipes escaped, newlines mapped to <br>.
+        assert!(markdown.contains("a\\|b"));
+        assert!(markdown.contains("x<br>y"));
     }
 }

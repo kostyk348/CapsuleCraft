@@ -6,19 +6,27 @@ pub mod audio;
 pub mod callout;
 pub mod canvas;
 pub mod code;
+pub mod drawio;
 pub mod grid;
 pub mod image;
+pub mod math;
 pub mod opponent;
+pub mod pdf_embed;
 pub mod todo;
 
 pub use audio::draw_audio_block;
 pub use callout::draw_callout_block;
 pub use canvas::{canvas_element_at, draw_canvas_block};
 pub use code::draw_code_block;
+pub use drawio::draw_drawio_block;
 pub use grid::{draw_grid_block, parse_csv, to_csv};
 pub use image::draw_image_block;
+pub use math::draw_math_block;
 pub use opponent::draw_opponent_block;
+pub use pdf_embed::draw_pdf_block;
 pub use todo::draw_todo_block;
+
+use std::path::Path;
 
 use egui::{
     pos2, vec2, Align, Align2, Area, CursorIcon, FontFamily, FontId, Frame, Label, Layout, Margin,
@@ -79,6 +87,25 @@ pub enum BlockOp {
     /// The audio block asks the shell to transcribe this attachment with the
     /// local whisper engine (or to show the Integrations hint when missing).
     RequestTranscribe(String),
+    /// A document block (PDF) picked a file and wants it stored as an
+    /// attachment of the page. `AttachFile` is the generic form of
+    /// `AttachImage`/`AttachAudio` for binary documents.
+    AttachFile {
+        name: String,
+        cid: String,
+        mime: String,
+        b64: String,
+        size: usize,
+    },
+    /// The PDF block asks for the full-screen viewer at a given page.
+    OpenViewerAt {
+        cid: String,
+        page: usize,
+    },
+    /// The PDF block found no pdfium engine and asks for the Integrations
+    /// catalog (the same honest dead-end-free path as opening a PDF from the
+    /// attachment shelf without the component).
+    OpenIntegrations,
 }
 
 pub fn transform_block(block: &mut Value, target: BlockKind, locale: Locale) {
@@ -158,6 +185,16 @@ pub fn transform_block(block: &mut Value, target: BlockKind, locale: Locale) {
                 "code": text
             }
         }),
+        BlockKind::Math => json!({
+            "id": id,
+            "type": "math",
+            "data": { "content": text, "display": true }
+        }),
+        BlockKind::Drawio => json!({
+            "id": id,
+            "type": "drawio",
+            "data": { "content": text, "zoom": 100, "caption": "", "source_name": "" }
+        }),
         _ => return,
     };
 }
@@ -172,6 +209,9 @@ pub enum BlockKind {
     Grid,
     Audio,
     Image,
+    Pdf,
+    Drawio,
+    Math,
     Canvas,
     Opponent,
 }
@@ -234,6 +274,21 @@ impl BlockKind {
                 "type": "image",
                 "data": { "cid": "", "caption": "", "width": 100 }
             }),
+            BlockKind::Pdf => json!({
+                "id": new_block_id("pdf_embed"),
+                "type": "pdf_embed",
+                "data": { "cid": "", "page": 0, "zoom": 100, "caption": "" }
+            }),
+            BlockKind::Drawio => json!({
+                "id": new_block_id("drawio"),
+                "type": "drawio",
+                "data": { "content": "", "zoom": 100, "caption": "", "source_name": "" }
+            }),
+            BlockKind::Math => json!({
+                "id": new_block_id("math"),
+                "type": "math",
+                "data": { "content": "", "display": true }
+            }),
             BlockKind::Opponent => json!({
                 "id": new_block_id("ai_opponent_block"),
                 "type": "ai_opponent_block",
@@ -245,7 +300,7 @@ impl BlockKind {
 
 /// The ordered palette of block kinds offered by the bottom "+" button, the
 /// grip menu's insert-below list, the gutter "+" button and the slash menu.
-pub fn block_kind_items() -> [(Icon, Key, BlockKind); 10] {
+pub fn block_kind_items() -> [(Icon, Key, BlockKind); 13] {
     [
         (Icon::Doc, Key::BlockParagraph, BlockKind::Text),
         (Icon::Doc, Key::BlockHeading, BlockKind::Heading),
@@ -255,9 +310,30 @@ pub fn block_kind_items() -> [(Icon, Key, BlockKind); 10] {
         (Icon::Table, Key::BlockGrid, BlockKind::Grid),
         (Icon::Audio, Key::BlockAudio, BlockKind::Audio),
         (Icon::Image, Key::BlockImage, BlockKind::Image),
+        (Icon::Doc, Key::BlockPdf, BlockKind::Pdf),
+        (Icon::Graph, Key::BlockDrawio, BlockKind::Drawio),
+        (Icon::Sigma, Key::BlockMath, BlockKind::Math),
         (Icon::Board, Key::BlockCanvas, BlockKind::Canvas),
         (Icon::Command, Key::BlockAi, BlockKind::Opponent),
     ]
+}
+
+/// Hidden search aliases for the slash menu — extra words (en, ru) that never
+/// show in the menu label but must find the block: `/pdf`, `/latex`, `/drawio`,
+/// `/диаграмма`, `/формула` …
+fn slash_aliases(kind: BlockKind) -> (&'static str, &'static str) {
+    match kind {
+        BlockKind::Pdf => ("pdf embed document file", "pdf документ встроить файл"),
+        BlockKind::Drawio => (
+            "drawio draw.io diagram mxgraph uml flowchart schema",
+            "диаграмма схема drawio граф",
+        ),
+        BlockKind::Math => (
+            "math latex formula equation tex",
+            "формула математика latex уравнение",
+        ),
+        _ => ("", ""),
+    }
 }
 
 /// Draws the block-kind rows inside an already-open popup menu. Returns the
@@ -283,9 +359,12 @@ pub fn slash_matches(query: &str, locale: Locale) -> Vec<BlockKind> {
     let query = query.trim().to_lowercase();
     block_kind_items()
         .into_iter()
-        .filter(|(_, key, _)| {
+        .filter(|(_, key, kind)| {
+            let (alias_en, alias_ru) = slash_aliases(*kind);
             t(locale, *key).to_lowercase().contains(&query)
                 || t(Locale::En, *key).to_lowercase().contains(&query)
+                || alias_en.contains(&query)
+                || alias_ru.contains(&query)
         })
         .map(|(_, _, kind)| kind)
         .collect()
@@ -454,6 +533,7 @@ pub fn draw_block_row(
     attachments: &mut [Attachment],
     locale: Locale,
     wrap_body: bool,
+    pdfium: Option<&Path>,
 ) -> (bool, Option<BlockOp>) {
     let kind = block_type(block).to_string();
     let mut changed = false;
@@ -477,6 +557,7 @@ pub fn draw_block_row(
                             locale,
                             &mut op,
                             wrap_body,
+                            pdfium,
                         );
                     });
                 });
@@ -896,6 +977,7 @@ pub fn draw_block_content(
     locale: Locale,
     op: &mut Option<BlockOp>,
     wrap_body: bool,
+    pdfium: Option<&Path>,
 ) -> bool {
     match kind {
         "heading" => {
@@ -1398,6 +1480,9 @@ pub fn draw_block_content(
         "callout" => draw_callout_block(ui, block, locale),
         "code_repl" => draw_code_block(ui, block, locale),
         "data_grid_view" => draw_grid_block(ui, block, attachments, locale),
+        "pdf_embed" => draw_pdf_block(ui, block, attachments, locale, op, pdfium),
+        "drawio" => draw_drawio_block(ui, block, locale),
+        "math" => draw_math_block(ui, block, locale),
         "audio_note" => draw_audio_block(ui, block, attachments, locale, op),
         "image" => draw_image_block(ui, block, attachments, locale, op),
         "interactive_canvas" => draw_canvas_block(ui, block, attachments, locale, op),
@@ -1478,13 +1563,21 @@ mod tests {
 
     #[test]
     fn test_slash_matches() {
-        assert_eq!(slash_matches("", Locale::En).len(), 10);
+        assert_eq!(slash_matches("", Locale::En).len(), 13);
         let ru = slash_matches("загол", Locale::Ru);
         assert_eq!(ru, vec![BlockKind::Heading]);
         // The English label is a fallback inside the Russian locale too.
         assert!(slash_matches("callout", Locale::Ru).contains(&BlockKind::Callout));
         assert!(slash_matches("врезк", Locale::Ru).contains(&BlockKind::Callout));
         assert!(slash_matches("zzz", Locale::En).is_empty());
+        // Issue #77 aliases: English and Russian keywords find the new blocks.
+        assert!(slash_matches("pdf", Locale::Ru).contains(&BlockKind::Pdf));
+        assert!(slash_matches("документ", Locale::Ru).contains(&BlockKind::Pdf));
+        assert!(slash_matches("drawio", Locale::En).contains(&BlockKind::Drawio));
+        assert!(slash_matches("схем", Locale::Ru).contains(&BlockKind::Drawio));
+        assert!(slash_matches("latex", Locale::En).contains(&BlockKind::Math));
+        assert!(slash_matches("формул", Locale::Ru).contains(&BlockKind::Math));
+        assert!(slash_matches("уравнен", Locale::Ru).contains(&BlockKind::Math));
     }
 
     #[test]
@@ -1499,6 +1592,62 @@ mod tests {
 
         let tasks = BlockKind::Tasks.block(Locale::En);
         assert_eq!(tasks["type"], "todo_list");
+
+        // Issue #77 format blocks: wire schemas.
+        let pdf = BlockKind::Pdf.block(Locale::En);
+        assert_eq!(pdf["type"], "pdf_embed");
+        assert_eq!(pdf["data"]["page"], 0);
+        assert_eq!(pdf["data"]["zoom"], 100);
+
+        let drawio = BlockKind::Drawio.block(Locale::En);
+        assert_eq!(drawio["type"], "drawio");
+        assert_eq!(drawio["data"]["content"], "");
+        assert_eq!(drawio["data"]["zoom"], 100);
+
+        let math = BlockKind::Math.block(Locale::En);
+        assert_eq!(math["type"], "math");
+        assert_eq!(math["data"]["content"], "");
+        assert_eq!(math["data"]["display"], true);
+    }
+
+    #[test]
+    fn test_transform_block_issue77() {
+        // Paragraph with LaTeX text transforms to a math block, keeping source.
+        let mut block = json!({
+            "id": "blk-77",
+            "type": "paragraph",
+            "data": { "text": "\\frac{a}{b}" }
+        });
+        transform_block(&mut block, BlockKind::Math, Locale::En);
+        assert_eq!(block["type"], "math");
+        assert_eq!(block["data"]["content"], "\\frac{a}{b}");
+        assert_eq!(block["id"], "blk-77");
+
+        // Math block transforms back to a paragraph verbatim.
+        transform_block(&mut block, BlockKind::Text, Locale::En);
+        assert_eq!(block["type"], "paragraph");
+        assert_eq!(block["data"]["text"], "\\frac{a}{b}");
+
+        // Paragraph with XML transforms to a drawio block.
+        let mut block = json!({
+            "id": "blk-78",
+            "type": "paragraph",
+            "data": { "text": "<mxGraphModel/>" }
+        });
+        transform_block(&mut block, BlockKind::Drawio, Locale::En);
+        assert_eq!(block["type"], "drawio");
+        assert_eq!(block["data"]["content"], "<mxGraphModel/>");
+
+        // Drawio block -> code keeps the XML verbatim.
+        transform_block(&mut block, BlockKind::Code, Locale::En);
+        assert_eq!(block["type"], "code_repl");
+        assert_eq!(block["data"]["code"], "<mxGraphModel/>");
+
+        // Pdf/Euro no-op: a non-text block cannot become a PDF attachment.
+        let mut pdf = json!({"id": "blk-79", "type": "pdf_embed", "data": {"cid": "", "page": 0}});
+        let before = pdf.clone();
+        transform_block(&mut pdf, BlockKind::Pdf, Locale::En);
+        assert_eq!(pdf, before);
     }
 
     #[test]
@@ -1579,7 +1728,8 @@ mod drag_reorder_tests {
                                     &mut [],
                                     Locale::En,
                                     true,
-                                );
+                                    None,
+                                    );
                                 if op.is_some() {
                                     *op_slot.borrow_mut() = op;
                                 }
@@ -1683,7 +1833,8 @@ mod drag_reorder_tests {
                                     &mut [],
                                     Locale::En,
                                     true,
-                                );
+                                    None,
+                                    );
                                 if op.is_some() {
                                     *op_slot.borrow_mut() = op;
                                 }

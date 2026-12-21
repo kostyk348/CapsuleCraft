@@ -312,28 +312,146 @@ pub(crate) fn pick_image(
     Some((name, cid, mime, b64, size, width, height))
 }
 
-/// Decode once per (cid) and keep the texture in egui's temp store: a page
-/// with ten photos must not decode ten JPEGs every frame.
+/// Decode once per (cid, size) and keep the texture in egui's temp store: a
+/// page with ten photos must not decode ten JPEGs every frame.
+///
+/// The id is global (not tied to this frame's `Ui` scope) and includes the
+/// attachment size, so a replaced image under the same cid invalidates the
+/// cache and nested scopes share one decode. Large photos are downscaled to
+/// [`crate::preview::IMAGE_MAX_DIM`] like inline previews.
 pub(crate) fn texture_for(
     ui: &Ui,
     cid: &str,
     attachment: &Attachment,
 ) -> Option<egui::TextureHandle> {
-    let key = ui.id().with(("image-block-texture", cid));
+    let key = egui::Id::new(("image-block-texture", cid, attachment.size_bytes));
     if let Some(handle) = ui.data(|data| data.get_temp::<egui::TextureHandle>(key)) {
         return Some(handle);
     }
     let raw = attachment.raw_b64.as_deref().unwrap_or("");
     let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let decoded = image::load_from_memory(&bytes).ok()?;
+    let max_dim = crate::preview::IMAGE_MAX_DIM;
+    let scaled = if decoded.width().max(decoded.height()) > max_dim {
+        decoded.thumbnail(max_dim, max_dim)
+    } else {
+        decoded
+    };
+    let decoded = scaled.to_rgba8();
     let (width, height) = decoded.dimensions();
     let color = egui::ColorImage::from_rgba_unmultiplied(
         [width as usize, height as usize],
         decoded.as_raw(),
     );
-    let handle = ui
-        .ctx()
-        .load_texture(format!("image-block-{cid}"), color, Default::default());
+    let handle = ui.ctx().load_texture(
+        format!("image-block-{cid}-{}", attachment.size_bytes),
+        color,
+        Default::default(),
+    );
     ui.data_mut(|data| data.insert_temp(key, handle.clone()));
     Some(handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn png_b64(width: u32, height: u32) -> String {
+        let img = image::RgbaImage::from_pixel(width, height, image::Rgba([12u8, 34, 56, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img.into())
+            .write_to(&mut png, image::ImageFormat::Png)
+            .expect("encode png");
+        base64::engine::general_purpose::STANDARD.encode(png.get_ref())
+    }
+
+    fn attachment(cid: &str, b64: String) -> Attachment {
+        Attachment {
+            name: format!("{cid}.png"),
+            cid: cid.to_string(),
+            mime_type: "image/png".to_string(),
+            content: String::new(),
+            size_bytes: b64.len(),
+            raw_b64: Some(b64),
+        }
+    }
+
+    /// Resolve textures for all attachments in one real egui pass.
+    fn texture_headless(attachments: &[Attachment]) -> Vec<Option<egui::TextureHandle>> {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(800.0, 600.0),
+            )),
+            ..Default::default()
+        };
+        let mut handles = Vec::new();
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::new("image-texture-test"))
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(ctx, |ui| {
+                    for attachment in attachments {
+                        handles.push(texture_for(ui, &attachment.cid, attachment));
+                    }
+                });
+        });
+        out.textures_delta.clear();
+        handles
+    }
+
+    #[test]
+    fn texture_decodes_small_image() {
+        let att = attachment("image-small-test", png_b64(8, 6));
+        let mut handles = texture_headless(&[att]);
+        let handle = handles.pop().unwrap().expect("decodes");
+        assert_eq!(handle.size(), [8, 6]);
+    }
+
+    #[test]
+    fn texture_downscales_large_image_keeping_aspect() {
+        let att = attachment("image-large-test", png_b64(1700, 100));
+        let mut handles = texture_headless(&[att]);
+        let handle = handles.pop().unwrap().expect("decodes");
+        let size = handle.size();
+        assert_eq!(size[0], crate::preview::IMAGE_MAX_DIM as usize);
+        assert!(size[1] <= 100, "height must not grow: {:?}", size);
+        assert!(size[1] >= 90, "aspect ratio should be kept: {:?}", size);
+    }
+
+    #[test]
+    fn texture_returns_none_for_undecodable_bytes() {
+        let mut att = attachment("image-bad-test", String::new());
+        att.raw_b64 = Some(base64::engine::general_purpose::STANDARD.encode(b"not an image"));
+        let mut handles = texture_headless(&[att]);
+        assert!(handles.pop().unwrap().is_none());
+    }
+
+    /// Same cid + same size → one cached texture (nested scopes share it).
+    #[test]
+    fn texture_cache_reuses_same_cid_and_size() {
+        let a = attachment("image-reuse-test", png_b64(8, 6));
+        let b = a.clone();
+        let handles = texture_headless(&[a, b]);
+        let first = handles[0].as_ref().expect("first decodes");
+        let second = handles[1].as_ref().expect("second decodes");
+        assert_eq!(first.id(), second.id());
+    }
+
+    /// Same cid, replaced bytes (different size) → a fresh decode, not the
+    /// stale cached texture.
+    #[test]
+    fn texture_cache_key_tracks_cid_and_size() {
+        let small = attachment("image-key-test", png_b64(8, 6));
+        let mut replaced = small.clone();
+        replaced.raw_b64 = Some(png_b64(8, 8));
+        replaced.size_bytes = small.size_bytes + 1;
+        let handles = texture_headless(&[small, replaced]);
+        let first = handles[0].as_ref().expect("first decodes");
+        let second = handles[1].as_ref().expect("second decodes");
+        assert_ne!(first.id(), second.id());
+        assert_eq!(first.size(), [8, 6]);
+        assert_eq!(second.size(), [8, 8]);
+    }
 }

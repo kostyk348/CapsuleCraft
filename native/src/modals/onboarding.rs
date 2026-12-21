@@ -16,7 +16,7 @@ use crate::theme;
 use crate::{primary_button, secondary_button};
 
 /// Total steps; indices are stable, add new steps at the end.
-pub const STEP_COUNT: usize = 12;
+pub const STEP_COUNT: usize = 13;
 
 /// Features a step can jump into.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,6 +112,12 @@ fn steps() -> [StepDef; STEP_COUNT] {
             body: Key::OnbSyncB,
             try_action: None,
             try_label: TRY_FAQ,
+        },
+        StepDef {
+            title: Key::OnbDocsT,
+            body: Key::OnbDocsB,
+            try_action: None,
+            try_label: TRY_PALETTE,
         },
         StepDef {
             title: Key::OnbFinishT,
