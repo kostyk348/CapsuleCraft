@@ -11,7 +11,7 @@
 
 [![Release](https://img.shields.io/github/v/release/kostyk348/CapsuleCraft?sort=semver&color=0ea5e9&label=release)](https://github.com/kostyk348/CapsuleCraft/releases)
 [![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
-[![native tests](https://img.shields.io/badge/native%20tests-313%20passing-22c55e)](native/)
+[![native tests](https://img.shields.io/badge/native%20tests-429%20passing-22c55e)](native/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![No DB](https://img.shields.io/badge/database-none-orange)](#почему-eml)
 [![Offline](https://img.shields.io/badge/offline--first-success)](#сильные-стороны)
@@ -337,7 +337,7 @@ native/src/
 ```bash
 # нативный шелл
 cd native
-cargo test          # 313 юнит-тестов
+cargo test          # 429 юнит-тестов
 ```
 
 ## Релизы

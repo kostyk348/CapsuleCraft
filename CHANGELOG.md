@@ -3,6 +3,57 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.14.0] — 2026-12-21 — Documents, diagrams, formulas
+
+### Added
+- **LaTeX math blocks.** New `math` block typesets formulas natively offline
+  (vendored `latex-rust` 3.0.3, egui 0.37): click to edit the LaTeX source
+  with a live preview; fractions, roots, scripts, Greek/AMS symbols, matrices,
+  `align`, `cases`, accents, colours. A parse error falls back to the raw
+  source with an error badge — never a blank block or a crash.
+- **Embedded PDF blocks.** `pdf_embed` shows one page of an attached PDF inline
+  through the pdfium component: pager, 50/75/100 % zoom, click or "Open full
+  screen" opens the viewer at the same page. Without pdfium the block explains
+  and offers the Integrations catalog.
+- **draw.io diagram blocks.** `drawio` stores the mxGraphModel XML inline and
+  renders it natively (rectangles, rounded, ellipses, rhombi, one-way arrows,
+  orthogonal edges with waypoints, dashed strokes, fills, contrast-aware
+  labels, zoom). Compressed `.drawio` files are decoded; any failure opens the
+  raw XML editor with Copy / Save and an app.diagrams.net hint.
+- **Word and Excel import.** `.docx` expands into native blocks (headings,
+  paragraphs, lists, tables, embedded images, hyperlinks). `.xlsx`, `.xls`,
+  `.xlsb` and `.ods` import as one editable data table per sheet (dates,
+  sparse cells, 5000×128 cap with an honest `truncated` flag). Original files
+  stay untouched as `.eml` attachments; re-importing replaces the previous
+  expansion instead of duplicating it.
+- **One "Import document…" command** in the Ctrl+K palette and **drag-and-drop**
+  for PDF, draw.io, DOCX, XLSX/XLS/XLSB/ODS, CSV and Markdown; office
+  attachments in the page shelf gain an "Import into page" button.
+- **Data table blocks** understand inline `rows` + sheet name + truncation,
+  and export as Markdown tables.
+
+### Improved
+- Slash menu: new blocks (`/pdf`, `/drawio`, `/latex`, `/формула`, `/схема`…),
+  Sigma icon, EN/RU aliases.
+- Hot paths: pdfium path cached (no directory walk per frame), parsed-PDF LRU,
+  bounded page textures with a negative error cache, LaTeX shape cache,
+  draw.io parse cache (errors included), table CSV/inline-rows caches, image
+  textures keyed globally with a 1600 px downscale, viewer image texture
+  cache. Replacing an attachment invalidates caches via a generation counter.
+- Import guard: files over 32 MiB are refused before reading; an empty
+  document never wipes an earlier import of the same file.
+- FAQ gained Q9/Q10, onboarding a 13th step; Markdown export covers all new
+  block kinds.
+- Docs: `docs/ISSUE_77_FORMAT_BLOCKS.md`, `docs/ROADMAP.md` (Studio audit).
+
+### Fixed
+- draw.io: `fillColor=#€` and labels with entities before multibyte text no
+  longer panic; arrows are one-way by default; labels on light fills use dark
+  ink; oversized XML is not fed to the editor.
+- DOCX embedded pictures resolve their attachments again (cid brackets, and
+  media cids are scoped to the source document).
+- PDF embed card no longer collapses inside the document scroll.
+
 ## [2.13.0] — 2026-12-17 — Everyday planning
 
 ### Added

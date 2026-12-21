@@ -3,7 +3,7 @@
 Honest list of what CapsuleCraft does **not** do yet. Updated as features land — if a
 limitation below is fixed, it gets removed instead of being quietly forgotten.
 
-_Last updated: 2026-11-01 (v1.12.0)_
+_Last updated: 2026-12-21 (v2.14.0)_
 
 ## Page hierarchy
 
@@ -25,8 +25,10 @@ _Last updated: 2026-11-01 (v1.12.0)_
 - Gantt has no drag-and-drop of bars, no zoom and no rescheduling by dragging;
   dates are edited in the table below the chart.
 - Dates are local calendar days (`YYYY-MM-DD`), not instants: there is no time
-  of day, timezone or recurring task support.
-- ICS export is a VTODO handoff only — no alarms, attendees or timezone block.
+  of day or timezone. Recurring tasks (daily/weekly/monthly/yearly) and
+  reminders/snooze exist since v2.13.0.
+- ICS export is a VTODO handoff (with VALARM reminders) — no attendees or
+  timezone block; no ICS import yet.
 - Status model is `todo / doing / done`; no custom columns, WIP limits or swimlanes.
 - Completing a blocked task is not prevented — the UI warns, but the action is
   allowed (a warning, not a hard gate).
@@ -41,8 +43,17 @@ _Last updated: 2026-11-01 (v1.12.0)_
 
 ## Editor & data
 
-- DataGrid accepts CSV only and reads it from the `.eml` attachment. JSON tables
-  and pasting data are not implemented; an empty grid asks for a real CSV file.
+- DataGrid reads CSV attachments or inline `rows` (from XLSX/DOCX import).
+  JSON tables and pasting data are not implemented; an empty grid asks for a
+  real CSV file. Imported xlsx sheets are capped at 5000 rows × 128 columns
+  (`truncated` flag), merged cells are not expanded and formulas are imported
+  as cached values.
+- Document formats (v2.14.0): PDF embed needs the pdfium component; DOCX
+  headers/footers/footnotes, text boxes, EMF/WMF/SVG/TIFF and linked images
+  are skipped; draw.io renders the first diagram page with a shape/edge subset
+  (no stencils/bitmaps/gradients; geometry editing is via the raw XML box);
+  LaTeX is block-level only (no inline `$…$` in paragraphs); PPTX and ODT
+  are not imported yet.
 - Whiteboards store a flat element list (`rectangle / circle / sticky / arrow /
   text`). The native board has undo and marquee multi-select since v1.11.0;
   the web board does not yet. No grouping or connection routing anywhere.
