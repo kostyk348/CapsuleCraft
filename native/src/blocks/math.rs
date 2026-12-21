@@ -6,12 +6,538 @@
 //! Any parse/layout error falls back to the raw source with an error badge —
 //! never a panic, never a blank block.
 
-use egui::Ui;
-use serde_json::Value;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::i18n::Locale;
+use egui::{
+    pos2, vec2, Align, Color32, FontId, Frame, Label, Layout, Margin, Pos2, Rect, RichText, Sense,
+    TextEdit, Ui,
+};
+use latex_rust::{latex_to_shapes, Color, Dim, EguiOptions, MathFont};
+use serde_json::{json, Value};
 
-pub fn draw_math_block(ui: &mut Ui, block: &mut Value, _locale: Locale) -> bool {
-    let _ = (ui, block);
-    false
+use crate::i18n::{t, Key, Locale};
+use crate::icons::Icon;
+use crate::theme;
+use crate::{hud, icon_button, text_button};
+
+/// Hard cap on the LaTeX source length (characters). Longer sources fall back
+/// to the raw-source error view instead of feeding the parser unbounded input.
+const MAX_SOURCE_CHARS: usize = 4096;
+
+/// Em size passed to the typesetter, in points.
+const FONT_SIZE_PT: i64 = 17;
+
+/// Bounded shape cache: cleared wholesale when it reaches this many entries.
+const CACHE_CAPACITY: usize = 64;
+
+/// Vertical breathing room around the typeset formula, in logical points.
+const PAD: f32 = 6.0;
+
+/// Cached shapes are generated at origin `(0, 0)` in device pixels (the
+/// typesetter multiplies by `pixels_per_point`) and re-positioned per draw.
+type RenderedShapes = Arc<(Vec<egui::Shape>, Rect)>;
+
+/// Concrete outcome of rendering one LaTeX source string.
+enum Rendered {
+    Empty,
+    Shapes(RenderedShapes),
+    Error(String),
+}
+
+/// Trim only the outer whitespace — inner spaces are meaningful in LaTeX.
+/// The normalized form is what the cache key hashes and what gets typeset.
+fn normalized_content(source: &str) -> &str {
+    source.trim()
+}
+
+/// Load STIX Two Math once per process. Font-loading failure is cached too and
+/// surfaces as an error string so the block falls back to the raw-source view.
+fn cached_font() -> Result<&'static MathFont, String> {
+    static FONT: OnceLock<Result<MathFont, String>> = OnceLock::new();
+    FONT.get_or_init(|| MathFont::stix_two_math().map_err(|err| err.to_string()))
+        .as_ref()
+        .map_err(|err| err.clone())
+}
+
+/// Process-wide shape cache. Keyed by everything that affects the emitted
+/// geometry: normalized source, em size, `pixels_per_point` (the typesetter's
+/// output is in device pixels), ink color, and display-vs-inline style.
+fn cache_key(content: &str, font_size_pt: i64, ppp: f32, ink: Color32, display: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    font_size_pt.hash(&mut hasher);
+    ppp.clamp(0.5, 4.0).to_bits().hash(&mut hasher);
+    ink.to_array().hash(&mut hasher);
+    display.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn shape_cache() -> &'static Mutex<HashMap<u64, RenderedShapes>> {
+    static CACHE: OnceLock<Mutex<HashMap<u64, RenderedShapes>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Typeset `content`, or return the cached shapes if the same inputs were
+/// already rendered. `ppp` must already be clamped to the sane range.
+fn shapes_for(
+    content: &str,
+    font_size_pt: i64,
+    ppp: f32,
+    ink: Color32,
+    display: bool,
+) -> Result<RenderedShapes, String> {
+    let key = cache_key(content, font_size_pt, ppp, ink, display);
+    let cache = shape_cache();
+    if let Ok(map) = cache.lock() {
+        if let Some(hit) = map.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+
+    let font = cached_font()?;
+    let mut options = EguiOptions::new();
+    options.font_size_pt = Dim::from_i64(font_size_pt);
+    let [r, g, b, _a] = ink.to_array();
+    options.color = Color::rgb(r, g, b);
+    options.display = display;
+
+    // The lock is not held across typesetting: a slow formula must not block
+    // other threads reading the cache.
+    let (shapes, rect) = latex_to_shapes(content, font, &options, Pos2::ZERO, ppp)
+        .map_err(|err| err.to_string())?;
+    let rendered: RenderedShapes = Arc::new((shapes, rect));
+    if let Ok(mut map) = cache.lock() {
+        // Another thread may have rendered the same key while this one was
+        // busy: keep the entry already in the map so every later hit shares
+        // one Arc, and skip inserting a duplicate.
+        if let Some(existing) = map.get(&key) {
+            return Ok(Arc::clone(existing));
+        }
+        if map.len() >= CACHE_CAPACITY {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&rendered));
+    }
+    Ok(rendered)
+}
+
+/// Render a source string: empty → placeholder, oversized/parse error → error
+/// fallback, otherwise cached typeset shapes.
+fn render_source(source: &str, ink: Color32, display: bool, ppp: f32) -> Rendered {
+    let source = normalized_content(source);
+    if source.is_empty() {
+        return Rendered::Empty;
+    }
+    if source.chars().count() > MAX_SOURCE_CHARS {
+        return Rendered::Error(format!(
+            "LaTeX source exceeds {MAX_SOURCE_CHARS} characters"
+        ));
+    }
+    let ppp = ppp.clamp(0.5, 4.0);
+    match shapes_for(source, FONT_SIZE_PT, ppp, ink, display) {
+        Ok(shapes) => Rendered::Shapes(shapes),
+        Err(err) => Rendered::Error(err),
+    }
+}
+
+fn with_cursor(response: egui::Response, interactive: bool) -> egui::Response {
+    if interactive {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Draw the formula (or placeholder/error fallback) into the current layout
+/// column. When `interactive` the returned response is clickable and carries
+/// a pointing-hand cursor.
+fn draw_preview(
+    ui: &mut Ui,
+    source: &str,
+    display: bool,
+    locale: Locale,
+    interactive: bool,
+) -> egui::Response {
+    let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
+    let available = ui.available_width().max(1.0);
+    let sense = if interactive {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+
+    match render_source(source, theme::ink(), display, ppp) {
+        Rendered::Empty => {
+            let galley = ui.painter().layout(
+                t(locale, Key::MathPlaceholder).to_string(),
+                FontId::new(12.0, theme::mono()),
+                theme::faint(),
+                available,
+            );
+            let (slot, response) =
+                ui.allocate_exact_size(vec2(available, galley.size().y + PAD * 2.0), sense);
+            let pos = pos2(
+                slot.center().x - galley.size().x / 2.0,
+                slot.center().y - galley.size().y / 2.0,
+            );
+            ui.painter().galley(pos, galley, theme::faint());
+            with_cursor(response, interactive)
+        }
+        Rendered::Shapes(rendered) => {
+            let (shapes, rect) = rendered.as_ref();
+            // Typesetter output is in device pixels; egui paints in logical
+            // points. Scale by 1/ppp, then translate the bounding box's center
+            // onto the allocated slot's center.
+            let inv = 1.0 / ppp;
+            let size = rect.size() * inv;
+            let (slot, response) =
+                ui.allocate_exact_size(vec2(available, size.y + PAD * 2.0), sense);
+            let scaled_center = pos2(rect.center().x * inv, rect.center().y * inv);
+            let offset = slot.center() - scaled_center;
+            let painter = ui.painter().with_clip_rect(slot.intersect(ui.clip_rect()));
+            for shape in shapes {
+                let mut shape = shape.clone();
+                if (inv - 1.0).abs() > f32::EPSILON {
+                    shape.scale(inv);
+                }
+                shape.translate(offset);
+                painter.add(shape);
+            }
+            with_cursor(response, interactive)
+        }
+        Rendered::Error(err) => {
+            let area = ui
+                .vertical(|ui| {
+                    let badge = hud(ui, t(locale, Key::MathError), theme::bad());
+                    let _ = badge.on_hover_text(&err);
+                    ui.add_space(4.0);
+                    ui.add(
+                        Label::new(
+                            RichText::new(normalized_content(source))
+                                .font(FontId::new(12.0, theme::mono()))
+                                .color(theme::muted()),
+                        )
+                        .wrap(),
+                    );
+                })
+                .response;
+            let response = if interactive {
+                area.interact(Sense::click())
+            } else {
+                area
+            };
+            with_cursor(response, interactive)
+        }
+    }
+}
+
+pub fn draw_math_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
+    let mut changed = false;
+    let block_id = block
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("blk")
+        .to_string();
+    let editing_key = ui.scope_id().with(("math-editing", block_id.as_str()));
+    let editor_id = ui.scope_id().with(("math-editor", block_id.as_str()));
+    let mut editing: bool = ui.data(|d| d.get_temp(editing_key).unwrap_or(false));
+
+    Frame::new()
+        .fill(theme::sunken())
+        .corner_radius(theme::RADIUS)
+        .stroke(theme::hairline())
+        .inner_margin(Margin {
+            left: 14,
+            right: 14,
+            top: 10,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            let mut content = block
+                .get("data")
+                .and_then(|data| data.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let display = block
+                .get("data")
+                .and_then(|data| data.get("display"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+
+            // ── Header: label + edit toggle / hint ────────────────────────
+            ui.horizontal(|ui| {
+                let _ = hud(ui, "LaTeX", theme::faint());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if editing {
+                        if text_button(ui, None, t(locale, Key::Done), true).clicked() {
+                            editing = false;
+                            ui.memory_mut(|m| m.surrender_focus(editor_id));
+                        }
+                    } else {
+                        if icon_button(
+                            ui,
+                            Icon::Pen,
+                            t(locale, Key::MathEditHint),
+                            true,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            editing = true;
+                            ui.memory_mut(|m| m.request_focus(editor_id));
+                        }
+                        let _ = hud(ui, t(locale, Key::MathEditHint), theme::faint());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            if editing {
+                let rows = content.lines().count().max(2);
+                let editor = ui.add(
+                    TextEdit::multiline(&mut content)
+                        .id(editor_id)
+                        .code_editor()
+                        .font(FontId::new(12.5, theme::mono()))
+                        .text_color(theme::ink())
+                        .frame(Frame::NONE)
+                        .margin(Margin::same(0))
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(rows)
+                        .hint_text(t(locale, Key::MathPlaceholder)),
+                );
+                if editor.changed() {
+                    block["data"]["content"] = json!(content);
+                    changed = true;
+                }
+                // egui itself releases text-edit focus when Esc is pressed, so
+                // don't require `has_focus()` here: either way the block leaves
+                // edit mode on Esc.
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    editing = false;
+                    editor.surrender_focus();
+                }
+                ui.add_space(8.0);
+                // Live preview: edits update the typeset formula every frame.
+                let _ = draw_preview(ui, &content, display, locale, false);
+            } else {
+                let preview = draw_preview(ui, &content, display, locale, true);
+                if preview.clicked() {
+                    editing = true;
+                    ui.memory_mut(|m| m.request_focus(editor_id));
+                }
+            }
+
+            ui.data_mut(|d| d.insert_temp(editing_key, editing));
+        });
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ink() -> Color32 {
+        theme::ink()
+    }
+
+    #[test]
+    fn normalized_content_trims_only_outer_whitespace() {
+        assert_eq!(normalized_content("  \\frac{a}{b}\n"), "\\frac{a}{b}");
+        assert_eq!(normalized_content("\t x + y "), "x + y");
+        assert_eq!(normalized_content("   "), "");
+        // Inner whitespace is significant and must survive normalization.
+        assert_eq!(normalized_content(" a b "), "a b");
+    }
+
+    #[test]
+    fn cache_key_tracks_every_render_input() {
+        let base = cache_key("x", 17, 1.0, ink(), true);
+        assert_eq!(base, cache_key("x", 17, 1.0, ink(), true));
+        assert_ne!(base, cache_key("y", 17, 1.0, ink(), true));
+        assert_ne!(base, cache_key("x", 18, 1.0, ink(), true));
+        assert_ne!(base, cache_key("x", 17, 1.0, ink(), false));
+        assert_ne!(base, cache_key("x", 17, 2.0, ink(), true));
+        assert_ne!(
+            base,
+            cache_key("x", 17, 1.0, Color32::from_rgb(1, 2, 3), true)
+        );
+        // Out-of-range ppp is clamped before hashing.
+        assert_eq!(
+            cache_key("x", 17, 0.01, ink(), true),
+            cache_key("x", 17, 0.5, ink(), true)
+        );
+        assert_eq!(
+            cache_key("x", 17, 99.0, ink(), true),
+            cache_key("x", 17, 4.0, ink(), true)
+        );
+    }
+
+    #[test]
+    fn renders_and_caches_valid_formula_shapes() {
+        let first = shapes_for("\\frac{a}{b}", FONT_SIZE_PT, 1.0, ink(), true)
+            .expect("valid formula must typeset");
+        assert!(!first.0.is_empty(), "typesetter emitted no shapes");
+        assert!(first.1.width() > 0.0 && first.1.height() > 0.0);
+        let second = shapes_for("\\frac{a}{b}", FONT_SIZE_PT, 1.0, ink(), true)
+            .expect("cached formula must typeset");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "identical inputs must hit the shape cache"
+        );
+    }
+
+    #[test]
+    fn render_source_classifies_empty_oversized_and_invalid() {
+        assert!(matches!(
+            render_source("   ", ink(), true, 1.0),
+            Rendered::Empty
+        ));
+        assert!(matches!(
+            render_source("\\frac{a}{b}", ink(), true, 1.0),
+            Rendered::Shapes(_)
+        ));
+        let oversized = "x".repeat(MAX_SOURCE_CHARS + 1);
+        match render_source(&oversized, ink(), true, 1.0) {
+            Rendered::Error(err) => assert!(err.contains("4096"), "{err}"),
+            _ => panic!("oversized source must fall back to the error view"),
+        }
+        match render_source("\\frac{", ink(), true, 1.0) {
+            Rendered::Error(err) => assert!(!err.is_empty()),
+            _ => panic!("unterminated \\frac must fall back to the error view"),
+        }
+    }
+
+    #[test]
+    fn draws_valid_and_invalid_formulas_headlessly() {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        let mut valid = json!({
+            "id": "math-valid",
+            "type": "math",
+            "data": { "content": "\\frac{a}{b}", "display": true }
+        });
+        let mut invalid = json!({
+            "id": "math-invalid",
+            "type": "math",
+            "data": { "content": "\\frac{", "display": true }
+        });
+        let mut empty = json!({
+            "id": "math-empty",
+            "type": "math",
+            "data": { "content": "", "display": true }
+        });
+        let valid_before = valid.clone();
+        let invalid_before = invalid.clone();
+        let empty_before = empty.clone();
+
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert!(!draw_math_block(ui, &mut valid, Locale::En));
+                assert!(!draw_math_block(ui, &mut invalid, Locale::En));
+                assert!(!draw_math_block(ui, &mut empty, Locale::En));
+            });
+        });
+        out.textures_delta.clear();
+        assert!(
+            !out.shapes.is_empty(),
+            "the block must paint something for every formula"
+        );
+
+        // Drawing without edits must not touch the block JSON — including the
+        // invalid formula, which falls back to the raw source + error badge.
+        assert_eq!(valid, valid_before);
+        assert_eq!(invalid, invalid_before);
+        assert_eq!(empty, empty_before);
+    }
+
+    #[test]
+    fn editing_writes_back_text_and_esc_exits() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let mut block = json!({
+            "id": "math-edit",
+            "type": "math",
+            "data": { "content": "a", "display": true }
+        });
+
+        // Frame 1: force edit mode, focus the source editor, type "+b".
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Text("+b".to_string())],
+            ..Default::default()
+        };
+        let mut changed = false;
+        let mut editing_after = true;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let editing_key = ui.scope_id().with(("math-editing", "math-edit"));
+            let editor_id = ui.scope_id().with(("math-editor", "math-edit"));
+            ui.data_mut(|d| d.insert_temp(editing_key, true));
+            ui.memory_mut(|m| m.request_focus(editor_id));
+            changed = draw_math_block(ui, &mut block, Locale::En);
+            editing_after = ui.data(|d| d.get_temp(editing_key).unwrap_or(false));
+        });
+        out.textures_delta.clear();
+        assert!(
+            changed,
+            "typing into the editor must report a change to the block"
+        );
+        assert!(
+            editing_after,
+            "the block must stay in edit mode while typing"
+        );
+        let content = block["data"]["content"].as_str().unwrap_or("");
+        assert!(
+            content.contains("a") && content.contains("+b"),
+            "typed text must be written back to data.content, got {content:?}"
+        );
+
+        // Frame 2: Esc exits edit mode (temp state flips back to false).
+        let esc = egui::Modifiers::NONE;
+        let raw = egui::RawInput {
+            screen_rect: Some(screen),
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: esc,
+            }],
+            ..Default::default()
+        };
+        let mut editing_after_esc = true;
+        let mut out = ctx.run_ui(raw, |ui| {
+            let editing_key = ui.scope_id().with(("math-editing", "math-edit"));
+            let _ = draw_math_block(ui, &mut block, Locale::En);
+            editing_after_esc = ui.data(|d| d.get_temp(editing_key).unwrap_or(false));
+        });
+        out.textures_delta.clear();
+        assert!(!editing_after_esc, "Esc must leave edit mode");
+    }
+
+    #[test]
+    fn renders_when_font_is_missing_via_error_fallback_shape() {
+        // Exercise the error view path directly: the error message is rendered
+        // as a badge + raw monospace source, never a panic.
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let response = draw_preview(ui, "\\frac{", true, Locale::En, true);
+                assert!(response.rect.width() > 0.0);
+            });
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
 }

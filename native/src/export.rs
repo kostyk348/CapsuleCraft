@@ -511,4 +511,38 @@ mod tests {
         let relative = markdown_relative_path(&capsule, 0, &mut used);
         assert_eq!(relative, PathBuf::from("etc/evil.md"));
     }
+
+    #[test]
+    fn issue77_pdf_drawio_math_export() {
+        let markdown = page_markdown(&capsule(vec![
+            json!({"id": "p1", "type": "pdf_embed", "data": {"cid": "cid:scan.pdf", "page": 2}}),
+            json!({"id": "d1", "type": "drawio", "data": {"content": "<mxGraphModel/>", "caption": "Flow"}}),
+            json!({"id": "m1", "type": "math", "data": {"content": "\\frac{a}{b}", "display": true}}),
+            json!({"id": "m2", "type": "math", "data": {"content": "x^2", "display": false}}),
+        ]));
+        assert!(markdown.contains("> 📄 **PDF** — attachment: `cid:scan.pdf` (p. 3)"));
+        assert!(markdown.contains("**Flow**"));
+        assert!(markdown.contains("```xml\n<mxGraphModel/>\n```"));
+        assert!(markdown.contains("$$\n\\frac{a}{b}\n$$"));
+        assert!(markdown.contains("$x^2$"));
+    }
+
+    #[test]
+    fn issue77_inline_grid_rows_export_as_markdown_table() {
+        let markdown = page_markdown(&capsule(vec![json!({
+            "id": "g1",
+            "type": "data_grid_view",
+            "data": {
+                "source_cid": "budget.xlsx@capsuleos",
+                "sheet": "Q4",
+                "rows": [["Item", "Amount"], ["Rent", "1200"], ["a|b", "x\ny"]]
+            }
+        })]));
+        assert!(markdown.contains("sheet: Q4"));
+        assert!(markdown.contains("| Item | Amount |\n| --- | --- |"));
+        assert!(markdown.contains("| Rent | 1200 |"));
+        // Pipes escaped, newlines mapped to <br>.
+        assert!(markdown.contains("a\\|b"));
+        assert!(markdown.contains("x<br>y"));
+    }
 }

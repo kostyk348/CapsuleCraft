@@ -302,7 +302,6 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                     "word".into(),
                     "csv".into(),
                     "latex".into(),
-                    "документ".into(),
                 ],
                 shortcut: None,
             },

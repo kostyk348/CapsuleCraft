@@ -1592,6 +1592,62 @@ mod tests {
 
         let tasks = BlockKind::Tasks.block(Locale::En);
         assert_eq!(tasks["type"], "todo_list");
+
+        // Issue #77 format blocks: wire schemas.
+        let pdf = BlockKind::Pdf.block(Locale::En);
+        assert_eq!(pdf["type"], "pdf_embed");
+        assert_eq!(pdf["data"]["page"], 0);
+        assert_eq!(pdf["data"]["zoom"], 100);
+
+        let drawio = BlockKind::Drawio.block(Locale::En);
+        assert_eq!(drawio["type"], "drawio");
+        assert_eq!(drawio["data"]["content"], "");
+        assert_eq!(drawio["data"]["zoom"], 100);
+
+        let math = BlockKind::Math.block(Locale::En);
+        assert_eq!(math["type"], "math");
+        assert_eq!(math["data"]["content"], "");
+        assert_eq!(math["data"]["display"], true);
+    }
+
+    #[test]
+    fn test_transform_block_issue77() {
+        // Paragraph with LaTeX text transforms to a math block, keeping source.
+        let mut block = json!({
+            "id": "blk-77",
+            "type": "paragraph",
+            "data": { "text": "\\frac{a}{b}" }
+        });
+        transform_block(&mut block, BlockKind::Math, Locale::En);
+        assert_eq!(block["type"], "math");
+        assert_eq!(block["data"]["content"], "\\frac{a}{b}");
+        assert_eq!(block["id"], "blk-77");
+
+        // Math block transforms back to a paragraph verbatim.
+        transform_block(&mut block, BlockKind::Text, Locale::En);
+        assert_eq!(block["type"], "paragraph");
+        assert_eq!(block["data"]["text"], "\\frac{a}{b}");
+
+        // Paragraph with XML transforms to a drawio block.
+        let mut block = json!({
+            "id": "blk-78",
+            "type": "paragraph",
+            "data": { "text": "<mxGraphModel/>" }
+        });
+        transform_block(&mut block, BlockKind::Drawio, Locale::En);
+        assert_eq!(block["type"], "drawio");
+        assert_eq!(block["data"]["content"], "<mxGraphModel/>");
+
+        // Drawio block -> code keeps the XML verbatim.
+        transform_block(&mut block, BlockKind::Code, Locale::En);
+        assert_eq!(block["type"], "code_repl");
+        assert_eq!(block["data"]["code"], "<mxGraphModel/>");
+
+        // Pdf/Euro no-op: a non-text block cannot become a PDF attachment.
+        let mut pdf = json!({"id": "blk-79", "type": "pdf_embed", "data": {"cid": "", "page": 0}});
+        let before = pdf.clone();
+        transform_block(&mut pdf, BlockKind::Pdf, Locale::En);
+        assert_eq!(pdf, before);
     }
 
     #[test]

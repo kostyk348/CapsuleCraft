@@ -36,7 +36,10 @@ pub struct ViewerState {
     last_width: f32,
 }
 
-struct PdfDoc {
+/// A parsed PDF document wrapping one pdfium handle. Shared with the inline
+/// PDF block cache (`crate::pdf::render_page_cached`), which keeps up to four
+/// of these alive per UI thread instead of reopening the file every frame.
+pub(crate) struct PdfDoc {
     document: pdfium_render::prelude::PdfDocument<'static>,
 }
 
@@ -131,7 +134,7 @@ impl ViewerState {
 }
 
 impl PdfDoc {
-    fn open(lib_path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
+    pub(crate) fn open(lib_path: &Path, bytes: Vec<u8>) -> Result<Self, String> {
         // Binding is process-wide and idempotent (`crate::pdf`): the inline
         // preview and this viewer share one engine. Binding per document was
         // the v2.0.0 bug — the second bind failed with "already initialised".
@@ -142,11 +145,11 @@ impl PdfDoc {
         Ok(Self { document })
     }
 
-    fn page_count(&self) -> usize {
+    pub(crate) fn page_count(&self) -> usize {
         self.document.pages().len() as usize
     }
 
-    fn render_page(&self, index: usize, width: f32) -> Result<egui::ColorImage, String> {
+    pub(crate) fn render_page(&self, index: usize, width: f32) -> Result<egui::ColorImage, String> {
         use pdfium_render::prelude::*;
         let page = self
             .document
@@ -436,6 +439,80 @@ pub fn draw(
     outcome
 }
 
+/// One cached viewer image texture. The identity of the decoded image (Arc
+/// address, pixel size and a cheap content probe) is checked before reuse so
+/// opening another picture never shows the previous one even if the allocator
+/// hands back the same address and dimensions.
+#[derive(Clone)]
+struct ImageTexture {
+    ptr: usize,
+    width: usize,
+    height: usize,
+    probe: u64,
+    handle: egui::TextureHandle,
+}
+
+/// Cheap fingerprint of a decoded image: size, a few sample pixels and the
+/// `Arc` identity. O(1) per frame — the texture upload itself is not.
+fn image_probe(image: &egui::ColorImage, ptr: usize) -> u64 {
+    let mut probe = 0xcbf2_9ce4_8422_2325_u64;
+    let mut mix = |value: u64| {
+        probe ^= value;
+        probe = probe.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(image.width() as u64);
+    mix(image.height() as u64);
+    mix(ptr as u64);
+    let pixels = &image.pixels;
+    for index in [0, pixels.len() / 2, pixels.len().saturating_sub(1)] {
+        if let Some(pixel) = pixels.get(index) {
+            mix(u32::from_le_bytes(pixel.to_array()) as u64);
+        }
+    }
+    probe
+}
+
+/// The viewer's image texture, uploaded once per decoded image. The old path
+/// called `load_texture` unconditionally every frame, allocating and freeing a
+/// full-size GPU texture 60 times a second while an image was open.
+fn viewer_image_texture(
+    ui: &egui::Ui,
+    ctx: &egui::Context,
+    image: &Arc<egui::ColorImage>,
+    id: &str,
+) -> egui::TextureHandle {
+    let key = egui::Id::new(("viewer-image-tex", id));
+    let ptr = Arc::as_ptr(image) as usize;
+    let probe = image_probe(image, ptr);
+    if let Some(cached) = ui.data(|data| data.get_temp::<ImageTexture>(key)) {
+        if cached.ptr == ptr
+            && cached.width == image.width()
+            && cached.height == image.height()
+            && cached.probe == probe
+        {
+            return cached.handle;
+        }
+    }
+    let handle = ctx.load_texture(
+        format!("viewer-{id}-{}", image.width()),
+        (**image).clone(),
+        egui::TextureOptions::LINEAR,
+    );
+    ui.data_mut(|data| {
+        data.insert_temp(
+            key,
+            ImageTexture {
+                ptr,
+                width: image.width(),
+                height: image.height(),
+                probe,
+                handle: handle.clone(),
+            },
+        )
+    });
+    handle
+}
+
 fn draw_zoomable(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -443,11 +520,7 @@ fn draw_zoomable(
     zoom: f32,
     id: &str,
 ) {
-    let handle = ctx.load_texture(
-        format!("viewer-{id}-{}", image.width()),
-        (*image).clone(),
-        egui::TextureOptions::LINEAR,
-    );
+    let handle = viewer_image_texture(ui, ctx, &image, id);
     let natural = handle.size_vec2();
     // At zoom 1.0 a huge image must FIT the viewport, not overflow it:
     // `fit` shrinks oversized images to the window, zoom then scales from

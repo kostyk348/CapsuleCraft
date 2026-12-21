@@ -4,7 +4,15 @@
 //! as code blocks — `=SUM(A1:A5)`, `=AVG(B2:B9)`, `=MIN`, `=MAX`, `=COUNT`,
 //! plain arithmetic and nested cell references. The raw formula is what gets
 //! stored; the computed value is what you normally see.
+//!
+//! Issue #77: XLSX/DOCX importers emit `data_grid_view` blocks with the table
+//! inline as `data.rows` (plus `data.sheet`, `data.sheet_index`,
+//! `data.truncated`, `data.imported_from`, `data.source_cid`). Those blocks
+//! render and edit even when the source attachment is not in the page; the
+//! legacy CSV-attachment grid keeps reading/writing `attachments[i].content`.
 
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
 use egui::{
@@ -43,6 +51,56 @@ fn set_editing(cell: Option<EditCell>) {
     }
 }
 
+/// Parsed-CSV cache for the legacy attachment-backed grid: keyed by
+/// attachment cid and content hash, so the every-frame draw does not
+/// re-parse the CSV. Hash (not length) catches same-length edits.
+const CSV_CACHE_CAP: usize = 8;
+
+type CsvCache = HashMap<String, (u64, Vec<Vec<String>>)>;
+
+static CSV_CACHE: OnceLock<Mutex<CsvCache>> = OnceLock::new();
+
+fn csv_cache() -> &'static Mutex<CsvCache> {
+    CSV_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn content_hash(content: &str) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Parsed table for a CSV attachment, reused while its content is unchanged.
+fn cached_csv_table(attachment: &Attachment) -> Vec<Vec<String>> {
+    let hash = content_hash(&attachment.content);
+    if let Ok(guard) = csv_cache().lock() {
+        if let Some((cached_hash, table)) = guard.get(&attachment.cid) {
+            if *cached_hash == hash {
+                return table.clone();
+            }
+        }
+    }
+    let table = parse_csv(&attachment.content);
+    if let Ok(mut guard) = csv_cache().lock() {
+        if guard.len() >= CSV_CACHE_CAP && !guard.contains_key(&attachment.cid) {
+            guard.clear();
+        }
+        guard.insert(attachment.cid.clone(), (hash, table.clone()));
+    }
+    table
+}
+
+/// Keep the cache in step with a write-back from a cell edit / add row / add
+/// column so the next frame does not re-parse what we just serialised.
+fn store_csv_cache(cid: &str, content: &str, table: &[Vec<String>]) {
+    if let Ok(mut guard) = csv_cache().lock() {
+        if guard.len() >= CSV_CACHE_CAP && !guard.contains_key(cid) {
+            guard.clear();
+        }
+        guard.insert(cid.to_string(), (content_hash(content), table.to_vec()));
+    }
+}
+
 /// Split CSV into rows. Deliberately simple: no quoted fields, no embedded
 /// commas — the same limitation the web grid has.
 pub fn parse_csv(raw: &str) -> Vec<Vec<String>> {
@@ -62,6 +120,71 @@ pub fn to_csv(table: &[Vec<String>]) -> String {
         .map(|row| row.join(","))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// One cell of an imported `data.rows` table as text: JSON strings stay as
+/// they are, numbers/bools become their plain text, null/objects degrade to
+/// empty/JSON text rather than panicking.
+fn cell_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// `data.rows` from an XLSX/DOCX import as a string table, when present.
+fn inline_rows(block: &Value) -> Option<Vec<Vec<String>>> {
+    let rows = block.get("data")?.get("rows")?.as_array()?;
+    Some(
+        rows.iter()
+            .map(|row| {
+                row.as_array()
+                    .map(|cells| cells.iter().map(cell_text).collect())
+                    .unwrap_or_default()
+            })
+            .collect(),
+    )
+}
+
+/// True when the block reads its table from inline `data.rows`.
+fn uses_inline_rows(block: &Value) -> bool {
+    inline_rows(block).is_some_and(|rows| !rows.is_empty())
+}
+
+/// The missing-source notice is right only when there are neither inline
+/// rows nor a matching attachment. Inline-row blocks render without one.
+fn source_missing(has_inline_rows: bool, found: Option<usize>) -> bool {
+    !has_inline_rows && found.is_none()
+}
+
+/// Write an edited table back to wherever the block reads it from: inline
+/// `data.rows` for imports, or the CSV attachment for legacy blocks. Returns
+/// whether anything was written.
+fn save_table(
+    block: &mut Value,
+    attachments: &mut [Attachment],
+    found: Option<usize>,
+    inline: bool,
+    table: &[Vec<String>],
+) -> bool {
+    if inline {
+        let Some(data) = block.get_mut("data").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        data.insert("rows".to_string(), json!(table));
+        return true;
+    }
+    let Some(index) = found else {
+        return false;
+    };
+    let cid = attachments[index].cid.clone();
+    attachments[index].content = to_csv(table);
+    attachments[index].size_bytes = attachments[index].content.len();
+    store_csv_cache(&cid, &attachments[index].content, table);
+    true
 }
 
 pub fn draw_grid_block(
@@ -86,6 +209,21 @@ pub fn draw_grid_block(
             || attachment.name == clean
     });
 
+    let inline = inline_rows(block).filter(|rows| !rows.is_empty());
+    let has_rows = inline.is_some();
+    let sheet = block
+        .get("data")
+        .and_then(|data| data.get("sheet"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let truncated = block
+        .get("data")
+        .and_then(|data| data.get("truncated"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let mut changed = false;
     Frame::new()
         .fill(theme::sunken())
@@ -99,12 +237,22 @@ pub fn draw_grid_block(
         })
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let name = found
+                let base = found
                     .map(|index| attachments[index].name.clone())
                     .unwrap_or_else(|| t(locale, Key::BlockGrid).to_string());
+                let name = if sheet.is_empty() {
+                    base
+                } else if found.is_some() {
+                    format!("{base} · {sheet}")
+                } else {
+                    format!("* {sheet}")
+                };
                 let _ = hud(ui, &name, theme::faint());
+                if truncated {
+                    let _ = hud(ui, t(locale, Key::GridTruncated), theme::faint());
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if found.is_some() {
+                    if has_rows || found.is_some() {
                         if text_button(ui, None, t(locale, Key::AddRow), false).clicked() {
                             block["data"]["__add_row"] = json!(true);
                         }
@@ -116,12 +264,15 @@ pub fn draw_grid_block(
             });
             ui.add_space(8.0);
 
-            let Some(index) = found else {
+            if source_missing(has_rows, found) {
                 let _ = hud(ui, t(locale, Key::DataGridMissing), theme::muted());
                 return;
-            };
+            }
 
-            let mut table = parse_csv(&attachments[index].content);
+            let mut table = match inline.clone() {
+                Some(rows) => rows,
+                None => cached_csv_table(&attachments[found.expect("source_missing checked")]),
+            };
             if table.is_empty() {
                 table.push(vec![t(locale, Key::RenameField).to_string()]);
                 table.push(vec![String::new()]);
@@ -138,8 +289,15 @@ pub fn draw_grid_block(
                 data.remove("__add_row");
                 data.remove("__add_col");
             }
+            // Imported rows may be ragged: pad every row to the widest one so
+            // add-row/add-column and save-back keep a rectangular table.
+            let width = table.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            for row in table.iter_mut() {
+                if row.len() < width {
+                    row.resize(width, String::new());
+                }
+            }
             if add_row {
-                let width = table[0].len();
                 table.push(vec![String::new(); width]);
             }
             if add_col {
@@ -272,9 +430,7 @@ pub fn draw_grid_block(
             let _ = hud(ui, t(locale, Key::FormulaHint), theme::faint());
 
             if table_changed || add_row || add_col {
-                attachments[index].content = to_csv(&table);
-                attachments[index].size_bytes = attachments[index].content.len();
-                changed = true;
+                changed = save_table(block, attachments, found, has_rows, &table);
             }
         });
     changed
@@ -283,6 +439,43 @@ pub fn draw_grid_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn grid_block(data: Value) -> Value {
+        json!({"id": "grid-1", "type": "data_grid_view", "data": data})
+    }
+
+    fn csv_attachment(name: &str, cid: &str, content: &str) -> Attachment {
+        Attachment {
+            name: name.to_string(),
+            cid: cid.to_string(),
+            mime_type: "text/csv".to_string(),
+            content: content.to_string(),
+            size_bytes: content.len(),
+            raw_b64: None,
+        }
+    }
+
+    /// One real egui pass over the block; returns `changed` from the draw.
+    fn draw_headless(block: &mut Value, attachments: &mut [Attachment]) -> bool {
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut changed = false;
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::new("grid-test-harness"))
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(ctx, |ui| {
+                    changed = draw_grid_block(ui, block, attachments, Locale::En);
+                });
+        });
+        out.textures_delta.clear();
+        changed
+    }
 
     #[test]
     fn test_csv_parse_and_serialize() {
@@ -310,5 +503,124 @@ mod tests {
             js_engine::eval_formula("COUNT(A2:A3)", &table, 0),
             Some("2".into())
         );
+    }
+
+    /// `data.rows` accepts strings and numbers; formulas still evaluate over
+    /// the resulting string table.
+    #[test]
+    fn inline_rows_convert_and_resolve_formulas() {
+        let block = grid_block(json!({
+            "rows": [
+                ["Price", "Qty"],
+                ["10", 2],
+                [30, 4.5],
+                ["=SUM(A2:A3)", ""]
+            ],
+            "sheet": "Inventory"
+        }));
+        let table = inline_rows(&block).expect("rows parsed");
+        assert_eq!(table[1], vec!["10", "2"]);
+        assert_eq!(table[2], vec!["30", "4.5"]);
+        assert_eq!(js_engine::eval_formula("SUM(A2:A3)", &table, 0), Some("40".into()));
+        assert!(uses_inline_rows(&block));
+    }
+
+    #[test]
+    fn inline_rows_render_headlessly_without_attachment() {
+        let mut block = grid_block(json!({
+            "rows": [["Name", "Qty"], ["Bolt", 12], ["Nut", 4.5]],
+            "sheet": "Inventory",
+            "sheet_index": 2,
+            "truncated": true,
+            "imported_from": "parts.xlsx",
+            "source_cid": "cid:parts-xlsx-missing"
+        }));
+        let before = block.clone();
+        let mut attachments: Vec<Attachment> = Vec::new();
+        let changed = draw_headless(&mut block, &mut attachments);
+        assert!(!changed);
+        assert_eq!(block, before, "a plain render must not mutate the block");
+        assert!(uses_inline_rows(&block));
+        assert!(!source_missing(true, None), "inline rows suppress DataGridMissing");
+        assert!(source_missing(false, None));
+    }
+
+    /// Inline rows win over an attachment even when `source_cid` resolves;
+    /// the attachment content is left alone and the block still renders.
+    #[test]
+    fn inline_rows_render_even_with_attachment_present() {
+        let mut block = grid_block(json!({
+            "rows": [["h1", "h2"], ["a", "b"]],
+            "sheet": "Sheet1",
+            "source_cid": "cid:book-xlsx"
+        }));
+        let mut attachments = vec![csv_attachment("book.xlsx", "book-xlsx", "unused,binary\ndata,here")];
+        let changed = draw_headless(&mut block, &mut attachments);
+        assert!(!changed);
+        assert_eq!(attachments[0].content, "unused,binary\ndata,here");
+        assert_eq!(block["data"]["rows"][1][0], json!("a"));
+    }
+
+    #[test]
+    fn save_table_inline_writes_rows_and_keeps_metadata() {
+        let mut block = grid_block(json!({
+            "rows": [["A", "B"], ["1", "2"]],
+            "sheet": "S",
+            "truncated": true,
+            "imported_from": "f.xlsx",
+            "source_cid": "cid:gone"
+        }));
+        let mut attachments: Vec<Attachment> = Vec::new();
+        let table = vec![
+            vec!["A".to_string(), "B".to_string()],
+            vec!["1".to_string(), "3".to_string()],
+        ];
+        assert!(save_table(&mut block, &mut attachments, None, true, &table));
+        assert_eq!(block["data"]["rows"], json!(table));
+        assert_eq!(block["data"]["sheet"], json!("S"));
+        assert_eq!(block["data"]["truncated"], json!(true));
+        assert_eq!(block["data"]["imported_from"], json!("f.xlsx"));
+        assert_eq!(block["data"]["source_cid"], json!("cid:gone"));
+    }
+
+    #[test]
+    fn save_table_legacy_writes_csv_attachment_and_cache() {
+        let mut block = grid_block(json!({"source_cid": "cid:sheet-1"}));
+        let mut attachments = vec![csv_attachment("t.csv", "sheet-1", "A,B\n1,2")];
+        let table = vec![
+            vec!["A".to_string(), "B".to_string()],
+            vec!["1".to_string(), "9".to_string()],
+        ];
+        assert!(save_table(&mut block, &mut attachments, Some(0), false, &table));
+        assert_eq!(attachments[0].content, "A,B\n1,9");
+        assert_eq!(attachments[0].size_bytes, "A,B\n1,9".len());
+        assert!(block["data"].get("rows").is_none(), "legacy never grows inline rows");
+        // The cache now serves the freshly saved table for this attachment.
+        assert_eq!(cached_csv_table(&attachments[0]), table);
+    }
+
+    #[test]
+    fn legacy_csv_grid_renders_headlessly() {
+        let mut block = grid_block(json!({"source_cid": "cid:csv-legacy"}));
+        let mut attachments = vec![csv_attachment("in.csv", "csv-legacy", "Name,Qty\nBolt,12")];
+        let before = block.clone();
+        let changed = draw_headless(&mut block, &mut attachments);
+        assert!(!changed);
+        assert_eq!(block, before);
+        assert_eq!(attachments[0].content, "Name,Qty\nBolt,12");
+        assert!(!source_missing(false, Some(0)));
+    }
+
+    /// Same length, different content: the hash (not length) invalidates the
+    /// parse cache, and an explicit store refreshes it.
+    #[test]
+    fn csv_parse_cache_reuses_and_refreshes() {
+        let base = csv_attachment("cache.csv", "cid:grid-cache-test", "A,B\n1,2");
+        assert_eq!(cached_csv_table(&base), parse_csv("A,B\n1,2"));
+        let mut updated = base.clone();
+        updated.content = "A,B\n1,3".to_string(); // same length as base
+        assert_eq!(cached_csv_table(&updated), parse_csv("A,B\n1,3"));
+        store_csv_cache(&base.cid, "A,B\n9,9", &parse_csv("A,B\n9,9"));
+        assert_eq!(cached_csv_table(&base), parse_csv("A,B\n1,2"));
     }
 }
