@@ -12,8 +12,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use egui::{
-    vec2, Align, Color32, CursorIcon, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense,
-    TextEdit, Ui,
+    vec2, Align, Color32, CursorIcon, Frame, Layout, Margin, Rect, RichText, Sense, TextEdit, Ui,
 };
 use serde_json::{json, Value};
 
@@ -441,35 +440,45 @@ pub fn draw_pdf_block(
                         });
                 }
                 PageState::Ready { handle, pages } => {
-                    // The page sits in a sized scroll area: a tall A4 page
-                    // must not push the rest of the note off screen, and the
-                    // page card scrolls inside its own window instead.
-                    ScrollArea::vertical()
-                        .id_salt(format!(
-                            "pdf-embed-scroll-{cid}-{}-{page}-{bucket}",
-                            attachment.size_bytes
-                        ))
-                        .auto_shrink([false, true])
-                        .max_height(PAGE_VIEWPORT_HEIGHT)
+                    // The page is a fixed-size card: width = 80 % of the
+                    // column (capped), scaled by zoom; a page taller than the
+                    // viewport cap is shrunk to fit whole (never cropped and
+                    // never a nested scroll area — a nested ScrollArea inside
+                    // the document scroll collapsed the card to a thin strip
+                    // in the real window).
+                    let natural = handle.size_vec2();
+                    let want_w = ((available * 0.8).min(CARD_CAP) * zoom_percent / 100.0).max(64.0);
+                    let mut display = if natural.x > 0.0 {
+                        natural * (want_w / natural.x)
+                    } else {
+                        natural
+                    };
+                    if display.y > PAGE_VIEWPORT_HEIGHT {
+                        let fit = PAGE_VIEWPORT_HEIGHT / display.y.max(1.0);
+                        display *= fit;
+                    }
+                    ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .corner_radius(4.0)
+                        .inner_margin(Margin::same(0))
                         .show(ui, |ui| {
-                            Frame::new()
-                                .fill(Color32::WHITE)
-                                .corner_radius(4.0)
-                                .inner_margin(Margin::same(0))
-                                .show(ui, |ui| {
-                                    let response = ui.add(
-                                        egui::Image::new((handle.id(), handle.size_vec2()))
-                                            .sense(Sense::click()),
-                                    );
-                                    if response.clicked() {
-                                        *op = Some(BlockOp::OpenViewerAt {
-                                            cid: cid.clone(),
-                                            page,
-                                        });
-                                    }
-                                    let _ = response.on_hover_cursor(CursorIcon::PointingHand);
+                            let response = ui.add(
+                                egui::Image::new((handle.id(), display))
+                                    .fit_to_exact_size(display)
+                                    .sense(Sense::click()),
+                            );
+                            let response = response
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(t(locale, Key::PdfOpen));
+                            if response.clicked() {
+                                *op = Some(BlockOp::OpenViewerAt {
+                                    cid: cid.clone(),
+                                    page,
                                 });
+                            }
                         });
+                    });
 
                     // ── Pager + zoom presets ────────────────────────────
                     ui.add_space(8.0);
@@ -670,3 +679,4 @@ mod tests {
         assert_eq!(block, before);
     }
 }
+

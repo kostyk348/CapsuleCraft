@@ -270,6 +270,27 @@ pub fn decode_drawio_file(bytes: &[u8]) -> Result<String, String> {
 
 // ── Parsing the mxGraphModel ────────────────────────────────────────────
 
+/// Label colour for a vertex: an explicit `fontColor` always wins; otherwise
+/// pick dark or light ink from the fill's luminance so white labels never sit
+/// on a pale-yellow diamond (real drawio fills are light by default while the
+/// app's dark theme ink is white).
+fn vertex_label_color(font_color: Option<Color32>, fill: Option<Color32>) -> Color32 {
+    if let Some(color) = font_color {
+        return color;
+    }
+    if let Some(fill) = fill {
+        // Relative luminance (Rec. 709 weights, sRGB values are close enough
+        // for a legibility threshold).
+        let luminance =
+            (0.2126 * fill.r() as f32 + 0.7152 * fill.g() as f32 + 0.0722 * fill.b() as f32)
+                / 255.0;
+        if luminance > 0.55 {
+            return Color32::from_rgb(0x1a, 0x1d, 0x23);
+        }
+    }
+    theme::ink()
+}
+
 fn parse_color(raw: &str) -> Option<Color32> {
     let value = raw.trim();
     if value.is_empty() {
@@ -613,8 +634,8 @@ fn parse_model(model: roxmltree::Node) -> Result<Diagram, String> {
                     .and_then(|value| parse_color(value)),
                 stroke_w,
                 dashed: flag_on(&style, "dashed") == Some(true),
-                // drawio's default arrow is "classic" at both ends unless
-                // explicitly set to "none" (see issue #77 spec).
+                // drawio's defaults: endArrow = classic, startArrow = none.
+                // (An edge is a one-way arrow unless the style asks otherwise.)
                 arrow_end: style
                     .get("endArrow")
                     .map(|value| arrow_on(value))
@@ -622,7 +643,7 @@ fn parse_model(model: roxmltree::Node) -> Result<Diagram, String> {
                 arrow_start: style
                     .get("startArrow")
                     .map(|value| arrow_on(value))
-                    .unwrap_or(true),
+                    .unwrap_or(false),
                 orthogonal,
             });
         }
@@ -1173,7 +1194,7 @@ fn paint_diagram(ui: &mut Ui, diagram: &Diagram, zoom: u64, block_id: &str) {
             let shape_rect = Rect::from_min_max(min, max);
             let font_size = (vertex.font_size * scale).clamp(8.0, 40.0);
             let font = FontId::new(font_size, theme::medium());
-            let color = vertex.font_color.unwrap_or_else(theme::ink);
+            let color = vertex_label_color(vertex.font_color, vertex.fill);
             let center = shape_rect.center();
             let pad = (6.0 * scale).clamp(2.0, 8.0);
             if vertex.wrap {
@@ -1571,6 +1592,21 @@ mod tests {
         assert!(edge.dashed);
         assert_eq!(edge.stroke_w, 2.0);
         assert!(edge.arrow_end);
+        // drawio default: the source end carries no arrowhead.
+        assert!(!edge.arrow_start);
+    }
+
+    #[test]
+    fn label_colour_picks_dark_ink_on_light_fills_and_respects_font_color() {
+        let yellow = Color32::from_rgb(0xff, 0xf2, 0xcc);
+        let dark = vertex_label_color(None, Some(yellow));
+        assert!(dark.r() < 128 && dark.g() < 128 && dark.b() < 128, "dark ink on pale fill");
+        let explicit = Color32::from_rgb(255, 0, 0);
+        assert_eq!(vertex_label_color(Some(explicit), Some(yellow)), explicit);
+        let navy = Color32::from_rgb(0x1b, 0x2a, 0x4a);
+        // Dark fill without explicit fontColor keeps the theme ink (light in dark theme).
+        assert_eq!(vertex_label_color(None, Some(navy)), theme::ink());
+        assert_eq!(vertex_label_color(None, None), theme::ink());
     }
 
     #[test]
