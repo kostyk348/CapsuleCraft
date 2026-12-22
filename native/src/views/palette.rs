@@ -71,6 +71,7 @@ pub enum Command {
     IconCapsule,
     IconCustom,
     IndexProject,
+    VerifyVault,
     // ---- v2.12.0 QoL wave -------------------------------------------------
     CopyPageMarkdown,
     CopyPageBody,
@@ -155,6 +156,7 @@ impl Command {
             Command::IconCapsule => "icon_capsule",
             Command::IconCustom => "icon_custom",
             Command::IndexProject => "index_project",
+            Command::VerifyVault => "verify_vault",
             Command::CopyPageMarkdown => "copy_markdown",
             Command::CopyPageBody => "copy_body",
             Command::ToggleWrapBody => "wrap_body",
@@ -747,6 +749,29 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 keywords: kw(
                     &["project", "index", "codebase", "parse", "ast", "ingest"],
                     &["проект", "индекс", "парсер", "код", "структура"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::VerifyVault,
+            PaletteCommand {
+                id: "verify_vault",
+                title: t(locale, Key::CommandVerifyVault).into(),
+                hint: t(locale, Key::CommandVerifyHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &[
+                        "verify", "integrity", "check", "vault", "eml", "links", "project",
+                    ],
+                    &[
+                        "проверить",
+                        "целостность",
+                        "хранилище",
+                        "ссылки",
+                        "проект",
+                        "проверка",
+                    ],
                 ),
                 shortcut: None,
             },

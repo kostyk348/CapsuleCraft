@@ -13,7 +13,8 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{
     vec2, Align, Button, FontId, Frame, Layout, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui,
@@ -135,23 +136,76 @@ fn cell_text(value: &Value) -> String {
     }
 }
 
-/// Parsed-inline-rows cache: same pattern as [`CSV_CACHE`], keyed by block id
-/// and a hash of the serialized `data.rows` value. Every frame we hash the
-/// rows value (O(cells) bytes, no String allocation thanks to the [`HashSink`]
-/// writer), and only re-parse the JSON into the string table when the hash
-/// changes. The cached table is still cloned once per frame for in-place cell
-/// editing; the snapshot clone is skipped unless the table has formulas.
+/// Parsed + formula-evaluated inline-rows cache: same pattern as
+/// [`CSV_CACHE`], keyed by block id plus a hash of the serialized `data.rows`
+/// value. Every frame we hash the rows value (O(cells) bytes, no String
+/// allocation thanks to the [`HashSink`] writer), and only re-parse the JSON
+/// and evaluate `=…` formula cells with boa when the hash changes. A hit
+/// returns a shared `Arc` table, so idle frames clone no table at all.
 const INLINE_CACHE_CAP: usize = 8;
 
-struct InlineRowsEntry {
-    hash: u64,
+struct InlineTable {
+    /// Parsed string rows, padded to a rectangle once at cache-fill time so
+    /// the render path can borrow them read-only.
     rows: Vec<Vec<String>>,
-    hits: u32,
+    /// Computed display text for every formula cell (`(row, col)` with
+    /// `row > 0`), including `None` for empty/invalid formulas. Evaluated once
+    /// per rows hash instead of once per formula cell per frame.
+    computed: HashMap<(usize, usize), Option<String>>,
 }
 
-type InlineCache = HashMap<String, InlineRowsEntry>;
+impl InlineTable {
+    fn from_rows(mut rows: Vec<Vec<String>>) -> Self {
+        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        for row in rows.iter_mut() {
+            if row.len() < width {
+                row.resize(width, String::new());
+            }
+        }
+        let computed = compute_formulas(&rows);
+        Self { rows, computed }
+    }
+}
+
+/// Evaluate every formula cell (`row > 0`, leading `=`) against the parsed
+/// table once, keyed by cell position for O(1) lookup while drawing.
+fn compute_formulas(rows: &[Vec<String>]) -> HashMap<(usize, usize), Option<String>> {
+    let mut computed = HashMap::new();
+    for (row_index, row) in rows.iter().enumerate().skip(1) {
+        for (column, raw) in row.iter().enumerate() {
+            let trimmed = raw.trim_start();
+            if let Some(rest) = trimmed.strip_prefix('=') {
+                let expr = rest.trim();
+                let value = if expr.is_empty() {
+                    None
+                } else {
+                    js_engine::eval_formula(expr, rows, 0)
+                };
+                computed.insert((row_index, column), value);
+            }
+        }
+    }
+    computed
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct InlineKey {
+    block_id: String,
+    hash: u64,
+}
+
+struct InlineRowsEntry {
+    block_id: String,
+    hash: u64,
+    table: Arc<InlineTable>,
+    hits: u32,
+    order: u64,
+}
+
+type InlineCache = HashMap<InlineKey, InlineRowsEntry>;
 
 static INLINE_CACHE: OnceLock<Mutex<InlineCache>> = OnceLock::new();
+static INLINE_CACHE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn inline_cache() -> &'static Mutex<InlineCache> {
     INLINE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -201,44 +255,75 @@ fn inline_rows(block: &Value) -> Option<Vec<Vec<String>>> {
 }
 
 /// `data.rows` for drawing, served from the cache while the block id and rows
-/// hash are unchanged. Returns an owned table because cells are edited in
-/// place; only the JSON → string table parse is skipped on a hit.
-fn cached_inline_rows(block: &Value) -> Option<Vec<Vec<String>>> {
+/// hash are unchanged. Returns the shared table; callers only clone it when
+/// they actually mutate it.
+fn cached_inline_table(block: &Value) -> Option<Arc<InlineTable>> {
     let rows_value = block.get("data")?.get("rows")?;
     let rows = rows_value.as_array()?;
     let block_id = block.get("id").and_then(Value::as_str).unwrap_or("");
     let hash = rows_hash(rows_value);
+    let key = InlineKey {
+        block_id: block_id.to_string(),
+        hash,
+    };
     if let Ok(mut guard) = inline_cache().lock() {
-        if let Some(entry) = guard.get_mut(block_id) {
+        if let Some(entry) = guard.get_mut(&key) {
             if entry.hash == hash {
                 entry.hits += 1;
-                return Some(entry.rows.clone());
+                return Some(Arc::clone(&entry.table));
             }
         }
     }
-    let table = parse_inline_rows(rows);
-    store_inline_cache(block_id, hash, &table);
+    let table = Arc::new(InlineTable::from_rows(parse_inline_rows(rows)));
+    insert_inline_table(block_id, hash, Arc::clone(&table));
     Some(table)
 }
 
-/// Insert or refresh the cache entry. At capacity, drop one existing entry
-/// (arbitrary key — HashMap order) instead of clearing the whole map.
-fn store_inline_cache(block_id: &str, hash: u64, table: &[Vec<String>]) {
+/// Test-facing owned snapshot of [`cached_inline_table`].
+#[cfg(test)]
+fn cached_inline_rows(block: &Value) -> Option<Vec<Vec<String>>> {
+    cached_inline_table(block).map(|table| table.rows.clone())
+}
+
+/// Insert a freshly parsed table. Evicts the oldest entry (FIFO) at capacity
+/// and drops stale hashes for the same block id.
+fn insert_inline_table(block_id: &str, hash: u64, table: Arc<InlineTable>) {
+    let key = InlineKey {
+        block_id: block_id.to_string(),
+        hash,
+    };
     if let Ok(mut guard) = inline_cache().lock() {
-        if guard.len() >= INLINE_CACHE_CAP && !guard.contains_key(block_id) {
-            if let Some(oldest) = guard.keys().next().cloned() {
+        if !block_id.is_empty() {
+            guard.retain(|existing, _| existing.block_id != block_id);
+        }
+        if guard.len() >= INLINE_CACHE_CAP && !guard.contains_key(&key) {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.order)
+                .map(|(key, _)| key.clone())
+            {
                 guard.remove(&oldest);
             }
         }
+        let order = INLINE_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
         guard.insert(
-            block_id.to_string(),
+            key,
             InlineRowsEntry {
+                block_id: block_id.to_string(),
                 hash,
-                rows: table.to_vec(),
+                table,
                 hits: 0,
+                order,
             },
         );
     }
+}
+
+/// Rebuild the cache entry from a written-back table (cell edit / add row /
+/// add column), including freshly evaluated formula cells.
+fn store_inline_cache(block_id: &str, hash: u64, table: &[Vec<String>]) {
+    let cached = Arc::new(InlineTable::from_rows(table.to_vec()));
+    insert_inline_table(block_id, hash, cached);
 }
 
 /// True when the block reads its table from inline `data.rows`.
@@ -312,8 +397,8 @@ pub fn draw_grid_block(
             || attachment.name == clean
     });
 
-    let inline = cached_inline_rows(block).filter(|rows| !rows.is_empty());
-    let has_rows = inline.is_some();
+    let inline_table = cached_inline_table(block).filter(|table| !table.rows.is_empty());
+    let has_rows = inline_table.is_some();
     let sheet = block
         .get("data")
         .and_then(|data| data.get("sheet"))
@@ -372,13 +457,21 @@ pub fn draw_grid_block(
                 return;
             }
 
-            let mut table = match inline {
-                Some(rows) => rows,
-                None => cached_csv_table(&attachments[found.expect("source_missing checked")]),
+            // Inline rows are borrowed from the shared cache; they are cloned
+            // only when this frame actually mutates the table (edit/add row/
+            // add column). Legacy CSV tables are owned parsed copies.
+            let mut owned_table: Option<Vec<Vec<String>>> = if inline_table.is_some() {
+                None
+            } else {
+                Some(cached_csv_table(
+                    &attachments[found.expect("source_missing checked")],
+                ))
             };
-            if table.is_empty() {
-                table.push(vec![t(locale, Key::RenameField).to_string()]);
-                table.push(vec![String::new()]);
+            if let Some(table) = owned_table.as_mut() {
+                if table.is_empty() {
+                    table.push(vec![t(locale, Key::RenameField).to_string()]);
+                    table.push(vec![String::new()]);
+                }
             }
             let add_row = block["data"]
                 .get("__add_row")
@@ -392,39 +485,55 @@ pub fn draw_grid_block(
                 data.remove("__add_row");
                 data.remove("__add_col");
             }
-            // Imported rows may be ragged: pad every row to the widest one so
-            // add-row/add-column and save-back keep a rectangular table.
-            let width = table.iter().map(Vec::len).max().unwrap_or(0).max(1);
-            for row in table.iter_mut() {
-                if row.len() < width {
-                    row.resize(width, String::new());
+            if add_row || add_col {
+                if owned_table.is_none() {
+                    owned_table = inline_table
+                        .as_ref()
+                        .map(|cached| cached.rows.clone());
                 }
             }
-            if add_row {
-                table.push(vec![String::new(); width]);
-            }
-            if add_col {
+            if let Some(table) = owned_table.as_mut() {
+                // Imported rows may be ragged: pad every row to the widest one
+                // so add-row/add-column and save-back keep a rectangular table.
+                // (Cached inline tables are already padded once on insert.)
+                let width = table.iter().map(Vec::len).max().unwrap_or(0).max(1);
                 for row in table.iter_mut() {
-                    row.push(String::new());
+                    if row.len() < width {
+                        row.resize(width, String::new());
+                    }
+                }
+                if add_row {
+                    table.push(vec![String::new(); width]);
+                }
+                if add_col {
+                    for row in table.iter_mut() {
+                        row.push(String::new());
+                    }
                 }
             }
 
-            let columns = table.iter().map(Vec::len).max().unwrap_or(0).max(1);
+            let rows: &[Vec<String>] = match &owned_table {
+                Some(table) => table,
+                None => &inline_table
+                    .as_ref()
+                    .expect("inline table when no owned copy")
+                    .rows,
+            };
+            let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
             let cell_width = ((ui.available_width() - 24.0) / columns as f32 - 8.0).max(70.0);
             let mut table_changed = false;
+            let mut pending_edits: Vec<(usize, usize, String)> = Vec::new();
             let block_id = block
                 .get("id")
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            // Immutable copy for formula resolution: a formula may reference
-            // cells edited in this very frame; they resolve next frame. Only
-            // clone when a formula cell exists (row 0 is the header and is
-            // never evaluated) — plain tables skip this copy entirely.
-            let has_formulas = table.iter().skip(1).any(|row| {
-                row.iter().any(|cell| cell.trim_start().starts_with('='))
-            });
-            let snapshot = has_formulas.then(|| table.clone());
+            // Formula cells come straight from the cached computed map when
+            // the inline table is unmodified this frame. After add-row/
+            // add-column (or for legacy CSV tables) evaluate against the
+            // current rows; the render loop never mutates `rows` in place, so
+            // it doubles as the immutable formula snapshot.
+            let use_cached_formulas = owned_table.is_none();
 
             ScrollArea::horizontal()
                 .id_salt((
@@ -433,14 +542,12 @@ pub fn draw_grid_block(
                 ))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    for (row_index, row) in table.iter_mut().enumerate() {
+                    let mut scratch = String::new();
+                    for (row_index, row) in rows.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             for column in 0..columns {
-                                if row.len() <= column {
-                                    row.push(String::new());
-                                }
-                                let raw = row[column].clone();
+                                let raw = row.get(column).map(String::as_str).unwrap_or("");
                                 let is_formula_cell =
                                     row_index > 0 && raw.trim_start().starts_with('=');
                                 let editing = editing_cell().is_some_and(|edit| {
@@ -451,17 +558,20 @@ pub fn draw_grid_block(
 
                                 if is_formula_cell && !editing {
                                     // Computed display; click to edit the raw formula.
-                                    let expr = raw.trim_start()[1..].trim().to_string();
-                                    let computed = if expr.is_empty() {
-                                        None
+                                    let computed: Option<String> = if use_cached_formulas {
+                                        inline_table.as_ref().and_then(|cached| {
+                                            cached.computed.get(&(row_index, column)).cloned().flatten()
+                                        })
                                     } else {
-                                        let snapshot = snapshot
-                                            .as_deref()
-                                            .expect("formula scan saw a formula cell");
-                                        js_engine::eval_formula(&expr, snapshot, 0)
+                                        let expr = raw.trim_start()[1..].trim();
+                                        if expr.is_empty() {
+                                            None
+                                        } else {
+                                            js_engine::eval_formula(expr, rows, 0)
+                                        }
                                     };
-                                    let text = computed.clone().unwrap_or_else(|| "#ERR".into());
                                     let failed = computed.is_none();
+                                    let text = computed.unwrap_or_else(|| "#ERR".into());
                                     let font = FontId::new(11.5, theme::mono());
                                     let color = if failed {
                                         theme::bad()
@@ -477,7 +587,7 @@ pub fn draw_grid_block(
                                     let response = if failed {
                                         response.on_hover_text(t(locale, Key::FormulaHint))
                                     } else {
-                                        response.on_hover_text(&raw)
+                                        response.on_hover_text(raw)
                                     };
                                     if response.clicked() {
                                         set_editing(Some(EditCell {
@@ -490,7 +600,8 @@ pub fn draw_grid_block(
                                     continue;
                                 }
 
-                                let mut cell = raw;
+                                scratch.clear();
+                                scratch.push_str(raw);
                                 let font = if row_index == 0 {
                                     FontId::new(11.0, theme::mono_bold())
                                 } else {
@@ -498,7 +609,7 @@ pub fn draw_grid_block(
                                 };
                                 let response = ui.add_sized(
                                     vec2(cell_width, 22.0),
-                                    TextEdit::singleline(&mut cell)
+                                    TextEdit::singleline(&mut scratch)
                                         .font(font)
                                         .text_color(if row_index == 0 {
                                             theme::muted()
@@ -521,7 +632,7 @@ pub fn draw_grid_block(
                                     }
                                 }
                                 if response.changed() {
-                                    row[column] = cell;
+                                    pending_edits.push((row_index, column, scratch.clone()));
                                     table_changed = true;
                                 }
                             }
@@ -541,6 +652,22 @@ pub fn draw_grid_block(
             let _ = hud(ui, t(locale, Key::FormulaHint), theme::faint());
 
             if table_changed || add_row || add_col {
+                let mut table = match owned_table {
+                    Some(table) => table,
+                    None => inline_table
+                        .as_ref()
+                        .expect("inline table without owned copy")
+                        .rows
+                        .clone(),
+                };
+                for (row, column, value) in pending_edits {
+                    if let Some(target) = table.get_mut(row) {
+                        if target.len() <= column {
+                            target.resize(column + 1, String::new());
+                        }
+                        target[column] = value;
+                    }
+                }
                 changed = save_table(block, attachments, found, has_rows, &table);
             }
         });
@@ -741,7 +868,12 @@ mod tests {
         inline_cache()
             .lock()
             .ok()
-            .and_then(|guard| guard.get(block_id).map(|entry| entry.hits))
+            .and_then(|guard| {
+                guard
+                    .values()
+                    .find(|entry| entry.block_id == block_id)
+                    .map(|entry| entry.hits)
+            })
             .unwrap_or(0)
     }
 
@@ -807,5 +939,98 @@ mod tests {
         let mut attachments: Vec<Attachment> = Vec::new();
         assert!(!draw_headless(&mut block, &mut attachments));
         assert_eq!(block, before);
+    }
+
+    /// Cache hit shares the same `Arc` table (parsed rows + computed formula
+    /// map), so neither JSON parsing nor boa re-runs between frames.
+    #[test]
+    fn inline_formula_cache_hit_shares_table_and_skips_evaluation() {
+        let mut block = grid_block(json!({
+            "rows": [
+                ["Price", "Qty"],
+                ["10", 2],
+                [30, 4],
+                ["=SUM(A2:A3)", ""]
+            ],
+            "sheet": "Inventory"
+        }));
+        let id = "grid-inline-formula-cache-hit";
+        block["id"] = json!(id);
+
+        let first = cached_inline_table(&block).expect("inline table parsed");
+        assert_eq!(first.rows[1], vec!["10", "2"]);
+        assert_eq!(
+            first.computed.get(&(3, 0)),
+            Some(&Some("40".to_string())),
+            "formula evaluated while filling the cache"
+        );
+        assert_eq!(inline_cache_hits(id), 0, "first call fills the cache");
+
+        let second = cached_inline_table(&block).expect("inline table from cache");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "cache hit shares table and computed map"
+        );
+        assert_eq!(
+            inline_cache_hits(id),
+            1,
+            "second call hits without JSON parse/boa"
+        );
+
+        let mut attachments: Vec<Attachment> = Vec::new();
+        let before = block.clone();
+        assert!(!draw_headless(&mut block, &mut attachments));
+        assert_eq!(block, before);
+        assert_eq!(inline_cache_hits(id), 2, "draw frame reuses cached formulas");
+        let after_draw = cached_inline_table(&block).expect("still cached after draw");
+        assert!(Arc::ptr_eq(&first, &after_draw));
+    }
+
+    /// Editing a referenced cell changes the rows hash: new table, fresh
+    /// formula evaluation, old `Arc` untouched.
+    #[test]
+    fn inline_formula_cache_invalidates_and_recomputes_after_cell_edit() {
+        let mut block = grid_block(json!({
+            "rows": [
+                ["Price", "Qty"],
+                ["10", 2],
+                [30, 4],
+                ["=SUM(A2:A3)", ""]
+            ]
+        }));
+        let id = "grid-inline-formula-cache-edit";
+        block["id"] = json!(id);
+
+        let first = cached_inline_table(&block).expect("initial table");
+        assert_eq!(
+            first.computed.get(&(3, 0)),
+            Some(&Some("40".to_string()))
+        );
+
+        block["data"]["rows"][1][0] = json!(30);
+        let edited = cached_inline_table(&block).expect("recomputed table");
+        assert!(
+            !Arc::ptr_eq(&first, &edited),
+            "rows hash changed -> new shared table"
+        );
+        assert_eq!(
+            inline_cache_hits(id),
+            0,
+            "edited rows miss and rebuild the entry"
+        );
+        assert_eq!(
+            edited.rows[1][0], "30",
+            "edited cell is visible in the new table"
+        );
+        assert_eq!(
+            edited.computed.get(&(3, 0)),
+            Some(&Some("60".to_string())),
+            "formula re-evaluated against the edited cell"
+        );
+        assert_eq!(
+            first.computed.get(&(3, 0)),
+            Some(&Some("40".to_string())),
+            "old cached Arc keeps its old computed value"
+        );
     }
 }

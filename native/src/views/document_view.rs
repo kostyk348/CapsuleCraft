@@ -96,6 +96,8 @@ impl EditorAction {
     pub fn absorb(&mut self, other: EditorAction) {
         self.changed |= other.changed;
         self.select = other.select.or(self.select);
+        self.delete_block = other.delete_block.or(self.delete_block);
+        self.toast = other.toast.or_else(|| self.toast.take());
         self.new_subpage |= other.new_subpage;
         self.new_page |= other.new_page;
         self.open_vault |= other.open_vault;
@@ -443,11 +445,17 @@ pub fn draw_document(
                         let block_count = capsule.blocks.len();
                         let first_row_top = ui.cursor().top();
                         for index in 0..block_count {
-                            let mut block = capsule.blocks[index].clone();
-                            let kind = block_type(&block).to_string();
+                            // Render the block where it lives: the row gets a
+                            // `&mut` straight into the page, so an untouched
+                            // block is neither deep-cloned nor written back and
+                            // only a real edit (changed == true) dirties the
+                            // document. Every block renderer mutates `block`
+                            // exclusively on the path where it returns true.
+                            let block = &mut capsule.blocks[index];
+                            let kind = block_type(block).to_string();
 
                             // Eliminate duplicate title: if block 0 is an H1 with identical subject text, skip rendering it.
-                            if index == 0 && is_duplicate_heading(&block, &capsule.subject) {
+                            if index == 0 && is_duplicate_heading(block, &capsule.subject) {
                                 continue;
                             }
 
@@ -456,7 +464,7 @@ pub fn draw_document(
                             let highlight_top = ui.cursor().top();
                             let (changed, op) = draw_block_row(
                                 ui,
-                                &mut block,
+                                block,
                                 index,
                                 block_count,
                                 &mut capsule.attachments,
@@ -481,7 +489,6 @@ pub fn draw_document(
                                 );
                             }
                             if changed {
-                                capsule.blocks[index] = block;
                                 action.changed = true;
                             }
                             if op.is_some() {
@@ -1691,4 +1698,115 @@ fn attachments_readonly(ui: &mut Ui, capsule: &Capsule, locale: Locale) -> Vec<A
         ui.add_space(4.0);
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mime::Capsule;
+    use crate::preview::PreviewCache;
+
+    #[test]
+    fn absorb_keeps_delete_block_and_toast() {
+        let mut action = EditorAction::default();
+        action.absorb(EditorAction {
+            delete_block: Some(3),
+            toast: Some("x".into()),
+            ..Default::default()
+        });
+        assert_eq!(action.delete_block, Some(3));
+        assert_eq!(action.toast.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn absorb_does_not_lose_pending_fields_on_empty_other() {
+        let mut action = EditorAction::default();
+        action.delete_block = Some(7);
+        action.toast = Some("kept".into());
+        action.absorb(EditorAction::default());
+        assert_eq!(action.delete_block, Some(7));
+        assert_eq!(action.toast.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn absorb_lets_the_newer_action_win() {
+        let mut action = EditorAction::default();
+        action.delete_block = Some(1);
+        action.toast = Some("old".into());
+        action.absorb(EditorAction {
+            delete_block: Some(2),
+            toast: Some("new".into()),
+            ..Default::default()
+        });
+        assert_eq!(action.delete_block, Some(2));
+        assert_eq!(action.toast.as_deref(), Some("new"));
+    }
+
+    /// The document draws blocks in place: a frame with no input must leave
+    /// every block byte-identical and report `changed == false` (no clone,
+    /// no write-back). Covers the mass kinds rendered through the borrowed
+    /// `&mut Value`: paragraph / heading / todo_list / callout / code_repl /
+    /// math / data_grid_view.
+    #[test]
+    fn untouched_blocks_are_not_rewritten_by_a_frame() {
+        let ctx = egui::Context::default();
+        let mut capsule = Capsule::blank("doc-test".into(), "page.capsule".into(), "Untouched".into());
+        capsule.blocks = vec![
+            json!({ "id": "b1", "type": "paragraph", "data": { "text": "Plain prose." } }),
+            json!({ "id": "b2", "type": "heading", "data": { "level": 2, "text": "Section" } }),
+            json!({
+                "id": "b3",
+                "type": "todo_list",
+                "data": {
+                    "title": "Checklist",
+                    "items": [{ "id": "t1", "text": "one", "done": false, "status": "todo" }]
+                }
+            }),
+            json!({
+                "id": "b4",
+                "type": "callout",
+                "data": { "title": "Note", "content": "Body", "tone": "emerald" }
+            }),
+            json!({
+                "id": "b5",
+                "type": "code_repl",
+                "data": { "language": "javascript", "code": "1 + 1" }
+            }),
+            json!({ "id": "b6", "type": "math", "data": { "content": "x^2 + y^2" } }),
+            json!({
+                "id": "b7",
+                "type": "data_grid_view",
+                "data": { "rows": [["h1"], ["v1"]] }
+            }),
+        ];
+        let before = capsule.blocks.clone();
+        let mut previews = PreviewCache::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(raw, |ui| {
+            let action = draw_document(
+                ui,
+                &mut capsule,
+                &[],
+                Locale::En,
+                &LinkContext::default(),
+                None,
+                false,
+                &mut previews,
+                None,
+                None,
+                true,
+                None,
+            );
+            assert!(!action.changed, "an idle frame must not dirty the page");
+            assert_eq!(action.delete_block, None);
+        });
+        frame.textures_delta.clear();
+        assert_eq!(capsule.blocks, before, "untouched blocks stay untouched");
+    }
 }

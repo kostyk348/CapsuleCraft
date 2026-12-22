@@ -696,7 +696,7 @@ strings! {
     TaskStatus => ("Статус задачи", "Task status"),
     DeleteTask => ("Удалить задачу", "Delete task"),
     BlockPreserved => ("Сохранён", "Preserved"),
-    BlockPreservedHint => ("Этот тип блока не редактируется в нативном прототипе: он остаётся в canvas_state.json и открывается в веб-версии.", "This block type is not editable in the native prototype: it stays in canvas_state.json and opens in the web app."),
+    BlockPreservedHint => ("Этот тип блока не редактируется в нативном редакторе: он сохраняется в .eml как есть (raw). Исходник .eml можно править вручную; веб-версии нет.", "This block type is not editable in the native editor yet: it is kept in the .eml as-is (raw). The .eml source can be edited by hand; there is no web version."),
     CodeOutput => ("Вывод", "Output"),
     DataGridMissing => ("Источник данных не найден среди вложений", "The data source is not among the attachments"),
     CanvasDelete => ("Удалить элемент", "Delete element"),
@@ -967,6 +967,26 @@ strings! {
     LockFailed => ("Не удалось запереть страницу — открытый файл не тронут", "Could not lock the page — the plaintext file is untouched"),
     ShcOcr => ("OCR картинки в страницу", "OCR an image into the page"),
     ShcVoice => ("Голосовая заметка в сегодняшний день", "Voice note into today"),
+
+    // Storage integrity verifier (A4 / S6)
+    CommandVerifyVault => ("Проверить целостность хранилища…", "Verify vault integrity…"),
+    CommandVerifyHint => ("Проверить .eml-капсулы, вики-ссылки и иерархию проекта", "Check .eml capsules, wiki-links and project hierarchy"),
+    VerifyTitle => ("Целостность хранилища", "Vault integrity"),
+    VerifySubtitle => ("Проверка .capsule: .eml-капсулы, вики-ссылки и родительские связи", "Checks .capsule: .eml capsules, wiki-links and parent hierarchy"),
+    VerifyTarget => ("Путь", "Path"),
+    VerifyCapsules => ("Капсулы: проверено / корректно", "Capsules: checked / valid"),
+    VerifyLinks => ("Вики-ссылки: всего / разрешено", "Wiki-links: total / resolved"),
+    VerifyPassed => ("PASSED", "PASSED"),
+    VerifyFailed => ("FAILED", "FAILED"),
+    VerifyPassedHint => ("Целостность подтверждена: все ссылки и иерархия в порядке.", "Integrity verified: all links and hierarchy are valid."),
+    VerifyFailedHint => ("Обнаружены проблемы: смотрите списки ниже.", "Problems found: see the lists below."),
+    VerifyClean => ("Ошибок и предупреждений нет.", "No errors or warnings."),
+    VerifyBrokenLinks => ("Битые ссылки", "Broken links"),
+    VerifyBrokenParents => ("Битые родительские связи", "Broken parents"),
+    VerifyWarnings => ("Предупреждения", "Warnings"),
+    VerifyErrors => ("Ошибки", "Errors"),
+    VerifyErrorTitle => ("Хранилище не проверено", "Vault not verified"),
+    VerifyEmpty => ("Отчёт ещё не сформирован.", "No report yet."),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {

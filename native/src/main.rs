@@ -420,6 +420,8 @@ struct NativeApp {
     imap_last_sync: Option<Instant>,
     show_cothink_modal: bool,
     show_faq_modal: bool,
+    show_verify_modal: bool,
+    verify_report: Option<Result<project_verify::VerificationReport, String>>,
     cothink_mode: cothinker::CoThinkMode,
     cothink_focus: String,
     encrypt: modals::EncryptState,
@@ -721,6 +723,8 @@ impl NativeApp {
             imap_last_sync: None,
             show_cothink_modal: false,
             show_faq_modal: false,
+            show_verify_modal: false,
+            verify_report: None,
             cothink_mode: cothinker::CoThinkMode::Critique,
             cothink_focus: String::new(),
             encrypt: modals::EncryptState::default(),
@@ -2441,6 +2445,20 @@ impl NativeApp {
         }
     }
 
+    /// Runs the project vault verifier on the active vault and opens the
+    /// report modal. A project vault is already `.capsule`; a plain vault is
+    /// checked for its `.capsule` subfolder (the verifier reports a clear
+    /// error when none exists).
+    fn verify_vault_integrity(&mut self) {
+        let target = self.vault.dir.clone();
+        let result = project_verify::verify_project_vault(&target);
+        if let Err(err) = &result {
+            self.toast(err.clone());
+        }
+        self.verify_report = Some(result);
+        self.show_verify_modal = true;
+    }
+
     /// Keep the undo baseline in sync with whatever page is selected.
     fn sync_snapshot(&mut self) {
         let Some(index) = self.selected else {
@@ -3528,6 +3546,7 @@ impl NativeApp {
             || self.show_imap_modal
             || self.show_cothink_modal
             || self.show_faq_modal
+            || self.show_verify_modal
             || self.show_integrations
             || self.show_shortcuts_modal
             || self.encrypt.open;
@@ -3546,6 +3565,8 @@ impl NativeApp {
                 self.show_appearance = false;
             } else if self.show_faq_modal {
                 self.show_faq_modal = false;
+            } else if self.show_verify_modal {
+                self.show_verify_modal = false;
             } else if self.show_integrations {
                 self.show_integrations = false;
             }
@@ -4561,6 +4582,14 @@ impl NativeApp {
         if modals::draw_faq_modal(self.show_faq_modal, self.locale, &ctx) {
             self.show_faq_modal = false;
         }
+        if modals::draw_verify_modal(
+            self.show_verify_modal,
+            self.verify_report.as_ref(),
+            self.locale,
+            &ctx,
+        ) {
+            self.show_verify_modal = false;
+        }
         if modals::draw_shortcuts_modal(self.show_shortcuts_modal, self.locale, &ctx) {
             self.show_shortcuts_modal = false;
         }
@@ -4832,6 +4861,7 @@ impl NativeApp {
             PaletteCommand::IconCapsule => self.set_icon_style(ctx, brand::BrandIconStyle::Capsule),
             PaletteCommand::IconCustom => self.pick_custom_icon(ctx),
             PaletteCommand::IndexProject => self.ingest_current_project(),
+            PaletteCommand::VerifyVault => self.verify_vault_integrity(),
         }
     }
 
@@ -5124,6 +5154,7 @@ mod app_tests {
         app.show_imap_modal = false;
         app.show_cothink_modal = false;
         app.show_faq_modal = false;
+        app.show_verify_modal = false;
         app.show_integrations = false;
     }
 
@@ -5326,6 +5357,52 @@ mod app_tests {
 
         // 3. Document view renders cleanly headlessly without panic
         run_frame(&ctx, &mut app, raw.clone());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn verify_vault_command_shows_broken_link_report() {
+        let (mut app, dir) = test_app();
+        let capsule_dir = dir.join(".capsule");
+        std::fs::create_dir_all(&capsule_dir).unwrap();
+        let eml = concat!(
+            "Message-ID: <root@test.local>\r\n",
+            "Subject: Root Overview\r\n",
+            "Content-Type: multipart/alternative; boundary=\"X\"\r\n",
+            "\r\n",
+            "--X\r\n",
+            "Content-Type: application/json; name=\"canvas_state.json\"\r\n",
+            "Content-Disposition: inline; filename=\"canvas_state.json\"\r\n",
+            "\r\n",
+            "{\"blocks\":[{\"type\":\"paragraph\",\"data\":{\"text\":\"See [[Missing Page]]\"}}]}\r\n",
+            "--X--\r\n",
+        );
+        std::fs::write(capsule_dir.join("root.eml"), eml).unwrap();
+
+        let ctx = egui::Context::default();
+        app.run_command(&ctx, PaletteCommand::VerifyVault);
+
+        assert!(app.show_verify_modal, "verify command opens the report modal");
+        let report = app
+            .verify_report
+            .as_ref()
+            .expect("verify result stored")
+            .as_ref()
+            .expect("verification succeeded");
+        assert_eq!(report.total_capsules, 1);
+        assert_eq!(report.broken_links.len(), 1, "broken [[Missing Page]] detected");
+        assert!(!report.is_success());
+
+        // The report modal must render headlessly without panicking.
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        run_frame(&ctx, &mut app, raw);
 
         let _ = std::fs::remove_dir_all(dir);
     }

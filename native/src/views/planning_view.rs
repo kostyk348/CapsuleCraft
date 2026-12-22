@@ -19,7 +19,7 @@ use crate::icons::{self, Icon};
 use crate::planning::{
     self, add_days, bucket_of, human_date, is_blocked, is_date_key, month_grid, month_label,
     task_bar, task_stats, tasks_on_day, today_key, weekday_labels, Bucket, GanttRange, PlannedTask,
-    TaskFilters, TodoItem,
+    TaskFilters, TaskStats, TodoItem,
 };
 use crate::theme;
 use crate::vault::Vault;
@@ -59,6 +59,199 @@ pub struct PlanningState {
     /// not yet a valid date (every keystroke before the last) would be thrown
     /// away and the field would fight the keyboard.
     pub due_drafts: std::collections::HashMap<String, String>,
+    /// Memoised `collect` / filters / stats, invalidated by a cheap vault
+    /// fingerprint (and the local day for today-relative results).
+    cache: PlanningMemo,
+}
+
+/// Cached planning projection of the vault. All task lists are behind `Arc`
+/// so a frame only bumps refcounts; no task string or block is cloned while
+/// the vault fingerprint is unchanged.
+#[derive(Default)]
+struct PlanningMemo {
+    fingerprint: Option<u64>,
+    all: std::sync::Arc<Vec<PlannedTask>>,
+    stats: Option<(String, TaskStats)>,
+    visible: Option<VisibleMemo>,
+}
+
+struct VisibleMemo {
+    today: String,
+    filters: FilterSnap,
+    tasks: std::sync::Arc<Vec<PlannedTask>>,
+}
+
+/// Allocation-free snapshot of `TaskFilters` for equality checks (the
+/// planning module's struct does not derive `PartialEq`).
+#[derive(PartialEq, Eq)]
+struct FilterSnap {
+    text: String,
+    status: String,
+    priority: String,
+    due: String,
+    capsule_id: Option<String>,
+    tag: Option<String>,
+}
+
+impl FilterSnap {
+    fn of(filters: &TaskFilters) -> Self {
+        Self {
+            text: filters.text.clone(),
+            status: filters.status.clone(),
+            priority: filters.priority.clone(),
+            due: filters.due.clone(),
+            capsule_id: filters.capsule_id.clone(),
+            tag: filters.tag.clone(),
+        }
+    }
+
+    fn matches(&self, filters: &TaskFilters) -> bool {
+        self.text == filters.text
+            && self.status == filters.status
+            && self.priority == filters.priority
+            && self.due == filters.due
+            && self.capsule_id == filters.capsule_id
+            && self.tag == filters.tag
+    }
+}
+
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_bytes(hash: u64, bytes: &[u8]) -> u64 {
+    let mut h = hash;
+    for &byte in bytes {
+        h ^= byte as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+#[inline]
+fn fnv_u64(hash: u64, value: u64) -> u64 {
+    fnv_bytes(hash, &value.to_le_bytes())
+}
+
+#[inline]
+fn fnv_str(hash: u64, value: &str) -> u64 {
+    fnv_bytes(fnv_u64(hash, value.len() as u64), value.as_bytes())
+}
+
+/// Allocation-free structural hash of a JSON value (no `to_string`).
+fn fnv_value(hash: u64, value: &serde_json::Value) -> u64 {
+    use serde_json::Value;
+    match value {
+        Value::Null => fnv_bytes(hash, b"N"),
+        Value::Bool(true) => fnv_bytes(hash, b"T"),
+        Value::Bool(false) => fnv_bytes(hash, b"F"),
+        Value::Number(n) => {
+            let h = fnv_bytes(hash, b"#");
+            if let Some(i) = n.as_i64() {
+                fnv_bytes(fnv_u64(h, i as u64), b"i")
+            } else if let Some(u) = n.as_u64() {
+                fnv_bytes(fnv_u64(h, u), b"u")
+            } else {
+                fnv_u64(fnv_bytes(h, b"f"), n.as_f64().unwrap_or(f64::NAN).to_bits())
+            }
+        }
+        Value::String(s) => fnv_str(fnv_bytes(hash, b"S"), s),
+        Value::Array(items) => {
+            let mut h = fnv_u64(fnv_bytes(hash, b"A"), items.len() as u64);
+            for item in items {
+                h = fnv_value(h, item);
+            }
+            h
+        }
+        Value::Object(map) => {
+            let mut h = fnv_u64(fnv_bytes(hash, b"O"), map.len() as u64);
+            for (key, val) in map {
+                h = fnv_str(h, key);
+                h = fnv_value(h, val);
+            }
+            h
+        }
+    }
+}
+
+/// Cheap allocation-free fingerprint of everything planning tasks depend on:
+/// capsule identity/subject/tags, block count/type, and the full JSON of each
+/// `todo_list` block (so add/toggle/reschedule/rename all invalidate it).
+fn vault_fingerprint(vault: &Vault) -> u64 {
+    let mut h = FNV_OFFSET;
+    h = fnv_u64(h, vault.capsules.len() as u64);
+    for capsule in &vault.capsules {
+        h = fnv_str(h, &capsule.message_id);
+        h = fnv_str(h, &capsule.subject);
+        h = fnv_u64(h, capsule.tags.len() as u64);
+        for tag in &capsule.tags {
+            h = fnv_str(h, tag);
+        }
+        h = fnv_u64(h, capsule.blocks.len() as u64);
+        for block in &capsule.blocks {
+            let kind = crate::mime::block_type(block);
+            h = fnv_str(h, kind);
+            if kind == "todo_list" {
+                h = fnv_value(h, block);
+            }
+        }
+    }
+    h
+}
+
+impl PlanningState {
+    /// Returns `(all tasks, filtered tasks, stats)` from the memo, rebuilding
+    /// only the parts invalidated by the vault fingerprint, filters or day.
+    fn memoized(
+        &mut self,
+        vault: &Vault,
+        today: &str,
+    ) -> (
+        std::sync::Arc<Vec<PlannedTask>>,
+        std::sync::Arc<Vec<PlannedTask>>,
+        TaskStats,
+    ) {
+        let fingerprint = vault_fingerprint(vault);
+        let memo = &mut self.cache;
+        if memo.fingerprint != Some(fingerprint) {
+            memo.fingerprint = Some(fingerprint);
+            memo.all = std::sync::Arc::new(collect(vault));
+            memo.visible = None;
+            memo.stats = None;
+        }
+        let stats = match &memo.stats {
+            Some((day, stats)) if day == today => stats.clone(),
+            _ => {
+                let stats = task_stats(&memo.all, today);
+                memo.stats = Some((today.to_string(), stats.clone()));
+                stats
+            }
+        };
+        let hit = memo
+            .visible
+            .as_ref()
+            .is_some_and(|v| v.today == today && v.filters.matches(&self.filters));
+        let visible = if hit {
+            memo.visible
+                .as_ref()
+                .expect("visible memo present")
+                .tasks
+                .clone()
+        } else {
+            let tasks = std::sync::Arc::new(planning::filter_tasks(
+                &memo.all,
+                &self.filters,
+                today,
+            ));
+            memo.visible = Some(VisibleMemo {
+                today: today.to_string(),
+                filters: FilterSnap::of(&self.filters),
+                tasks: tasks.clone(),
+            });
+            tasks
+        };
+        (memo.all.clone(), visible, stats)
+    }
 }
 
 impl Default for PlanningState {
@@ -83,6 +276,7 @@ impl Default for PlanningState {
             day_text: String::new(),
             drag_key: None,
             due_drafts: std::collections::HashMap::new(),
+            cache: PlanningMemo::default(),
         }
     }
 }
@@ -107,9 +301,7 @@ pub fn draw(
 ) -> ViewAction {
     let mut action = ViewAction::default();
     let today = today_key();
-    let all_tasks = collect(vault);
-    let visible = planning::filter_tasks(&all_tasks, &state.filters, &today);
-    let stats = task_stats(&all_tasks, &today);
+    let (all_tasks, visible, stats) = state.memoized(vault, &today);
     let mut edits: Vec<Edit> = Vec::new();
 
     let subtitle = if stats.overdue > 0 {
@@ -2523,5 +2715,132 @@ mod tests {
         state.borrow_mut().mode = Mode::Gantt;
         run(vec![]);
         assert_eq!(item_due(&vault.borrow()), today_key());
+    }
+
+    /// Unchanged vault: the memo hands back the same Arc buffers — no
+    /// re-collect, no filter rebuild, no task/string clones. A filter change
+    /// rebuilds only the filtered view; collect stays cached.
+    #[test]
+    fn memo_reuses_collect_filters_and_stats_when_vault_is_unchanged() {
+        use std::sync::Arc;
+        let vault = capsule_with_task(&today_key());
+        let today = today_key();
+        let mut state = PlanningState::default();
+        let (all1, visible1, stats1) = state.memoized(&vault, &today);
+        let (all2, visible2, stats2) = state.memoized(&vault, &today);
+        assert!(Arc::ptr_eq(&all1, &all2), "collect must be memoised");
+        assert!(
+            Arc::ptr_eq(&visible1, &visible2),
+            "filtered tasks must be memoised"
+        );
+        assert_eq!(all1.len(), 1);
+        assert_eq!(visible1.len(), 1);
+        assert_eq!(
+            (stats1.total, stats1.open, stats1.done),
+            (stats2.total, stats2.open, stats2.done)
+        );
+        // Same content, separate vault value: still the same fingerprint.
+        let rebuilt = capsule_with_task(&today);
+        assert_eq!(vault_fingerprint(&vault), vault_fingerprint(&rebuilt));
+        // Filter change: only the visible list rebuilds.
+        state.filters.status = "done".into();
+        let (all3, visible3, stats3) = state.memoized(&vault, &today);
+        assert!(
+            Arc::ptr_eq(&all1, &all3),
+            "filter change must not re-collect tasks"
+        );
+        assert!(!Arc::ptr_eq(&visible2, &visible3));
+        assert!(visible3.is_empty(), "open task must be filtered out");
+        assert_eq!(stats3.total, 1, "stats are over all tasks, not visible");
+    }
+
+    /// Every task edit variant (text/done/due/priority/add/title/subject/tag)
+    /// changes the fingerprint.
+    #[test]
+    fn vault_fingerprint_tracks_every_task_edit() {
+        let base_fp = vault_fingerprint(&capsule_with_task(&today_key()));
+        let edits: Vec<(&str, fn(&mut Vault))> = vec![
+            ("text", |v| {
+                v.capsules[0].blocks[0]["data"]["items"][0]["text"] =
+                    serde_json::json!("Новый текст")
+            }),
+            ("done", |v| {
+                v.capsules[0].blocks[0]["data"]["items"][0]["done"] = serde_json::json!(true)
+            }),
+            ("due", |v| {
+                v.capsules[0].blocks[0]["data"]["items"][0]["due"] = serde_json::json!("2030-01-01")
+            }),
+            ("priority", |v| {
+                v.capsules[0].blocks[0]["data"]["items"][0]["priority"] =
+                    serde_json::json!("high")
+            }),
+            ("add item", |v| {
+                v.capsules[0].blocks[0]["data"]["items"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({
+                        "id": "item-2",
+                        "text": "Вторая",
+                        "done": false
+                    }))
+            }),
+            ("block title", |v| {
+                v.capsules[0].blocks[0]["data"]["title"] = serde_json::json!("План")
+            }),
+            ("subject", |v| v.capsules[0].subject = "Другой план".into()),
+            ("tag", |v| v.capsules[0].tags.push("#work".into())),
+        ];
+        for (label, edit) in edits {
+            let mut vault = capsule_with_task(&today_key());
+            edit(&mut vault);
+            assert_ne!(
+                vault_fingerprint(&vault),
+                base_fp,
+                "edit `{label}` must change the fingerprint"
+            );
+        }
+    }
+
+    /// Editing a task invalidates collect/filters/stats: the new task state
+    /// shows up and the stats are recomputed instead of reused.
+    #[test]
+    fn memo_rebuilds_results_and_stats_after_task_edit() {
+        use std::sync::Arc;
+        let today = today_key();
+        let mut vault = capsule_with_task(&today);
+        let mut state = PlanningState::default();
+        let (all1, visible1, stats1) = state.memoized(&vault, &today);
+        assert_eq!((stats1.total, stats1.open, stats1.done), (1, 1, 0));
+        assert_eq!(visible1.len(), 1);
+
+        vault.capsules[0].blocks[0]["data"]["items"][0]["done"] = serde_json::json!(true);
+        let (all2, visible2, stats2) = state.memoized(&vault, &today);
+        assert!(!Arc::ptr_eq(&all1, &all2), "edit must rebuild collect");
+        assert_eq!(all2.len(), 1);
+        assert!(all2[0].item.done, "edited task must be re-read");
+        assert_eq!(visible2.len(), 1);
+        assert_eq!((stats2.total, stats2.open, stats2.done), (1, 0, 1));
+        assert_eq!(stats2.completion_rate, 100);
+    }
+
+    /// A task added after the first frame (quick add) is visible to the memo
+    /// on the next frame; the fingerprint covers the whole todo block.
+    #[test]
+    fn memo_sees_a_task_added_after_the_first_frame() {
+        use std::sync::Arc;
+        let today = today_key();
+        let mut vault = capsule_with_task(&add_days(&today, 1));
+        let mut state = PlanningState::default();
+        let (all1, visible1, stats1) = state.memoized(&vault, &today);
+        assert_eq!(stats1.total, 1);
+        assert_eq!(visible1.len(), 1);
+
+        add_task(&mut vault, "Позвонить", Some(today.clone()), "high")
+            .expect("task lands on the native page");
+        let (all2, visible2, stats2) = state.memoized(&vault, &today);
+        assert!(!Arc::ptr_eq(&all1, &all2));
+        assert_eq!(stats2.total, 2);
+        assert!(all2.iter().any(|task| task.item.text == "Позвонить"));
+        assert!(visible2.iter().any(|task| task.item.text == "Позвонить"));
     }
 }

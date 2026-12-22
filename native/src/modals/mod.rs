@@ -11,6 +11,7 @@ pub mod mcp_connect;
 pub mod onboarding;
 pub mod shortcuts;
 pub mod toasts;
+pub mod verify;
 
 pub use appearance::{draw_appearance, AppearanceAction};
 pub use confirm_delete::{draw_confirm_delete, ConfirmDeleteAction};
@@ -22,3 +23,4 @@ pub use mcp_connect::{draw_mcp_modal, McpModalAction};
 pub use onboarding::{draw_onboarding, mark_done, OnboardingAction, TryAction, STEP_COUNT};
 pub use shortcuts::draw_shortcuts_modal;
 pub use toasts::draw_toast;
+pub use verify::draw_verify_modal;
