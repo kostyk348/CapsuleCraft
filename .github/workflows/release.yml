@@ -529,35 +529,72 @@ jobs:
             os: ubuntu-22.04
             artifact: mistralrs-engine-linux-x64.tar.gz
             bin: mistralrs
+            target: ""
           - name: macos-arm64
-            os: macos-latest
+            # v2.14.0 rerun: macos-latest (arm64) never acquired a runner
+            # ("capacity constraints", cancelled after 15 min in queue twice).
+            # Intel runners have capacity; the arm64 engine is cross-compiled.
+            os: macos-15-intel
             artifact: mistralrs-engine-macos-arm64.tar.gz
             bin: mistralrs
+            target: aarch64-apple-darwin
           - name: windows-x64
             os: windows-latest
             artifact: mistralrs-engine-windows-x64.tar.gz
             bin: mistralrs.exe
+            target: ""
     runs-on: ${{ matrix.os }}
     steps:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build mistral.rs engine (CPU)
+        shell: bash
         env:
           CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-        run: cargo install --git https://github.com/EricLBuehler/mistral.rs --tag v0.9.5 mistralrs-cli --locked --no-default-features
+          ENGINE_TARGET: ${{ matrix.target }}
+        run: |
+          set -e
+          TARGET_ARGS=()
+          if [ -n "$ENGINE_TARGET" ]; then
+            rustup target add "$ENGINE_TARGET"
+            TARGET_ARGS=(--target "$ENGINE_TARGET")
+          fi
+          cargo install --git https://github.com/EricLBuehler/mistral.rs --tag v0.9.5 mistralrs-cli \
+            --locked --no-default-features "${TARGET_ARGS[@]}"
 
       - name: Validate serve subcommand
+        if: matrix.target == ''
         run: |
           mistralrs --help
           mistralrs serve --help
           mistralrs serve multimodal --help
 
+      - name: Validate cross-compiled engine
+        if: matrix.target != ''
+        shell: bash
+        run: |
+          set -e
+          BIN="$(command -v mistralrs || true)"
+          if [ -z "$BIN" ] || [ ! -x "$BIN" ]; then
+            BIN="$(find "$HOME/.cargo" "$RUNNER_TEMP" -name mistralrs -type f 2>/dev/null | head -1)"
+          fi
+          echo "engine binary: $BIN"
+          file "$BIN"
+          file "$BIN" | grep -q "arm64"
+          # The arm64 binary cannot run on the Intel runner; check that it is
+          # a mistralrs build instead.
+          strings "$BIN" | grep -q -i "mistralrs"
+
       - name: Package engine
         shell: bash
         run: |
           set -e
-          BIN_DIR="$(dirname "$(command -v mistralrs)")"
+          BIN="$(command -v mistralrs || true)"
+          if [ -z "$BIN" ]; then
+            BIN="$(find "$HOME/.cargo" "$RUNNER_TEMP" -name mistralrs -type f 2>/dev/null | head -1)"
+          fi
+          BIN_DIR="$(dirname "$BIN")"
           tar czf "${{ matrix.artifact }}" -C "$BIN_DIR" "${{ matrix.bin }}"
           ls -la "${{ matrix.artifact }}"
 
