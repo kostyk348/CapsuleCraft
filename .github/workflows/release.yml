@@ -583,8 +583,10 @@ jobs:
           file "$BIN"
           file "$BIN" | grep -q "arm64"
           # The arm64 binary cannot run on the Intel runner; check that it is
-          # a mistralrs build instead.
-          strings "$BIN" | grep -q -i "mistralrs"
+          # a mistralrs build instead. Read the file directly — `strings | grep -q`
+          # dies with SIGPIPE under `set -o pipefail` (v2.14.0: cross-build
+          # itself succeeded, validation was the only failure).
+          LC_ALL=C grep -a -m1 -q "mistralrs" "$BIN"
 
       - name: Package engine
         shell: bash
