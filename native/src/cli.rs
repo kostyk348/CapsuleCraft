@@ -37,6 +37,10 @@ pub struct Launch {
     pub modal: Option<String>,
     /// Replace the vault with N synthetic stress pages and open the graph.
     pub stress_graph: Option<usize>,
+    /// Replace the vault with N synthetic pages (page view) — profiling aid.
+    pub stress_vault: Option<usize>,
+    /// Replace the vault with one page of N blocks + a 5000-row grid + math.
+    pub stress_blocks: Option<usize>,
     /// Initial graph view zoom (`--zoom 0.2` reaches the cluster LOD band).
     pub zoom: Option<f32>,
     /// Window size override in logical points (`--window-size 980x640`),
@@ -108,6 +112,12 @@ pub fn parse(args: &[String]) -> Launch {
             // screenshots and smoke runs (no files are written).
             "--stress-graph" => {
                 launch.stress_graph = take_value(&mut index).and_then(|v| v.parse().ok());
+            }
+            "--stress-vault" => {
+                launch.stress_vault = take_value(&mut index).and_then(|v| v.parse().ok());
+            }
+            "--stress-blocks" => {
+                launch.stress_blocks = take_value(&mut index).and_then(|v| v.parse().ok());
             }
             "--zoom" => {
                 launch.zoom = take_value(&mut index).and_then(|v| v.parse().ok());
@@ -242,6 +252,16 @@ mod tests {
         assert_eq!(launch.view, Some(View::Faq));
         let alias = parse(&args(&["--view", "help"]));
         assert_eq!(alias.view, Some(View::Faq));
+    }
+
+    #[test]
+    fn parses_profiling_stress_flags() {
+        let launch = parse(&args(&["--stress-vault", "10000", "--stress-blocks=400"]));
+        assert_eq!(launch.stress_vault, Some(10000));
+        assert_eq!(launch.stress_blocks, Some(400));
+        let json = parse(&args(&["--stress-vault=12"]));
+        assert_eq!(json.stress_vault, Some(12));
+        assert_eq!(json.stress_blocks, None);
     }
 
     #[test]

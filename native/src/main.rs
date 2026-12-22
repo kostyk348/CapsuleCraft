@@ -157,6 +157,36 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    // Roadmap A4: the flags were parsed since v2.14.0 but never handled —
+    // `--verify-project <dir>` and `--ingest-project <dir>` now run headless.
+    if let Some(path) = launch.verify_project.clone() {
+        std::process::exit(project_verify::run_cli_verify(&path));
+    }
+    if let Some(path) = launch.ingest_project.clone() {
+        let vault_dir = if path.file_name().and_then(|n| n.to_str()) == Some(".capsule") {
+            path.clone()
+        } else {
+            path.join(".capsule")
+        };
+        let root = vault_dir.parent().unwrap_or(&path).to_path_buf();
+        match project_parser::ingest_project(&root, &vault_dir) {
+            Ok(summary) => {
+                println!(
+                    "Project {} indexed: {} modules ({} updated, {} removed) -> {}",
+                    summary.project_name,
+                    summary.modules_count,
+                    summary.capsules_updated,
+                    summary.capsules_removed,
+                    vault_dir.display()
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Error indexing project: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Window size from the previous run (ui_state.json); the CLI flag and the
     // snapshot preset win over it.
     let initial_ui_state = UiState::load();
@@ -398,6 +428,10 @@ struct NativeApp {
     dragged_page: Option<usize>,
     /// `--snapshot`: render a few frames, write a PNG, then close.
     snapshot_job: Option<SnapshotJob>,
+    /// `CAPSULECRAFT_FRAME_LOG=1`: frame-time logging (profiling aid).
+    frame_log: bool,
+    frame_ms: Vec<f32>,
+    frame_log_since: Instant,
     /// Cached `[[link]]` resolution targets: (normalised subject, normalised
     /// Message-ID, index). Rebuilt when the vault or the selection changes, not
     /// every frame.
@@ -517,6 +551,54 @@ fn stress_capsules(count: usize) -> Vec<Capsule> {
         .collect()
 }
 
+/// Synthetic single page for `--stress-blocks N` (profiling aid): N blocks —
+/// a heading, N-3 paragraphs, one 5000-row inline data grid and one math block
+/// — built in memory, nothing is written to disk.
+fn stress_blocks_capsules(count: usize, locale: Locale) -> Vec<Capsule> {
+    let count = count.max(4);
+    let mut capsule = Capsule::blank(
+        "stress-blocks@capsulecraft.stress".to_string(),
+        "stress/blocks.eml".to_string(),
+        format!("Stress blocks — {count} blocks"),
+    );
+    let mut blocks: Vec<Value> = Vec::with_capacity(count);
+    let mut heading = blocks::BlockKind::Heading.block(locale);
+    heading["data"]["level"] = json!(1);
+    heading["data"]["text"] = json!(format!("Stress page — {count} blocks"));
+    blocks.push(heading);
+    let prose = count - 3;
+    for i in 0..prose {
+        let mut p = blocks::BlockKind::Text.block(locale);
+        p["data"]["text"] = json!(format!(
+            "Paragraph {i}: local-first notes live in plain .eml files; this paragraph exists so the document view has {prose} blocks to lay out, wrap, measure and paint every frame. Word {} of the stress sample.",
+            i * 7 + 3
+        ));
+        blocks.push(p);
+    }
+    let mut grid = blocks::BlockKind::Grid.block(locale);
+    let mut rows: Vec<Value> = Vec::with_capacity(5001);
+    rows.push(json!(["Item", "Qty", "Price", "Note", "A", "B", "C", "D"]));
+    for r in 0..5000usize {
+        rows.push(json!([
+            format!("row-{r}"),
+            r,
+            (r % 977) as f64 * 0.25,
+            format!("note {r}"),
+            r % 7,
+            r % 11,
+            r % 13,
+            r % 17
+        ]));
+    }
+    grid["data"]["rows"] = Value::Array(rows);
+    blocks.push(grid);
+    let mut math = blocks::BlockKind::Math.block(locale);
+    math["data"]["content"] = json!(r"x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}");
+    blocks.push(math);
+    capsule.blocks = blocks;
+    vec![capsule]
+}
+
 fn fmt_elapsed(elapsed: Duration, locale: Locale) -> String {
     let total = elapsed.as_secs();
     match locale {
@@ -545,18 +627,25 @@ impl NativeApp {
             .unwrap_or_else(vault::get_active_vault_dir);
         vault::set_active_vault_dir(&dir);
         let imap_config = sync_imap::ImapConfig::load_from_vault(&dir);
+        let locale = launch.locale.unwrap_or_else(Locale::detect);
         let vault = Vault::load(dir);
-        // --stress-graph: swap the loaded vault for synthetic pages (the
-        // real vault on disk stays untouched) and open the graph view.
-        let vault = match launch.stress_graph {
+        // --stress-graph / --stress-vault / --stress-blocks: swap the loaded
+        // vault for synthetic pages (nothing is written to disk).
+        let vault = match launch.stress_graph.or(launch.stress_vault) {
             Some(count) => Vault {
                 dir: vault.dir,
                 capsules: stress_capsules(count),
                 load_errors: Vec::new(),
             },
-            None => vault,
+            None => match launch.stress_blocks {
+                Some(count) => Vault {
+                    dir: vault.dir,
+                    capsules: stress_blocks_capsules(count, locale),
+                    load_errors: Vec::new(),
+                },
+                None => vault,
+            },
         };
-        let locale = launch.locale.unwrap_or_else(Locale::detect);
         // Session restore: unless the CLI pins a page/view explicitly, reopen
         // what the user had on the previous run (by Message-ID, so vault
         // reorders don't break the pointer; a deleted page falls back to the
@@ -578,6 +667,9 @@ impl NativeApp {
             requested: false,
         });
         let mut app = Self {
+            frame_log: std::env::var("CAPSULECRAFT_FRAME_LOG").is_ok_and(|v| v == "1"),
+            frame_ms: Vec::new(),
+            frame_log_since: Instant::now(),
             vault,
             selected,
             collapsed: HashSet::new(),
@@ -1998,6 +2090,30 @@ impl NativeApp {
         }
     }
 
+    /// `CAPSULECRAFT_FRAME_LOG=1`: every 30 frames print avg / p50 / p95 / max
+    /// frame ms to stderr so idle cost, scroll cost and the stress pages can
+    /// be compared as numbers (ROADMAP §9).
+    fn record_frame(&mut self, elapsed: Duration) {
+        if !self.frame_log {
+            return;
+        }
+        self.frame_ms.push(elapsed.as_secs_f32() * 1000.0);
+        if self.frame_ms.len() >= 30 {
+            let mut sorted = self.frame_ms.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let avg = sorted.iter().sum::<f32>() / sorted.len() as f32;
+            eprintln!(
+                "FRAME_LOG frames=30 avg_ms={:.2} p50_ms={:.2} p95_ms={:.2} max_ms={:.2} wall_s={:.1}",
+                avg,
+                sorted[sorted.len() / 2],
+                sorted[(sorted.len() * 95) / 100],
+                sorted[sorted.len() - 1],
+                self.frame_log_since.elapsed().as_secs_f32()
+            );
+            self.frame_ms.clear();
+        }
+    }
+
     fn mark_dirty(&mut self) {
         self.dirty = true;
         self.last_edit = Instant::now();
@@ -3334,7 +3450,9 @@ impl ShellAction {
 
 impl eframe::App for NativeApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
         self.frame_ui(ui);
+        self.record_frame(started.elapsed());
     }
 }
 
