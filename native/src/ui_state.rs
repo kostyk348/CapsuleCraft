@@ -97,6 +97,82 @@ pub struct UiState {
     /// Saved sidebar searches, newest first (capped in daily.rs).
     #[serde(default)]
     pub saved_searches: Vec<String>,
+    /// Last used planning-board filters, restored on the next launch.
+    #[serde(default)]
+    pub planning_filters: PlanningFilters,
+}
+
+/// Serializable planning filters (`TaskFilters` lives in `planning` and is
+/// deliberately UI-free). Old settings files without the field load defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningFilters {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default = "default_filter_all")]
+    pub status: String,
+    #[serde(default = "default_filter_all")]
+    pub priority: String,
+    #[serde(default = "default_filter_all")]
+    pub due: String,
+    #[serde(default)]
+    pub capsule_id: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+fn default_filter_all() -> String {
+    "all".to_string()
+}
+
+impl Default for PlanningFilters {
+    fn default() -> Self {
+        Self {
+            text: String::new(),
+            status: default_filter_all(),
+            priority: default_filter_all(),
+            due: default_filter_all(),
+            capsule_id: None,
+            tag: None,
+        }
+    }
+}
+
+impl PlanningFilters {
+    pub fn from_task_filters(filters: &crate::planning::TaskFilters) -> Self {
+        let non_empty = |value: &str| {
+            if value.is_empty() {
+                default_filter_all()
+            } else {
+                value.to_string()
+            }
+        };
+        Self {
+            text: filters.text.clone(),
+            status: non_empty(&filters.status),
+            priority: non_empty(&filters.priority),
+            due: non_empty(&filters.due),
+            capsule_id: filters.capsule_id.clone(),
+            tag: filters.tag.clone(),
+        }
+    }
+
+    pub fn to_task_filters(&self) -> crate::planning::TaskFilters {
+        let non_empty = |value: &str| {
+            if value.is_empty() {
+                default_filter_all()
+            } else {
+                value.to_string()
+            }
+        };
+        crate::planning::TaskFilters {
+            text: self.text.clone(),
+            status: non_empty(&self.status),
+            priority: non_empty(&self.priority),
+            due: non_empty(&self.due),
+            capsule_id: self.capsule_id.clone(),
+            tag: self.tag.clone(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -178,6 +254,7 @@ impl Default for UiState {
             wrap_body: true,
             window_size: None,
             saved_searches: Vec::new(),
+            planning_filters: PlanningFilters::default(),
         }
     }
 }
@@ -369,6 +446,14 @@ mod tests {
             wrap_body: true,
             window_size: None,
             saved_searches: vec!["diary".to_string()],
+            planning_filters: PlanningFilters {
+                text: "план".to_string(),
+                status: "open".to_string(),
+                priority: "high".to_string(),
+                due: "week".to_string(),
+                capsule_id: Some("<plan@capsuleos.local>".to_string()),
+                tag: Some("#work".to_string()),
+            },
         };
         let json = serde_json::to_string(&state).unwrap();
         let decoded: UiState = serde_json::from_str(&json).unwrap();
@@ -508,5 +593,56 @@ mod tests {
         let json = serde_json::to_string(&state).unwrap();
         let decoded: UiState = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, state);
+    }
+
+    #[test]
+    fn planning_filters_default_when_absent_and_round_trip() {
+        // Settings written before planning filters were persisted.
+        let old = r#"{"zoom_factor":1.0,"sidebar_width":280.0,"sidebar_collapsed":false,"wide_canvas":false}"#;
+        let decoded: UiState = serde_json::from_str(old).unwrap();
+        assert_eq!(decoded.planning_filters, PlanningFilters::default());
+        assert_eq!(decoded.planning_filters.status, "all");
+        assert_eq!(decoded.planning_filters.priority, "all");
+        assert_eq!(decoded.planning_filters.due, "all");
+        assert_eq!(decoded.planning_filters.text, "");
+        assert_eq!(decoded.planning_filters.capsule_id, None);
+        assert_eq!(decoded.planning_filters.tag, None);
+
+        let task_filters = crate::planning::TaskFilters {
+            text: "план".into(),
+            status: "open".into(),
+            priority: "high".into(),
+            due: "week".into(),
+            capsule_id: Some("msg-1".into()),
+            tag: Some("#work".into()),
+        };
+        let mut state = UiState::default();
+        state.planning_filters = PlanningFilters::from_task_filters(&task_filters);
+        let json = serde_json::to_string(&state).unwrap();
+        let decoded: UiState = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.planning_filters, state.planning_filters);
+        let restored = decoded.planning_filters.to_task_filters();
+        assert_eq!(restored.text, "план");
+        assert_eq!(restored.status, "open");
+        assert_eq!(restored.priority, "high");
+        assert_eq!(restored.due, "week");
+        assert_eq!(restored.capsule_id.as_deref(), Some("msg-1"));
+        assert_eq!(restored.tag.as_deref(), Some("#work"));
+    }
+
+    #[test]
+    fn empty_planning_filter_fields_normalize_to_all() {
+        let raw = PlanningFilters {
+            text: String::new(),
+            status: String::new(),
+            priority: String::new(),
+            due: String::new(),
+            capsule_id: None,
+            tag: None,
+        };
+        let restored = raw.to_task_filters();
+        assert_eq!(restored.status, "all");
+        assert_eq!(restored.priority, "all");
+        assert_eq!(restored.due, "all");
     }
 }

@@ -19,6 +19,133 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use crate::{hud, secondary_button};
 
+/// Stable widget id of the PDF search input; keyboard navigation checks its
+/// focus so typing `+`/`-`/arrows in the query never flips pages or zooms.
+const SEARCH_INPUT_ID: &str = "viewer-pdf-search-input";
+
+/// One case-insensitive match inside a PDF, in character offsets of the
+/// page's text stream (the same index space `FPDFText_CountRects` expects).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SearchMatch {
+    pub page: usize,
+    pub start: usize,
+    pub len: usize,
+}
+
+/// One highlight rectangle in PDF user-space points, with the origin moved
+/// to the top-left corner so it maps linearly onto the rendered page image.
+#[derive(Debug, Clone)]
+pub(crate) struct HighlightRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// Everything needed to paint the active match on the rendered page.
+#[derive(Debug, Clone)]
+pub(crate) struct PageHighlights {
+    pub page_width: f32,
+    pub page_height: f32,
+    pub rects: Vec<HighlightRect>,
+}
+
+/// Case-insensitive (Unicode lowercase) substring search over a page's text.
+/// Returns `(start_char_index, char_count)` pairs in the original string's
+/// character space, matching non-overlapping from left to right. Lowercasing
+/// per character while keeping a map back to the source index means even
+/// expansions like `İ` (one char → two lowercase chars) keep exact offsets.
+pub(crate) fn find_matches(haystack: &str, needle: &str) -> Vec<(usize, usize)> {
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return Vec::new();
+    }
+    let mut lowered: Vec<char> = Vec::new();
+    let mut origin: Vec<usize> = Vec::new();
+    for (index, ch) in haystack.chars().enumerate() {
+        for folded in ch.to_lowercase() {
+            lowered.push(folded);
+            origin.push(index);
+        }
+    }
+    let mut matches = Vec::new();
+    if lowered.len() < needle_chars.len() {
+        return matches;
+    }
+    let mut at = 0;
+    while at + needle_chars.len() <= lowered.len() {
+        if lowered[at..at + needle_chars.len()] == needle_chars[..] {
+            let start = origin[at];
+            let last = origin[at + needle_chars.len() - 1];
+            matches.push((start, last - start + 1));
+            at += needle_chars.len();
+        } else {
+            at += 1;
+        }
+    }
+    matches
+}
+
+/// Search every page's text, numbering pages from zero.
+pub(crate) fn search_pages(texts: &[String], needle: &str) -> Vec<SearchMatch> {
+    let mut hits = Vec::new();
+    for (page, text) in texts.iter().enumerate() {
+        for (start, len) in find_matches(text, needle) {
+            hits.push(SearchMatch { page, start, len });
+        }
+    }
+    hits
+}
+
+/// How many matches fall on `page`.
+pub(crate) fn matches_on_page(hits: &[SearchMatch], page: usize) -> usize {
+    hits.iter().filter(|hit| hit.page == page).count()
+}
+
+/// The status line shown in the search bar:
+/// «найдено N на странице M / всего K» plus the active match position.
+pub(crate) fn search_status(
+    locale: Locale,
+    hits: &[SearchMatch],
+    active: Option<usize>,
+    page: usize,
+) -> String {
+    if hits.is_empty() {
+        return match locale {
+            Locale::Ru => "не найдено".to_string(),
+            Locale::En => "No matches".to_string(),
+        };
+    }
+    let total = hits.len();
+    let current = active.map(|index| index + 1).unwrap_or(0).min(total);
+    let on_page = matches_on_page(hits, page);
+    match locale {
+        Locale::Ru => format!(
+            "найдено {} на странице {} / всего {} · {}/{}",
+            on_page,
+            page + 1,
+            total,
+            current,
+            total
+        ),
+        Locale::En => format!(
+            "found {} on page {} / {} total · {}/{}",
+            on_page,
+            page + 1,
+            total,
+            current,
+            total
+        ),
+    }
+}
+
+fn search_hint(locale: Locale) -> &'static str {
+    match locale {
+        Locale::Ru => "Найти в документе…",
+        Locale::En => "Find in document…",
+    }
+}
+
 /// An open viewer overlay; `None` in the shell means closed.
 pub struct ViewerState {
     pub name: String,
@@ -34,6 +161,18 @@ pub struct ViewerState {
     pub error: Option<String>,
     /// Requested render width from the last frame.
     last_width: f32,
+    /// PDF text search open (Ctrl+F) with its query and match state.
+    search_open: bool,
+    search_query: String,
+    /// Request focus for the query field on the next frame.
+    search_focus: bool,
+    search_hits: Vec<SearchMatch>,
+    /// Index into `search_hits` of the active match.
+    search_active: Option<usize>,
+    search_error: Option<String>,
+    /// Cache key `(page, start, len)` the highlight rects were computed for.
+    highlight_key: Option<(usize, usize, usize)>,
+    highlight: Option<PageHighlights>,
 }
 
 /// A parsed PDF document wrapping one pdfium handle. Shared with the inline
@@ -76,6 +215,14 @@ impl ViewerState {
             texture: None,
             error,
             last_width: 0.0,
+            search_open: false,
+            search_query: String::new(),
+            search_focus: false,
+            search_hits: Vec::new(),
+            search_active: None,
+            search_error: None,
+            highlight_key: None,
+            highlight: None,
         }
     }
 
@@ -91,6 +238,14 @@ impl ViewerState {
                 texture: None,
                 error: None,
                 last_width: 0.0,
+                search_open: false,
+                search_query: String::new(),
+                search_focus: false,
+                search_hits: Vec::new(),
+                search_active: None,
+                search_error: None,
+                highlight_key: None,
+                highlight: None,
             },
             Err(error) => Self {
                 name: name.to_string(),
@@ -102,6 +257,14 @@ impl ViewerState {
                 texture: None,
                 error: Some(error),
                 last_width: 0.0,
+                search_open: false,
+                search_query: String::new(),
+                search_focus: false,
+                search_hits: Vec::new(),
+                search_active: None,
+                search_error: None,
+                highlight_key: None,
+                highlight: None,
             },
         }
     }
@@ -172,6 +335,84 @@ impl PdfDoc {
             rgba.as_raw(),
         ))
     }
+
+    /// Extracted Unicode text of one page, one char per pdfium character
+    /// index, so a string char offset is also the `FPDFText_*` char index.
+    /// Returns an error (never panics) if pdfium cannot provide page text.
+    pub(crate) fn page_text(&self, index: usize) -> Result<String, String> {
+        use pdfium_render::prelude::*;
+        let page = self
+            .document
+            .pages()
+            .get(index as PdfPageIndex)
+            .map_err(|e| format!("pdf text page {}: {e}", index + 1))?;
+        let text = page
+            .text()
+            .map_err(|e| format!("pdf text: {e}"))?;
+        let mut out = String::new();
+        for ch in text.chars().iter() {
+            out.push(ch.unicode_char().unwrap_or('\u{FFFD}'));
+        }
+        Ok(out)
+    }
+
+    /// Case-insensitive search over every page. Uses the raw-bound pdfium
+    /// text API (`FPDFText_LoadPage` / `FPDFText_CountChars` /
+    /// `FPDFText_GetUnicode` through `PdfPage::text`), so an old engine that
+    /// rejects text loading yields `Err` and the viewer shows a message
+    /// instead of panicking.
+    pub(crate) fn search_text(&self, query: &str) -> Result<Vec<SearchMatch>, String> {
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut texts = Vec::with_capacity(self.page_count());
+        for page in 0..self.page_count() {
+            texts.push(self.page_text(page)?);
+        }
+        Ok(search_pages(&texts, query))
+    }
+
+    /// Bounding rectangles of one match, obtained from pdfium's text layout
+    /// (`FPDFText_CountRects` / `FPDFText_GetRect` via `segments_subset`),
+    /// converted to top-left-origin points scaled to the page size.
+    pub(crate) fn page_match_rects(
+        &self,
+        index: usize,
+        start: usize,
+        count: usize,
+    ) -> Result<PageHighlights, String> {
+        use pdfium_render::prelude::*;
+        let page = self
+            .document
+            .pages()
+            .get(index as PdfPageIndex)
+            .map_err(|e| format!("pdf highlight page {}: {e}", index + 1))?;
+        let page_width = page.width().value;
+        let page_height = page.height().value;
+        let text = page
+            .text()
+            .map_err(|e| format!("pdf text: {e}"))?;
+        let mut rects = Vec::new();
+        for segment in text.segments_subset(start, count).iter() {
+            let bounds = segment.bounds();
+            let w = bounds.right().value - bounds.left().value;
+            let h = bounds.top().value - bounds.bottom().value;
+            if w <= 0.0 || h <= 0.0 {
+                continue;
+            }
+            rects.push(HighlightRect {
+                x: bounds.left().value,
+                y: page_height - bounds.top().value,
+                w,
+                h,
+            });
+        }
+        Ok(PageHighlights {
+            page_width,
+            page_height,
+            rects,
+        })
+    }
 }
 
 /// Open a PDF from raw bytes and render one page — used by the inline page
@@ -186,6 +427,107 @@ pub(crate) fn render_pdf_page(
     let pages = doc.page_count();
     let image = doc.render_page(index, width)?;
     Ok((image, pages))
+}
+
+/// Close the search bar and drop its matches/highlight, leaving the viewer
+/// (and its current page, zoom) untouched.
+fn close_search(state: &mut ViewerState) {
+    state.search_open = false;
+    state.search_focus = false;
+    state.search_query.clear();
+    state.search_hits.clear();
+    state.search_active = None;
+    state.search_error = None;
+    state.highlight_key = None;
+    state.highlight = None;
+}
+
+/// Re-run the search for the current query across all pages. `Err` from
+/// pdfium (e.g. an engine without text support) becomes a message in the
+/// search bar instead of a panic or a broken viewer.
+fn run_search(state: &mut ViewerState) {
+    state.search_error = None;
+    state.highlight_key = None;
+    state.highlight = None;
+    if state.search_query.is_empty() {
+        state.search_hits.clear();
+        state.search_active = None;
+        return;
+    }
+    let result = match state.pdf.as_ref() {
+        Some(pdf) => pdf.search_text(&state.search_query),
+        None => return,
+    };
+    match result {
+        Ok(hits) => {
+            let first_page = hits.first().map(|hit| hit.page);
+            let has_hits = !hits.is_empty();
+            state.search_hits = hits;
+            state.search_active = has_hits.then_some(0);
+            if let Some(page) = first_page {
+                state.page = page.min(state.page_count().saturating_sub(1));
+            }
+        }
+        Err(error) => {
+            state.search_hits.clear();
+            state.search_active = None;
+            state.search_error = Some(error);
+        }
+    }
+}
+
+/// Move to the next/previous match (wrapping) and flip the viewer to its
+/// page. Highlight rects are invalidated and recomputed before the page is
+/// drawn on the following frame.
+fn step_match(state: &mut ViewerState, forward: bool) {
+    let total = state.search_hits.len();
+    if total == 0 {
+        return;
+    }
+    let current = state
+        .search_active
+        .unwrap_or(if forward { total - 1 } else { 0 });
+    let next = if forward {
+        (current + 1) % total
+    } else {
+        (current + total - 1) % total
+    };
+    state.search_active = Some(next);
+    state.page = state.search_hits[next]
+        .page
+        .min(state.page_count().saturating_sub(1));
+    state.highlight_key = None;
+    state.highlight = None;
+}
+
+/// Compute the highlight rectangles for the active match on the current page,
+/// caching them per `(page, start, len)` so normal frames do no pdfium work.
+fn update_highlight(state: &mut ViewerState) {
+    let wanted = if state.search_open {
+        state
+            .search_active
+            .and_then(|index| state.search_hits.get(index))
+            .filter(|hit| hit.page == state.page)
+            .map(|hit| (hit.page, hit.start, hit.len))
+    } else {
+        None
+    };
+    if state.highlight_key == wanted {
+        return;
+    }
+    state.highlight_key = wanted;
+    state.highlight = None;
+    let Some((page, start, len)) = wanted else {
+        return;
+    };
+    let result = match state.pdf.as_ref() {
+        Some(pdf) => pdf.page_match_rects(page, start, len),
+        None => return,
+    };
+    match result {
+        Ok(highlights) => state.highlight = Some(highlights),
+        Err(error) => state.search_error = Some(error),
+    }
 }
 
 /// Draw the overlay and handle closing. `Escape` and the ✕ button close;
@@ -204,11 +546,29 @@ pub fn draw(
         Some(state) => state,
         None => return outcome,
     };
+    // Escape closes the search bar first; only with no search open does it
+    // close the overlay itself (the v1.12.3 contract is preserved).
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        return outcome;
+        if state.search_open {
+            close_search(&mut state);
+        } else {
+            return outcome;
+        }
+    }
+    // Ctrl+F (Cmd+F) opens the PDF text search on a PDF.
+    if state.is_pdf()
+        && ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::F))
+    {
+        state.search_open = true;
+        state.search_focus = true;
     }
 
-    // Keyboard: ← → flip pages, +/− zoom. Only while the overlay is open.
+    // Typing in the query field must not trigger the viewer's shortcuts.
+    let search_typing = state.search_open
+        && ctx.memory(|memory| memory.has_focus(egui::Id::new(SEARCH_INPUT_ID)));
+
+    // Keyboard: ← → flip pages, +/− zoom. Only while the overlay is open and
+    // the search field is not taking the keystrokes.
     let (arrow_next, arrow_prev, zoom_in_key, zoom_out_key) = ctx.input(|i| {
         (
             i.key_pressed(egui::Key::ArrowRight),
@@ -217,19 +577,21 @@ pub fn draw(
             i.key_pressed(egui::Key::Minus),
         )
     });
-    if state.is_pdf() {
-        if arrow_next && state.page + 1 < state.page_count() {
-            state.page += 1;
+    if !search_typing {
+        if state.is_pdf() {
+            if arrow_next && state.page + 1 < state.page_count() {
+                state.page += 1;
+            }
+            if arrow_prev && state.page > 0 {
+                state.page -= 1;
+            }
         }
-        if arrow_prev && state.page > 0 {
-            state.page -= 1;
+        if zoom_in_key {
+            state.zoom = (state.zoom * 1.25).min(5.0);
         }
-    }
-    if zoom_in_key {
-        state.zoom = (state.zoom * 1.25).min(5.0);
-    }
-    if zoom_out_key {
-        state.zoom = (state.zoom / 1.25).max(0.2);
+        if zoom_out_key {
+            state.zoom = (state.zoom / 1.25).max(0.2);
+        }
     }
 
     let full = ctx.content_rect();
@@ -355,7 +717,87 @@ pub fn draw(
             });
 
             // Content area.
-            let content = Rect::from_min_max(full.min + vec2(0.0, 46.0), full.max);
+            let mut content = Rect::from_min_max(full.min + vec2(0.0, 46.0), full.max);
+
+            // PDF text search bar (Ctrl+F): input, prev/next, counter, close.
+            if state.is_pdf() && state.search_open {
+                let bar_rect = Rect::from_min_size(content.min, vec2(content.width(), 44.0));
+                ui.painter().rect_filled(bar_rect, 0.0, theme::panel());
+                ui.painter()
+                    .hline(bar_rect.x_range(), bar_rect.bottom(), theme::hairline());
+                let mut search_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bar_rect.shrink2(vec2(14.0, 5.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                let edit = search_ui.add(
+                    egui::TextEdit::singleline(&mut state.search_query)
+                        .id(egui::Id::new(SEARCH_INPUT_ID))
+                        .desired_width(220.0)
+                        .hint_text(search_hint(locale)),
+                );
+                if state.search_focus {
+                    edit.request_focus();
+                    state.search_focus = false;
+                }
+                let (enter, shift) = search_ui
+                    .input(|i| (i.key_pressed(egui::Key::Enter), i.modifiers.shift));
+                if edit.changed() {
+                    run_search(&mut state);
+                } else if enter {
+                    step_match(&mut state, !shift);
+                }
+                let prev_label = match locale {
+                    Locale::Ru => "Предыдущее совпадение",
+                    Locale::En => "Previous match",
+                };
+                let next_label = match locale {
+                    Locale::Ru => "Следующее совпадение",
+                    Locale::En => "Next match",
+                };
+                if secondary_button(&mut search_ui, Some(Icon::ChevronLeft), "", 26.0)
+                    .on_hover_text(prev_label)
+                    .clicked()
+                {
+                    step_match(&mut state, false);
+                }
+                if secondary_button(&mut search_ui, Some(Icon::ChevronRight), "", 26.0)
+                    .on_hover_text(next_label)
+                    .clicked()
+                {
+                    step_match(&mut state, true);
+                }
+                if let Some(error) = &state.search_error {
+                    search_ui.label(
+                        RichText::new(crate::util::truncate_chars(error, 48))
+                            .family(theme::medium())
+                            .size(12.0)
+                            .color(theme::bad()),
+                    );
+                } else if !state.search_query.is_empty() {
+                    let status =
+                        search_status(locale, &state.search_hits, state.search_active, state.page);
+                    search_ui.label(
+                        RichText::new(status)
+                            .family(theme::medium())
+                            .size(12.0)
+                            .color(theme::ink()),
+                    );
+                }
+                search_ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, Some(Icon::Close), "", 26.0)
+                        .on_hover_text(t(locale, Key::ClearSearch))
+                        .clicked()
+                    {
+                        close_search(&mut state);
+                    }
+                });
+                content = Rect::from_min_max(content.min + vec2(0.0, 44.0), content.max);
+            }
+
+            // Highlight rectangles for the active match on the visible page.
+            update_highlight(&mut state);
+
             let mut content_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(content)
@@ -382,6 +824,13 @@ pub fn draw(
             }
 
             if let Some(pdf) = state.pdf.as_ref() {
+                // Snapshot the highlight before borrowing the document, so
+                // the paint closure never holds a second borrow of `state`.
+                let highlight = if state.search_open {
+                    state.highlight.clone()
+                } else {
+                    None
+                };
                 // Render width tracks the available area × zoom, floored to
                 // 64 px buckets so a resize does not re-render per pixel (and
                 // never renders wider than the viewport at zoom 1.0).
@@ -425,7 +874,11 @@ pub fn draw(
                                 .corner_radius(4.0)
                                 .inner_margin(Margin::same(0))
                                 .show(ui, |ui| {
-                                    ui.add(egui::Image::new((handle.id(), handle.size_vec2())));
+                                    let response =
+                                        ui.add(egui::Image::new((handle.id(), handle.size_vec2())));
+                                    if let Some(highlights) = &highlight {
+                                        paint_highlights(ui, response.rect, highlights);
+                                    }
                                 });
                             ui.add_space(24.0);
                         });
@@ -437,6 +890,31 @@ pub fn draw(
         *viewer = Some(state);
     }
     outcome
+}
+
+/// Paint the active match's rectangles over the displayed PDF page image,
+/// scaling PDF points into the image's on-screen rect (zoom-independent: the
+/// texture already reflects the current zoom bucket).
+fn paint_highlights(ui: &egui::Ui, image_rect: Rect, highlights: &PageHighlights) {
+    if highlights.page_width <= 0.0
+        || highlights.page_height <= 0.0
+        || image_rect.width() <= 0.0
+        || image_rect.height() <= 0.0
+    {
+        return;
+    }
+    let fill = Color32::from_rgba_unmultiplied(255, 196, 0, 110);
+    for rect in &highlights.rects {
+        let left = image_rect.left() + rect.x / highlights.page_width * image_rect.width();
+        let top = image_rect.top() + rect.y / highlights.page_height * image_rect.height();
+        let width = (rect.w / highlights.page_width * image_rect.width()).max(1.0);
+        let height = (rect.h / highlights.page_height * image_rect.height()).max(1.0);
+        ui.painter().rect_filled(
+            Rect::from_min_size(egui::pos2(left, top), vec2(width, height)),
+            2.0,
+            fill,
+        );
+    }
 }
 
 /// One cached viewer image texture. The identity of the decoded image (Arc
@@ -547,4 +1025,88 @@ fn draw_zoomable(
                     ui.add(egui::Image::new((handle.id(), size)));
                 });
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn texts(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| item.to_string()).collect()
+    }
+
+    #[test]
+    fn ascii_search_is_case_insensitive_and_reports_offsets() {
+        assert_eq!(find_matches("Hello world, hello", "hello"), vec![(0, 5), (13, 5)]);
+        assert_eq!(find_matches("Hello", "WORLD"), Vec::new());
+        assert_eq!(find_matches("aaa", "aa"), vec![(0, 2)]);
+    }
+
+    #[test]
+    fn empty_query_or_haystack_finds_nothing() {
+        assert!(find_matches("anything", "").is_empty());
+        assert!(find_matches("", "query").is_empty());
+        assert!(find_matches("short", "longer than text").is_empty());
+    }
+
+    #[test]
+    fn cyrillic_search_folds_case() {
+        assert_eq!(find_matches("Привет, МИР!", "привет"), vec![(0, 6)]);
+        assert_eq!(find_matches("Привет, МИР!", "мир"), vec![(8, 3)]);
+        // Ё/ё folding and a multi-word phrase.
+        assert_eq!(
+            find_matches("Тёплый ёжик в тумане", "ЁЖИК"),
+            vec![(7, 4)]
+        );
+        assert_eq!(
+            find_matches("Первый ряд\nвторой ряд", "ряд\nвторой"),
+            vec![(7, 10)]
+        );
+    }
+
+    #[test]
+    fn case_expansion_keeps_original_char_offsets() {
+        // 'İ' lowercases to two chars; offsets must still address the source.
+        assert_eq!(find_matches("İx", "i"), vec![(0, 1)]);
+        assert_eq!(find_matches("İx", "x"), vec![(1, 1)]);
+    }
+
+    #[test]
+    fn search_pages_numbers_matches_across_pages() {
+        let pages = texts(&["alpha beta beta", "gamma", "Beta ALPHA"]);
+        let hits = search_pages(&pages, "beta");
+        assert_eq!(
+            hits,
+            vec![
+                SearchMatch { page: 0, start: 6, len: 4 },
+                SearchMatch { page: 0, start: 11, len: 4 },
+                SearchMatch { page: 2, start: 0, len: 4 },
+            ]
+        );
+        let alpha = search_pages(&pages, "альфа");
+        assert!(alpha.is_empty());
+        let visible = search_pages(&pages, "alpha");
+        assert_eq!(visible.iter().map(|hit| hit.page).collect::<Vec<_>>(), vec![0, 2]);
+    }
+
+    #[test]
+    fn status_counts_matches_on_current_page_and_total() {
+        let hits = search_pages(&texts(&["beta beta", "beta"]), "beta");
+        assert_eq!(matches_on_page(&hits, 0), 2);
+        assert_eq!(matches_on_page(&hits, 1), 1);
+        assert_eq!(matches_on_page(&hits, 2), 0);
+        let status_ru = search_status(Locale::Ru, &hits, Some(1), 0);
+        assert!(
+            status_ru.contains("найдено 2 на странице 1 / всего 3"),
+            "{status_ru}"
+        );
+        assert!(status_ru.contains("2/3"), "{status_ru}");
+        let status_en = search_status(Locale::En, &hits, Some(2), 1);
+        assert!(
+            status_en.contains("found 1 on page 2 / 3 total"),
+            "{status_en}"
+        );
+        assert_eq!(search_status(Locale::Ru, &[], None, 0), "не найдено");
+        assert_eq!(search_status(Locale::En, &[], None, 0), "No matches");
+    }
 }

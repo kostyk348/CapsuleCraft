@@ -26,6 +26,40 @@ use crate::mime::Attachment;
 use crate::theme;
 use crate::{hud, js_engine, text_button};
 
+/// Tables larger than this are virtualized: only rows intersecting the
+/// scroll viewport are built each frame instead of `rows * columns` widgets
+/// (a 5000x8 sheet otherwise creates 40 000 cells per frame ~300 ms).
+const VIRTUAL_ROW_THRESHOLD: usize = 60;
+/// Height cap for virtualized tables so they do not dominate the document;
+/// the table header stays row 0 of the virtualized slice (first visible row).
+const VIRTUAL_TABLE_MAX_HEIGHT: f32 = 420.0;
+/// Fixed row pitch input for `ScrollArea::show_rows`: cell content height
+/// plus the vertical item spacing (see `VIRTUAL_ROW_GAP`).
+const VIRTUAL_ROW_CONTENT_HEIGHT: f32 = 22.0;
+const VIRTUAL_ROW_GAP: f32 = 2.0;
+
+#[cfg(test)]
+thread_local! {
+    static RENDERED_ROWS: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static RENDERED_MIN_ROW: std::cell::Cell<usize> = std::cell::Cell::new(usize::MAX);
+    static RENDERED_MAX_ROW: std::cell::Cell<usize> = std::cell::Cell::new(0);
+}
+
+/// Test-only probe: counts every table row the renderer actually builds this
+/// thread/frame (`show_rows` must keep this to the visible slice).
+fn note_rendered_row(row_index: usize) {
+    #[cfg(test)]
+    {
+        RENDERED_ROWS.with(|cell| cell.set(cell.get() + 1));
+        RENDERED_MIN_ROW.with(|cell| cell.set(cell.get().min(row_index)));
+        RENDERED_MAX_ROW.with(|cell| cell.set(cell.get().max(row_index)));
+    }
+    #[cfg(not(test))]
+    {
+        let _ = row_index;
+    }
+}
+
 /// The formula cell currently being edited, across frames.
 /// `just` marks the frame right after entering, to request focus once.
 static EDIT_CELL: OnceLock<Mutex<Option<EditCell>>> = OnceLock::new();
@@ -535,6 +569,112 @@ pub fn draw_grid_block(
             // it doubles as the immutable formula snapshot.
             let use_cached_formulas = owned_table.is_none();
 
+            let total_width =
+                cell_width * columns as f32 + 6.0 * columns.saturating_sub(1) as f32;
+            // One row's cells, independent of row index source: virtualized
+            // `show_rows` ranges pass real table indices, so edits/formulas
+            // keep addressing `rows[row_index]` (and `pending_edits` rows are
+            // absolute, never viewport-relative).
+            let mut draw_row = |ui: &mut Ui, row_index: usize, row: &[String]| -> egui::Rect {
+                note_rendered_row(row_index);
+                let mut scratch = String::new();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for column in 0..columns {
+                        let raw = row.get(column).map(String::as_str).unwrap_or("");
+                        let is_formula_cell =
+                            row_index > 0 && raw.trim_start().starts_with('=');
+                        let editing = editing_cell().is_some_and(|edit| {
+                            edit.block_id == block_id
+                                && edit.row == row_index
+                                && edit.col == column
+                        });
+
+                        if is_formula_cell && !editing {
+                            // Computed display; click to edit the raw formula.
+                            let computed: Option<String> = if use_cached_formulas {
+                                inline_table.as_ref().and_then(|cached| {
+                                    cached.computed.get(&(row_index, column)).cloned().flatten()
+                                })
+                            } else {
+                                let expr = raw.trim_start()[1..].trim();
+                                if expr.is_empty() {
+                                    None
+                                } else {
+                                    js_engine::eval_formula(expr, rows, 0)
+                                }
+                            };
+                            let failed = computed.is_none();
+                            let text = computed.unwrap_or_else(|| "#ERR".into());
+                            let font = FontId::new(11.5, theme::mono());
+                            let color = if failed {
+                                theme::bad()
+                            } else {
+                                theme::accent_ink()
+                            };
+                            let response = ui.add_sized(
+                                vec2(cell_width, 22.0),
+                                Button::new(RichText::new(text).font(font).color(color))
+                                    .fill(theme::wash())
+                                    .corner_radius(theme::RADIUS),
+                            );
+                            let response = if failed {
+                                response.on_hover_text(t(locale, Key::FormulaHint))
+                            } else {
+                                response.on_hover_text(raw)
+                            };
+                            if response.clicked() {
+                                set_editing(Some(EditCell {
+                                    block_id: block_id.clone(),
+                                    row: row_index,
+                                    col: column,
+                                    just_entered: true,
+                                }));
+                            }
+                            continue;
+                        }
+
+                        scratch.clear();
+                        scratch.push_str(raw);
+                        let font = if row_index == 0 {
+                            FontId::new(11.0, theme::mono_bold())
+                        } else {
+                            FontId::new(11.5, theme::mono())
+                        };
+                        let response = ui.add_sized(
+                            vec2(cell_width, 22.0),
+                            TextEdit::singleline(&mut scratch)
+                                .font(font)
+                                .text_color(if row_index == 0 {
+                                    theme::muted()
+                                } else {
+                                    theme::ink()
+                                })
+                                .frame(Frame::NONE)
+                                .margin(Margin::symmetric(4, 2))
+                                .desired_width(cell_width),
+                        );
+                        if editing {
+                            let mut edit = editing_cell().expect("checked above");
+                            if edit.just_entered {
+                                response.request_focus();
+                                edit.just_entered = false;
+                                set_editing(Some(edit));
+                            }
+                            if response.lost_focus() {
+                                set_editing(None);
+                            }
+                        }
+                        if response.changed() {
+                            pending_edits.push((row_index, column, scratch.clone()));
+                            table_changed = true;
+                        }
+                    }
+                })
+                .response
+                .rect
+            };
+
             ScrollArea::horizontal()
                 .id_salt((
                     "grid-scroll",
@@ -542,109 +682,59 @@ pub fn draw_grid_block(
                 ))
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    let mut scratch = String::new();
-                    for (row_index, row) in rows.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            for column in 0..columns {
-                                let raw = row.get(column).map(String::as_str).unwrap_or("");
-                                let is_formula_cell =
-                                    row_index > 0 && raw.trim_start().starts_with('=');
-                                let editing = editing_cell().is_some_and(|edit| {
-                                    edit.block_id == block_id
-                                        && edit.row == row_index
-                                        && edit.col == column
-                                });
-
-                                if is_formula_cell && !editing {
-                                    // Computed display; click to edit the raw formula.
-                                    let computed: Option<String> = if use_cached_formulas {
-                                        inline_table.as_ref().and_then(|cached| {
-                                            cached.computed.get(&(row_index, column)).cloned().flatten()
-                                        })
-                                    } else {
-                                        let expr = raw.trim_start()[1..].trim();
-                                        if expr.is_empty() {
-                                            None
-                                        } else {
-                                            js_engine::eval_formula(expr, rows, 0)
-                                        }
-                                    };
-                                    let failed = computed.is_none();
-                                    let text = computed.unwrap_or_else(|| "#ERR".into());
-                                    let font = FontId::new(11.5, theme::mono());
-                                    let color = if failed {
-                                        theme::bad()
-                                    } else {
-                                        theme::accent_ink()
-                                    };
-                                    let response = ui.add_sized(
-                                        vec2(cell_width, 22.0),
-                                        Button::new(RichText::new(text).font(font).color(color))
-                                            .fill(theme::wash())
-                                            .corner_radius(theme::RADIUS),
-                                    );
-                                    let response = if failed {
-                                        response.on_hover_text(t(locale, Key::FormulaHint))
-                                    } else {
-                                        response.on_hover_text(raw)
-                                    };
-                                    if response.clicked() {
-                                        set_editing(Some(EditCell {
-                                            block_id: block_id.clone(),
-                                            row: row_index,
-                                            col: column,
-                                            just_entered: true,
-                                        }));
+                    if rows.len() > VIRTUAL_ROW_THRESHOLD {
+                        // Virtualized path: a nested vertical `ScrollArea`
+                        // capped at `VIRTUAL_TABLE_MAX_HEIGHT` calls `show_rows`
+                        // with a fixed row pitch (22 px cell + 2 px gap), so
+                        // egui builds only ~visible rows (+overscan) and adds
+                        // blank space for the rest. Row 0 (header) is part of
+                        // the range, keeping header rendering untouched.
+                        ui.spacing_mut().item_spacing.y = VIRTUAL_ROW_GAP;
+                        ScrollArea::vertical()
+                            .id_salt((
+                                "grid-vscroll",
+                                block.get("id").and_then(Value::as_str).unwrap_or(""),
+                            ))
+                            .max_height(VIRTUAL_TABLE_MAX_HEIGHT)
+                            .auto_shrink([false, false])
+                            .show_rows(
+                                ui,
+                                VIRTUAL_ROW_CONTENT_HEIGHT,
+                                rows.len(),
+                                |ui, range| {
+                                    for row_index in range {
+                                        let row_rect =
+                                            draw_row(ui, row_index, &rows[row_index]);
+                                        ui.painter().hline(
+                                            egui::Rangef::new(
+                                                row_rect.left(),
+                                                row_rect.left() + total_width,
+                                            ),
+                                            row_rect.bottom(),
+                                            Stroke::new(
+                                                1.0,
+                                                theme::fade(theme::line(), 0.55),
+                                            ),
+                                        );
                                     }
-                                    continue;
-                                }
-
-                                scratch.clear();
-                                scratch.push_str(raw);
-                                let font = if row_index == 0 {
-                                    FontId::new(11.0, theme::mono_bold())
-                                } else {
-                                    FontId::new(11.5, theme::mono())
-                                };
-                                let response = ui.add_sized(
-                                    vec2(cell_width, 22.0),
-                                    TextEdit::singleline(&mut scratch)
-                                        .font(font)
-                                        .text_color(if row_index == 0 {
-                                            theme::muted()
-                                        } else {
-                                            theme::ink()
-                                        })
-                                        .frame(Frame::NONE)
-                                        .margin(Margin::symmetric(4, 2))
-                                        .desired_width(cell_width),
-                                );
-                                if editing {
-                                    let mut edit = editing_cell().expect("checked above");
-                                    if edit.just_entered {
-                                        response.request_focus();
-                                        edit.just_entered = false;
-                                        set_editing(Some(edit));
-                                    }
-                                    if response.lost_focus() {
-                                        set_editing(None);
-                                    }
-                                }
-                                if response.changed() {
-                                    pending_edits.push((row_index, column, scratch.clone()));
-                                    table_changed = true;
-                                }
-                            }
-                        });
-                        let line_y = ui.cursor().min.y;
-                        let line_x = ui.cursor().min.x;
-                        ui.painter().hline(
-                            egui::Rangef::new(line_x, line_x + cell_width * columns as f32),
-                            line_y,
-                            Stroke::new(1.0, theme::fade(theme::line(), 0.55)),
-                        );
-                        ui.add_space(2.0);
+                                },
+                            );
+                        // Wide virtualized tables still get horizontal scroll:
+                        // the vertical scroll's outer rect is viewport-wide,
+                        // so declare the full table width to the outer area.
+                        ui.set_min_width(total_width);
+                    } else {
+                        for (row_index, row) in rows.iter().enumerate() {
+                            draw_row(ui, row_index, row);
+                            let line_y = ui.cursor().min.y;
+                            let line_x = ui.cursor().min.x;
+                            ui.painter().hline(
+                                egui::Rangef::new(line_x, line_x + cell_width * columns as f32),
+                                line_y,
+                                Stroke::new(1.0, theme::fade(theme::line(), 0.55)),
+                            );
+                            ui.add_space(2.0);
+                        }
                     }
                 });
 
@@ -1032,5 +1122,95 @@ mod tests {
             Some(&Some("40".to_string())),
             "old cached Arc keeps its old computed value"
         );
+    }
+
+    fn reset_rendered_rows() {
+        RENDERED_ROWS.with(|cell| cell.set(0));
+        RENDERED_MIN_ROW.with(|cell| cell.set(usize::MAX));
+        RENDERED_MAX_ROW.with(|cell| cell.set(0));
+    }
+
+    fn rendered_rows() -> (usize, usize, usize) {
+        (
+            RENDERED_ROWS.with(|cell| cell.get()),
+            RENDERED_MIN_ROW.with(|cell| cell.get()),
+            RENDERED_MAX_ROW.with(|cell| cell.get()),
+        )
+    }
+
+    /// A 5000-row table is virtualized: `show_rows` builds only the visible
+    /// slice (bounded by the 420 px cap + overscan), with absolute row indices,
+    /// while formulas still resolve across the whole cached table.
+    #[test]
+    fn large_table_renders_only_visible_rows() {
+        let mut rows = Vec::with_capacity(5000);
+        let mut header = vec![String::new(); 8];
+        for (column, cell) in header.iter_mut().enumerate() {
+            *cell = format!("H{column}");
+        }
+        rows.push(header);
+        for index in 1..5000 {
+            let mut row = vec![String::new(); 8];
+            row[0] = (index % 97).to_string();
+            row[1] = format!("r{index}");
+            rows.push(row);
+        }
+        // Formulas at the top and the very bottom evaluate for the full table.
+        rows[1][7] = "=A2*2".to_string();
+        rows[4999][7] = "=SUM(A2:A3)".to_string();
+        let mut block = grid_block(json!({
+            "rows": rows,
+            "sheet": "Big"
+        }));
+        block["id"] = json!("grid-large-virtualized");
+        let before = block.clone();
+        let mut attachments: Vec<Attachment> = Vec::new();
+
+        reset_rendered_rows();
+        let changed = draw_headless(&mut block, &mut attachments);
+        let (count, min_row, max_row) = rendered_rows();
+        assert!(!changed);
+        assert_eq!(block, before, "plain large render must not mutate the block");
+        assert!(count > 0, "visible rows are still drawn");
+        assert!(
+            count <= 200,
+            "but only the virtualized slice, not all 5000 rows (got {count})"
+        );
+        assert_eq!(min_row, 0, "row indices are absolute (header is row 0)");
+        assert!(
+            max_row < 200,
+            "first viewport starts at the top with absolute indices (max {max_row})"
+        );
+
+        let cached = cached_inline_table(&block).expect("large inline table cached");
+        assert_eq!(
+            cached.computed.get(&(1, 7)),
+            Some(&Some("2".to_string())),
+            "formula near the top resolves over the large table"
+        );
+        assert_eq!(
+            cached.computed.get(&(4999, 7)),
+            Some(&Some("3".to_string())),
+            "formula in the last row resolves even though it is not drawn"
+        );
+    }
+
+    /// Below the virtualization threshold every row is drawn exactly as before.
+    #[test]
+    fn small_table_renders_all_rows() {
+        let mut rows = vec![vec!["H1".to_string(), "H2".to_string()]];
+        for index in 0..11 {
+            rows.push(vec![format!("a{index}"), format!("b{index}")]);
+        }
+        let mut block = grid_block(json!({ "rows": rows }));
+        block["id"] = json!("grid-small-virtualized");
+        let mut attachments: Vec<Attachment> = Vec::new();
+
+        reset_rendered_rows();
+        assert!(!draw_headless(&mut block, &mut attachments));
+        let (count, min_row, max_row) = rendered_rows();
+        assert_eq!(count, 12, "all compact-table rows are rendered");
+        assert_eq!(min_row, 0);
+        assert_eq!(max_row, 11);
     }
 }

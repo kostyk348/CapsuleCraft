@@ -22,6 +22,7 @@ use crate::planning::{
     TaskFilters, TaskStats, TodoItem,
 };
 use crate::theme;
+use crate::ui_state::{PlanningFilters, UiState};
 use crate::vault::Vault;
 use crate::{
     checkbox, ghost, hud, icon_button, menu_header, menu_row, menu_separator, popover_frame,
@@ -62,6 +63,24 @@ pub struct PlanningState {
     /// Memoised `collect` / filters / stats, invalidated by a cheap vault
     /// fingerprint (and the local day for today-relative results).
     cache: PlanningMemo,
+    /// Gantt horizontal scale multiplier (1.0 = fit-to-width base cell).
+    pub gantt_zoom: f32,
+    /// Active Gantt bar drag, if any.
+    gantt_drag: Option<GanttDrag>,
+    /// Whether persisted filters were restored on the first frame.
+    filters_restored: bool,
+    /// Last filter snapshot known to be stored in `ui_state.json`.
+    persisted_filters: Option<FilterSnap>,
+}
+
+#[derive(Clone, Debug)]
+struct GanttDrag {
+    key: String,
+    /// Pointer screen X at press time, so day delta is absolute.
+    press_x: f32,
+    /// Pixels per day that were in effect when the drag started.
+    cell_w: f32,
+    delta_days: i64,
 }
 
 /// Cached planning projection of the vault. All task lists are behind `Arc`
@@ -200,6 +219,33 @@ fn vault_fingerprint(vault: &Vault) -> u64 {
 }
 
 impl PlanningState {
+    /// On the first frame load the persisted planning filters unless the
+    /// caller already set non-default filters in memory.
+    fn restore_filters(&mut self) {
+        if self.filters_restored {
+            return;
+        }
+        self.filters_restored = true;
+        let default = default_task_filters();
+        if FilterSnap::of(&self.filters) == FilterSnap::of(&default) {
+            self.filters = load_saved_filters();
+            self.persisted_filters = Some(FilterSnap::of(&self.filters));
+        } else {
+            // Filters chosen programmatically before the first frame win;
+            // persist them below only if they change afterwards.
+            self.persisted_filters = Some(FilterSnap::of(&self.filters));
+        }
+    }
+
+    /// Store the last used filters in `ui_state.json` when they changed.
+    fn persist_filters(&mut self) {
+        let current = FilterSnap::of(&self.filters);
+        if self.persisted_filters.as_ref() != Some(&current) {
+            save_planning_filters(&self.filters);
+            self.persisted_filters = Some(current);
+        }
+    }
+
     /// Returns `(all tasks, filtered tasks, stats)` from the memo, rebuilding
     /// only the parts invalidated by the vault fingerprint, filters or day.
     fn memoized(
@@ -259,12 +305,7 @@ impl Default for PlanningState {
         let today = chrono::Local::now().date_naive();
         Self {
             mode: Mode::Agenda,
-            filters: TaskFilters {
-                status: "all".into(),
-                priority: "all".into(),
-                due: "all".into(),
-                ..TaskFilters::default()
-            },
+            filters: default_task_filters(),
             quick_text: String::new(),
             quick_due: today_key(),
             quick_priority: "normal".into(),
@@ -277,7 +318,33 @@ impl Default for PlanningState {
             drag_key: None,
             due_drafts: std::collections::HashMap::new(),
             cache: PlanningMemo::default(),
+            gantt_zoom: 1.0,
+            gantt_drag: None,
+            filters_restored: false,
+            persisted_filters: None,
         }
+    }
+}
+
+fn default_task_filters() -> TaskFilters {
+    TaskFilters {
+        status: "all".into(),
+        priority: "all".into(),
+        due: "all".into(),
+        ..TaskFilters::default()
+    }
+}
+
+fn load_saved_filters() -> TaskFilters {
+    UiState::load().planning_filters.to_task_filters()
+}
+
+fn save_planning_filters(filters: &TaskFilters) {
+    let mut ui = UiState::load();
+    let next = PlanningFilters::from_task_filters(filters);
+    if ui.planning_filters != next {
+        ui.planning_filters = next;
+        ui.save();
     }
 }
 
@@ -301,6 +368,7 @@ pub fn draw(
 ) -> ViewAction {
     let mut action = ViewAction::default();
     let today = today_key();
+    state.restore_filters();
     let (all_tasks, visible, stats) = state.memoized(vault, &today);
     let mut edits: Vec<Edit> = Vec::new();
 
@@ -473,7 +541,15 @@ pub fn draw(
                     &mut edits,
                     &mut action,
                 ),
-                Mode::Gantt => gantt(ui, &visible, &today, locale, &mut edits, &mut action),
+                Mode::Gantt => gantt(
+                    ui,
+                    &visible,
+                    &today,
+                    locale,
+                    state,
+                    &mut edits,
+                    &mut action,
+                ),
                 Mode::Calendar => {
                     calendar(ui, &visible, &today, state, locale, &mut edits, &mut action)
                 }
@@ -483,6 +559,7 @@ pub fn draw(
 
     let _ = selected;
     apply(vault, &edits, locale, &mut action);
+    state.persist_filters();
     action
 }
 
@@ -1512,163 +1589,432 @@ fn kanban_card(
 // Gantt
 // ---------------------------------------------------------------------------
 
+const GANTT_LABEL_W: f32 = 230.0;
+const GANTT_MIN_CELL: f32 = 14.0;
+const GANTT_MAX_CELL: f32 = 96.0;
+const GANTT_ZOOM_MIN: f32 = 0.5;
+const GANTT_ZOOM_MAX: f32 = 3.0;
+const GANTT_ZOOM_STEP: f32 = 0.25;
+
+fn clamp_gantt_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(GANTT_ZOOM_MIN, GANTT_ZOOM_MAX)
+    } else {
+        1.0
+    }
+}
+
+/// Pixels per day for the Gantt scale: fit-to-width base cell scaled by the
+/// zoom multiplier, never below the minimum readable column (14 px).
+fn gantt_cell_width(available_width: f32, days: usize, zoom: f32) -> f32 {
+    let days = days.max(1) as f32;
+    let fit = ((available_width - super::VIEW_PAD * 2.0 - GANTT_LABEL_W) / days)
+        .clamp(GANTT_MIN_CELL, 40.0);
+    (fit * clamp_gantt_zoom(zoom)).clamp(GANTT_MIN_CELL, GANTT_MAX_CELL)
+}
+
+/// Shift a `YYYY-MM-DD` date, or the date prefix of a floating time key, by
+/// whole local calendar days.
+fn shift_date_value(value: &str, days: i64) -> Option<String> {
+    if is_date_key(value) {
+        return Some(add_days(value, days));
+    }
+    if value.len() > 10 && value.as_bytes()[10] == b'T' && is_date_key(&value[..10]) {
+        return Some(format!("{}{}", add_days(&value[..10], days), &value[10..]));
+    }
+    None
+}
+
+/// New `(start, due)` after moving a Gantt bar by `days`. A task with `start`
+/// moves its whole `start..due` interval; a task without `start` moves only
+/// `due`. Returns `None` when there is nothing to shift.
+fn shift_task_dates(item: &TodoItem, days: i64) -> Option<(Option<String>, Option<String>)> {
+    if days == 0 {
+        return None;
+    }
+    let due = match item.due.as_deref() {
+        Some(value) => Some(shift_date_value(value, days)?),
+        None => None,
+    };
+    if let Some(start) = item.start.as_deref() {
+        let shifted_start = shift_date_value(start, days)?;
+        return Some((Some(shifted_start), due));
+    }
+    let due = due?;
+    Some((None, Some(due)))
+}
+
+/// Queue the same `Edit::Patch` a calendar-chip drop uses, so the edit goes
+/// through `apply` and the shell's undo snapshot path.
+fn reschedule_task_dates(task: &PlannedTask, days: i64, edits: &mut Vec<Edit>) -> Option<String> {
+    let (start, due) = shift_task_dates(&task.item, days)?;
+    let mut item = task.item.clone();
+    item.start = start;
+    if let Some(due) = due {
+        item.due = Some(due);
+    }
+    let day = item.due.clone().or_else(|| item.start.clone())?;
+    edits.push(Edit::Patch(
+        task.capsule_id.clone(),
+        task.block_id.clone(),
+        item,
+    ));
+    Some(day)
+}
+
 fn gantt(
     ui: &mut Ui,
     visible: &[PlannedTask],
     today: &str,
     locale: Locale,
+    state: &mut PlanningState,
     edits: &mut Vec<Edit>,
     action: &mut ViewAction,
 ) {
     let range = planning::gantt_range(visible, today);
     let days = planning::days_between(&range.start, &range.end).max(1) + 1;
-    let label_w = 230.0;
-    let cell_w =
-        ((ui.available_width() - super::VIEW_PAD * 2.0 - label_w) / days as f32).clamp(14.0, 40.0);
-    let graph_w = cell_w * days as f32;
 
-    ui.add_space(12.0);
+    // Zoom toolbar: +/- buttons and reset to 100% (fit-to-width).
+    let mut zoom = clamp_gantt_zoom(state.gantt_zoom);
+    ui.add_space(8.0);
     ui.horizontal(|ui| {
         ui.add_space(super::VIEW_PAD);
-        ui.vertical(|ui| {
-            ui.set_width(label_w + graph_w);
-            // Header: day numbers.
-            ui.horizontal(|ui| {
-                ui.add_space(label_w);
-                for i in 0..days {
-                    let day = add_days(&range.start, i);
-                    let is_today = day == today;
-                    ui.allocate_ui_with_layout(
-                        vec2(cell_w, 20.0),
-                        Layout::top_down(Align::Center),
-                        |ui| {
-                            ui.label(
-                                RichText::new(&day[8..10])
-                                    .family(theme::mono())
-                                    .size(8.5)
-                                    .color(if is_today {
-                                        theme::accent_ink()
-                                    } else {
-                                        theme::faint()
-                                    }),
-                            );
-                        },
-                    );
-                }
-            });
-            ui.painter().hline(
-                ui.cursor().min.x..=(ui.cursor().min.x + label_w + graph_w),
-                ui.cursor().min.y,
-                theme::hairline(),
-            );
-            ui.add_space(6.0);
+        if icon_button(
+            ui,
+            Icon::Minus,
+            t(locale, Key::CommandZoomOut),
+            zoom > GANTT_ZOOM_MIN,
+            false,
+        )
+        .clicked()
+        {
+            zoom = clamp_gantt_zoom(zoom - GANTT_ZOOM_STEP);
+        }
+        ui.label(
+            RichText::new(format!("{}%", (zoom * 100.0).round() as i32))
+                .family(theme::mono())
+                .size(10.0)
+                .color(theme::muted()),
+        );
+        if icon_button(
+            ui,
+            Icon::Plus,
+            t(locale, Key::CommandZoomIn),
+            zoom < GANTT_ZOOM_MAX,
+            false,
+        )
+        .clicked()
+        {
+            zoom = clamp_gantt_zoom(zoom + GANTT_ZOOM_STEP);
+        }
+        if text_button(ui, None, "100%", false).clicked() {
+            zoom = 1.0;
+        }
+    });
+    state.gantt_zoom = zoom;
 
-            for task in visible {
-                let (rect, _) =
-                    ui.allocate_exact_size(vec2(label_w + graph_w, 32.0), Sense::hover());
-                let hovered = ui.rect_contains_pointer(rect);
-                if hovered {
-                    ui.painter().rect_filled(rect, theme::RADIUS, theme::wash());
-                }
-                // Today column wash.
-                let today_offset = planning::days_between(&range.start, today);
-                if today_offset >= 0 && today_offset < days {
-                    let x = rect.left() + label_w + today_offset as f32 * cell_w;
-                    ui.painter().rect_filled(
-                        Rect::from_min_max(pos2(x, rect.top()), pos2(x + cell_w, rect.bottom())),
-                        0.0,
-                        theme::fade(theme::accent(), 0.08),
-                    );
-                }
-                let mut label = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(Rect::from_min_size(rect.min, vec2(label_w, rect.height())))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                let mut done = task.item.is_done();
-                if checkbox(&mut label, &mut done).clicked() {
-                    // Toggling from the Gantt uses the same patch path as agenda.
-                    let mut item = task.item.clone();
-                    item.done = !task.item.is_done();
-                    item.status = Some(if item.done { "done" } else { "todo" }.into());
-                    edits.push(Edit::Patch(
-                        task.capsule_id.clone(),
-                        task.block_id.clone(),
-                        item,
-                    ));
-                }
-                let text = truncate_chars(&task.item.text, 24);
-                let response = label.add(
-                    egui::Label::new(RichText::new(text).size(11.5).color(
-                        if task.item.is_done() {
-                            theme::faint()
-                        } else {
-                            theme::ink()
-                        },
-                    ))
-                    .truncate()
-                    .sense(Sense::click()),
-                );
-                if response.clicked() {
-                    action.select = capsule_index(action, &task.capsule_id);
-                }
-                if let Some((left, span)) = task_bar(
-                    task,
-                    &GanttRange {
-                        start: range.start.clone(),
-                        end: range.end.clone(),
-                    },
-                ) {
-                    let x = rect.left() + label_w + left as f32 * cell_w + 1.0;
-                    let w = (span as f32 * cell_w - 2.0).max(4.0);
-                    let bar = Rect::from_min_size(pos2(x, rect.center().y - 6.0), vec2(w, 12.0));
-                    let color = if task.item.is_done() {
-                        theme::fade(theme::muted(), 0.5)
-                    } else {
-                        match task.item.priority() {
-                            "high" => theme::bad(),
-                            "low" => theme::accent_ink(),
-                            _ => theme::accent(),
+    let cell_w = gantt_cell_width(ui.available_width(), days as usize, state.gantt_zoom);
+    let graph_w = cell_w * days as f32;
+
+    ui.add_space(4.0);
+    let mut header_rect = Rect::NOTHING;
+    let scroll_output = ScrollArea::horizontal()
+        .id_salt("gantt-scroll")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.add_space(super::VIEW_PAD);
+                ui.vertical(|ui| {
+                    ui.set_width(GANTT_LABEL_W + graph_w);
+                    // Header: day numbers.
+                    let header = ui.horizontal(|ui| {
+                        ui.add_space(GANTT_LABEL_W);
+                        for i in 0..days {
+                            let day = add_days(&range.start, i);
+                            let is_today = day == today;
+                            ui.allocate_ui_with_layout(
+                                vec2(cell_w, 20.0),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(&day[8..10])
+                                            .family(theme::mono())
+                                            .size(8.5)
+                                            .color(if is_today {
+                                                theme::accent_ink()
+                                            } else {
+                                                theme::faint()
+                                            }),
+                                    );
+                                },
+                            );
                         }
-                    };
-                    ui.painter()
-                        .rect_filled(bar, theme::RADIUS, theme::fade(color, 0.35));
-                    ui.painter().rect_stroke(
-                        bar,
-                        theme::RADIUS,
-                        Stroke::new(1.0, theme::fade(color, 0.7)),
-                        egui::StrokeKind::Inside,
+                    });
+                    header_rect = header.response.rect;
+                    ui.painter().hline(
+                        ui.cursor().min.x..=(ui.cursor().min.x + GANTT_LABEL_W + graph_w),
+                        ui.cursor().min.y,
+                        theme::hairline(),
                     );
-                    // The bar itself opens the plan: nothing else senses the
-                    // graph area, so this interaction shadows nothing.
-                    let hit = ui
-                        .interact(
-                            bar,
-                            egui::Id::unique(("gantt-bar", task.key())),
-                            Sense::click(),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if hit.clicked() {
-                        action.select_id = Some(task.capsule_id.clone());
-                    }
-                    if hovered {
-                        ui.painter().text(
-                            pos2(bar.right() + 6.0, bar.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("{} {}{}", task.item.text, span, t(locale, Key::SpanDays)),
-                            FontId::new(9.0, theme::mono()),
-                            theme::muted(),
+                    ui.add_space(6.0);
+
+                    for task in visible {
+                        let (rect, _) = ui
+                            .allocate_exact_size(vec2(GANTT_LABEL_W + graph_w, 32.0), Sense::hover());
+                        let hovered = ui.rect_contains_pointer(rect);
+                        if hovered {
+                            ui.painter().rect_filled(rect, theme::RADIUS, theme::wash());
+                        }
+                        // Today column wash.
+                        let today_offset = planning::days_between(&range.start, today);
+                        if today_offset >= 0 && today_offset < days {
+                            let x = rect.left() + GANTT_LABEL_W + today_offset as f32 * cell_w;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(pos2(x, rect.top()), pos2(x + cell_w, rect.bottom())),
+                                0.0,
+                                theme::fade(theme::accent(), 0.08),
+                            );
+                        }
+                        let mut label = ui.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(Rect::from_min_size(
+                                    rect.min,
+                                    vec2(GANTT_LABEL_W, rect.height()),
+                                ))
+                                .layout(Layout::left_to_right(Align::Center)),
+                        );
+                        let mut done = task.item.is_done();
+                        if checkbox(&mut label, &mut done).clicked() {
+                            // Toggling from the Gantt uses the same patch path as agenda.
+                            let mut item = task.item.clone();
+                            item.done = !task.item.is_done();
+                            item.status = Some(if item.done { "done" } else { "todo" }.into());
+                            edits.push(Edit::Patch(
+                                task.capsule_id.clone(),
+                                task.block_id.clone(),
+                                item,
+                            ));
+                        }
+                        let text = truncate_chars(&task.item.text, 24);
+                        let response = label.add(
+                            egui::Label::new(RichText::new(text).size(11.5).color(
+                                if task.item.is_done() {
+                                    theme::faint()
+                                } else {
+                                    theme::ink()
+                                },
+                            ))
+                            .truncate()
+                            .sense(Sense::click()),
+                        );
+                        if response.clicked() {
+                            action.select = capsule_index(action, &task.capsule_id);
+                        }
+                        if let Some((left, span)) = task_bar(
+                            task,
+                            &GanttRange {
+                                start: range.start.clone(),
+                                end: range.end.clone(),
+                            },
+                        ) {
+                            let x = rect.left() + GANTT_LABEL_W + left as f32 * cell_w + 1.0;
+                            let w = (span as f32 * cell_w - 2.0).max(4.0);
+                            let bar =
+                                Rect::from_min_size(pos2(x, rect.center().y - 6.0), vec2(w, 12.0));
+                            let key = task.key();
+                            // A click opens the plan; a drag past egui's click
+                            // threshold moves the bar by whole day columns.
+                            let hit = ui.interact(
+                                bar,
+                                egui::Id::unique(("gantt-bar", key.clone())),
+                                Sense::click_and_drag(),
+                            );
+                            if hit.drag_started() {
+                                let fallback = hit
+                                    .interact_pointer_pos()
+                                    .or_else(|| ui.input(|i| i.pointer.latest_pos()))
+                                    .map(|p| p.x)
+                                    .unwrap_or(bar.center().x);
+                                let total = hit.total_drag_delta().map(|d| d.x).unwrap_or(0.0);
+                                let press_x = ui
+                                    .input(|i| i.pointer.press_origin().map(|p| p.x))
+                                    .unwrap_or(fallback - total);
+                                state.gantt_drag = Some(GanttDrag {
+                                    key: key.clone(),
+                                    press_x,
+                                    cell_w,
+                                    delta_days: 0,
+                                });
+                            }
+                            if let Some(drag) =
+                                state.gantt_drag.as_mut().filter(|drag| drag.key == key)
+                            {
+                                if hit.dragged() || hit.drag_stopped() {
+                                    if let Some(pointer_x) =
+                                        ui.input(|i| i.pointer.latest_pos().map(|p| p.x))
+                                    {
+                                        drag.delta_days = ((pointer_x - drag.press_x)
+                                            / drag.cell_w.max(GANTT_MIN_CELL))
+                                        .round() as i64;
+                                    }
+                                }
+                            }
+                            if hit.drag_stopped()
+                                && state
+                                    .gantt_drag
+                                    .as_ref()
+                                    .is_some_and(|drag| drag.key == key)
+                            {
+                                if let Some(drag) = state.gantt_drag.take() {
+                                    if drag.delta_days != 0 {
+                                        if let Some(day) =
+                                            reschedule_task_dates(task, drag.delta_days, edits)
+                                        {
+                                            action.toast = Some(format!(
+                                                "{} {}",
+                                                t(locale, Key::Rescheduled),
+                                                human_date(&day, locale)
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            if hit.clicked() {
+                                action.select_id = Some(task.capsule_id.clone());
+                            }
+                            let active =
+                                state.gantt_drag.as_ref().is_some_and(|drag| drag.key == key);
+                            let delta_days = state
+                                .gantt_drag
+                                .as_ref()
+                                .filter(|drag| drag.key == key)
+                                .map(|drag| drag.delta_days)
+                                .unwrap_or(0);
+                            if active {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            } else if hit.hovered() {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                            let color = if task.item.is_done() {
+                                theme::fade(theme::muted(), 0.5)
+                            } else {
+                                match task.item.priority() {
+                                    "high" => theme::bad(),
+                                    "low" => theme::accent_ink(),
+                                    _ => theme::accent(),
+                                }
+                            };
+                            let preview =
+                                bar.translate(vec2(delta_days as f32 * cell_w, 0.0));
+                            if active {
+                                // Ghost of the original slot plus the live preview.
+                                ui.painter().rect_filled(
+                                    bar,
+                                    theme::RADIUS,
+                                    theme::fade(color, 0.10),
+                                );
+                                ui.painter().rect_stroke(
+                                    bar,
+                                    theme::RADIUS,
+                                    Stroke::new(1.0, theme::fade(color, 0.35)),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().rect_filled(
+                                    preview,
+                                    theme::RADIUS,
+                                    theme::fade(color, 0.60),
+                                );
+                                ui.painter().rect_stroke(
+                                    preview,
+                                    theme::RADIUS,
+                                    Stroke::new(1.5, color),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else {
+                                ui.painter().rect_filled(
+                                    bar,
+                                    theme::RADIUS,
+                                    theme::fade(color, 0.35),
+                                );
+                                ui.painter().rect_stroke(
+                                    bar,
+                                    theme::RADIUS,
+                                    Stroke::new(1.0, theme::fade(color, 0.7)),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if active {
+                                if let Some((_, Some(day))) =
+                                    shift_task_dates(&task.item, delta_days)
+                                {
+                                    ui.painter().text(
+                                        pos2(preview.right() + 6.0, preview.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!(
+                                            "{:+} · {}",
+                                            delta_days,
+                                            human_date(&day, locale)
+                                        ),
+                                        FontId::new(9.0, theme::mono()),
+                                        theme::ink(),
+                                    );
+                                }
+                            } else if hovered {
+                                ui.painter().text(
+                                    pos2(bar.right() + 6.0, bar.center().y),
+                                    Align2::LEFT_CENTER,
+                                    format!(
+                                        "{} {}{}",
+                                        task.item.text,
+                                        span,
+                                        t(locale, Key::SpanDays)
+                                    ),
+                                    FontId::new(9.0, theme::mono()),
+                                    theme::muted(),
+                                );
+                            }
+                        }
+                        ui.painter().hline(
+                            rect.x_range(),
+                            rect.bottom(),
+                            Stroke::new(1.0, theme::fade(theme::line(), 0.5)),
                         );
                     }
-                }
-                ui.painter().hline(
-                    rect.x_range(),
-                    rect.bottom(),
-                    Stroke::new(1.0, theme::fade(theme::line(), 0.5)),
-                );
-            }
+                });
+            });
         });
-    });
+
+    // Ctrl+wheel over the chart (or plain wheel over the day header) zooms.
+    let pointer = ui.input(|i| i.pointer.latest_pos());
+    let over_graph = pointer.is_some_and(|p| scroll_output.inner_rect.contains(p));
+    let over_header = pointer.is_some_and(|p| header_rect.contains(p));
+    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
+    let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+    if scroll_y != 0.0 && (over_header || (over_graph && ctrl)) {
+        let direction = if scroll_y > 0.0 { 1.0 } else { -1.0 };
+        let next = clamp_gantt_zoom(state.gantt_zoom + direction * GANTT_ZOOM_STEP);
+        if (next - state.gantt_zoom).abs() > 1e-6 {
+            state.gantt_zoom = next;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // Safety net: a drag whose release was missed still commits its day delta.
+    if state.gantt_drag.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+        if let Some(drag) = state.gantt_drag.take() {
+            if drag.delta_days != 0 {
+                if let Some(task) = visible.iter().find(|task| task.key() == drag.key) {
+                    if let Some(day) = reschedule_task_dates(task, drag.delta_days, edits) {
+                        action.toast = Some(format!(
+                            "{} {}",
+                            t(locale, Key::Rescheduled),
+                            human_date(&day, locale)
+                        ));
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2842,5 +3188,261 @@ mod tests {
         assert_eq!(stats2.total, 2);
         assert!(all2.iter().any(|task| task.item.text == "Позвонить"));
         assert!(visible2.iter().any(|task| task.item.text == "Позвонить"));
+    }
+
+    fn todo_item(start: Option<&str>, due: Option<&str>) -> TodoItem {
+        TodoItem {
+            id: "item-1".into(),
+            text: "Задача".into(),
+            done: false,
+            status: None,
+            start: start.map(str::to_string),
+            end: None,
+            blocked_by: Vec::new(),
+            due: due.map(str::to_string),
+            priority: None,
+            remind_days_before: None,
+            repeat: None,
+            snooze_until: None,
+        }
+    }
+
+    #[test]
+    fn shift_task_dates_without_start_moves_due() {
+        let item = todo_item(None, Some("2026-12-22"));
+        assert_eq!(
+            shift_task_dates(&item, 3),
+            Some((None, Some("2026-12-25".into())))
+        );
+        assert_eq!(
+            shift_task_dates(&item, -2),
+            Some((None, Some("2026-12-20".into())))
+        );
+        assert_eq!(shift_task_dates(&item, 0), None);
+        assert_eq!(shift_task_dates(&todo_item(None, None), 2), None);
+    }
+
+    #[test]
+    fn shift_task_dates_with_start_moves_interval() {
+        let interval = todo_item(Some("2026-12-20"), Some("2026-12-24"));
+        assert_eq!(
+            shift_task_dates(&interval, 4),
+            Some((Some("2026-12-24".into()), Some("2026-12-28".into())))
+        );
+        // Start-only bar moves its first day.
+        let start_only = todo_item(Some("2026-12-20"), None);
+        assert_eq!(
+            shift_task_dates(&start_only, 2),
+            Some((Some("2026-12-22".into()), None))
+        );
+        // Single-day bar (start == due) stays single-day.
+        let single = todo_item(Some("2026-12-22"), Some("2026-12-22"));
+        assert_eq!(
+            shift_task_dates(&single, 5),
+            Some((Some("2026-12-27".into()), Some("2026-12-27".into())))
+        );
+        // Inverted interval: both ends shift, so start/due never cross.
+        let inverted = todo_item(Some("2026-12-26"), Some("2026-12-24"));
+        assert_eq!(
+            shift_task_dates(&inverted, -3),
+            Some((Some("2026-12-23".into()), Some("2026-12-21".into())))
+        );
+    }
+
+    #[test]
+    fn gantt_zoom_clamps_and_keeps_minimum_column_width() {
+        assert_eq!(clamp_gantt_zoom(0.1), GANTT_ZOOM_MIN);
+        assert_eq!(clamp_gantt_zoom(10.0), GANTT_ZOOM_MAX);
+        assert_eq!(clamp_gantt_zoom(f32::NAN), 1.0);
+        let base = gantt_cell_width(1400.0, 30, 1.0);
+        assert!(gantt_cell_width(1400.0, 30, 1.5) > base);
+        assert_eq!(gantt_cell_width(1400.0, 30, 10.0), GANTT_MAX_CELL);
+        // Narrow viewport with many days stays at the readable minimum.
+        assert_eq!(gantt_cell_width(200.0, 90, 0.5), GANTT_MIN_CELL);
+    }
+
+    #[test]
+    fn gantt_bar_click_opens_page_without_rescheduling() {
+        let ctx = egui::Context::default();
+        let vault = Rc::new(RefCell::new(capsule_with_task(&today_key())));
+        let mut state = PlanningState::default();
+        state.mode = Mode::Gantt;
+        let state = Rc::new(RefCell::new(state));
+        let action: Rc<RefCell<Option<ViewAction>>> = Rc::new(RefCell::new(None));
+
+        let run = {
+            let ctx = ctx.clone();
+            let vault = vault.clone();
+            let state = state.clone();
+            let action = action.clone();
+            move |events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_pass(raw, |ctx| {
+                    ctx.root_ui(|ui| {
+                        let mut vault = vault.borrow_mut();
+                        let mut state = state.borrow_mut();
+                        let act = draw(ui, &mut vault, &mut state, Locale::En, None);
+                        *action.borrow_mut() = Some(act);
+                    });
+                });
+                out.textures_delta.clear();
+            }
+        };
+
+        run(vec![]);
+        let bar = ctx
+            .read_response(egui::Id::unique(("gantt-bar", KEY)))
+            .expect("gantt bar response")
+            .rect;
+        let p = bar.center();
+        run(vec![egui::Event::PointerMoved(p)]);
+        run(vec![press(p)]);
+        run(vec![release(p)]);
+        let action = action.borrow_mut().take().expect("action");
+        assert_eq!(
+            action.select_id.as_deref(),
+            Some("msg-1"),
+            "clicking a Gantt bar must open the plan's page"
+        );
+        assert_eq!(
+            item_due(&vault.borrow()),
+            today_key(),
+            "a click without movement must not reschedule"
+        );
+        assert!(state.borrow().gantt_drag.is_none());
+    }
+
+    #[test]
+    fn gantt_drag_bar_reschedules_by_whole_days() {
+        let ctx = egui::Context::default();
+        let vault = Rc::new(RefCell::new(capsule_with_task(&today_key())));
+        let mut state = PlanningState::default();
+        state.mode = Mode::Gantt;
+        let state = Rc::new(RefCell::new(state));
+        let action: Rc<RefCell<Option<ViewAction>>> = Rc::new(RefCell::new(None));
+
+        let run = {
+            let ctx = ctx.clone();
+            let vault = vault.clone();
+            let state = state.clone();
+            let action = action.clone();
+            move |events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_pass(raw, |ctx| {
+                    ctx.root_ui(|ui| {
+                        let mut vault = vault.borrow_mut();
+                        let mut state = state.borrow_mut();
+                        let act = draw(ui, &mut vault, &mut state, Locale::En, None);
+                        *action.borrow_mut() = Some(act);
+                    });
+                });
+                out.textures_delta.clear();
+            }
+        };
+
+        run(vec![]);
+        let bar = ctx
+            .read_response(egui::Id::unique(("gantt-bar", KEY)))
+            .expect("gantt bar response")
+            .rect;
+        // Single-day bar: bar width = cell_w - 2.
+        let cell_w = bar.width() + 2.0;
+        let from = bar.center();
+        let to = pos2(from.x + cell_w * 2.0, from.y);
+        run(vec![egui::Event::PointerMoved(from)]);
+        run(vec![press(from)]);
+        run(vec![egui::Event::PointerMoved(to)]);
+        run(vec![release(to)]);
+        assert_eq!(
+            item_due(&vault.borrow()),
+            add_days(&today_key(), 2),
+            "dragging a Gantt bar two columns right must move due by 2 days"
+        );
+        let action = action.borrow_mut().take().expect("action");
+        assert!(action.changed, "the reschedule must mark the vault changed");
+        assert!(
+            action.toast.is_some(),
+            "the reschedule must toast the new date"
+        );
+        assert!(state.borrow().gantt_drag.is_none(), "drag state cleared");
+    }
+
+    #[test]
+    fn gantt_drag_task_with_start_moves_interval() {
+        let ctx = egui::Context::default();
+        let today = today_key();
+        let mut vault = capsule_with_task(&add_days(&today, 1));
+        let start = add_days(&today, -2);
+        vault.capsules[0].blocks[0]["data"]["items"][0]["start"] = serde_json::json!(start);
+        let vault = Rc::new(RefCell::new(vault));
+        let mut state = PlanningState::default();
+        state.mode = Mode::Gantt;
+        let state = Rc::new(RefCell::new(state));
+        let action: Rc<RefCell<Option<ViewAction>>> = Rc::new(RefCell::new(None));
+
+        let run = {
+            let ctx = ctx.clone();
+            let vault = vault.clone();
+            let state = state.clone();
+            let action = action.clone();
+            move |events: Vec<egui::Event>| {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1400.0, 900.0),
+                    )),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_pass(raw, |ctx| {
+                    ctx.root_ui(|ui| {
+                        let mut vault = vault.borrow_mut();
+                        let mut state = state.borrow_mut();
+                        let act = draw(ui, &mut vault, &mut state, Locale::En, None);
+                        *action.borrow_mut() = Some(act);
+                    });
+                });
+                out.textures_delta.clear();
+            }
+        };
+
+        run(vec![]);
+        let bar = ctx
+            .read_response(egui::Id::unique(("gantt-bar", KEY)))
+            .expect("gantt bar response")
+            .rect;
+        // start..due spans 4 days: bar width = span * cell_w - 2.
+        let cell_w = (bar.width() + 2.0) / 4.0;
+        let from = bar.center();
+        let to = pos2(from.x + cell_w * 3.0, from.y);
+        run(vec![egui::Event::PointerMoved(from)]);
+        run(vec![press(from)]);
+        run(vec![egui::Event::PointerMoved(to)]);
+        run(vec![release(to)]);
+        let item = &vault.borrow().capsules[0].blocks[0]["data"]["items"][0];
+        assert_eq!(
+            item["start"].as_str(),
+            Some(add_days(&start, 3).as_str()),
+            "dragging an interval bar shifts start by the same delta"
+        );
+        assert_eq!(
+            item["due"].as_str(),
+            Some(add_days(&add_days(&today, 1), 3).as_str()),
+            "dragging an interval bar shifts due by the same delta"
+        );
     }
 }

@@ -3,7 +3,7 @@
 pub mod dnd;
 pub mod tree;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use egui::{
     pos2, vec2, Align, Align2, FontId, Frame, Layout, Margin, Rect, Response, RichText, ScrollArea,
@@ -178,6 +178,7 @@ pub fn draw_sidebar(
     collapsed: &mut HashSet<String>,
     index: &search::Bm25Index,
     page_texts: &[String],
+    id_index: &HashMap<String, usize>,
     watching: bool,
     ui_state: &UiState,
     words: usize,
@@ -453,10 +454,10 @@ pub fn draw_sidebar(
                     .pinned_ids
                     .iter()
                     .filter_map(|id| {
-                        vault
-                            .capsules
-                            .iter()
-                            .position(|capsule| &capsule.message_id == id)
+                        id_index
+                            .get(id)
+                            .copied()
+                            .filter(|&position| position < vault.capsules.len())
                     })
                     .collect();
                 if !pinned_positions.is_empty() {
@@ -544,10 +545,10 @@ pub fn draw_sidebar(
                         .recent_page_ids
                         .iter()
                         .filter_map(|id| {
-                            vault
-                                .capsules
-                                .iter()
-                                .position(|capsule| &capsule.message_id == id)
+                            id_index
+                                .get(id)
+                                .copied()
+                                .filter(|&position| position < vault.capsules.len())
                         })
                         .filter(|position| {
                             Some(*position) != selected
@@ -580,10 +581,10 @@ pub fn draw_sidebar(
             } else {
                 let mut rows: Vec<(usize, f32, Option<String>)> = Vec::new();
                 for hit in index.rank(search) {
-                    let Some(position) = vault
-                        .capsules
-                        .iter()
-                        .position(|capsule| capsule.message_id == hit.id)
+                    let Some(position) = id_index
+                        .get(&hit.id)
+                        .copied()
+                        .filter(|&position| position < vault.capsules.len())
                     else {
                         continue;
                     };
@@ -1036,6 +1037,12 @@ mod tests {
             load_errors: Vec::new(),
         };
         let tree = PageTree::build(&vault.capsules);
+        let id_index: HashMap<String, usize> = vault
+            .capsules
+            .iter()
+            .enumerate()
+            .map(|(index, capsule)| (capsule.message_id.clone(), index))
+            .collect();
         let b_index = 1;
         let action: Rc<RefCell<Option<ShellAction>>> = Rc::new(RefCell::new(None));
         let dragged: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
@@ -1069,6 +1076,7 @@ mod tests {
                                 &mut collapsed,
                                 &crate::search::Bm25Index::default(),
                                 &["".to_string(), "".to_string()],
+                                &id_index,
                                 false,
                                 &crate::ui_state::UiState::default(),
                                 0,
@@ -1143,6 +1151,12 @@ mod tests {
         };
         vault.capsules[1].parent_id = Some("msg-a".to_string());
         let tree = PageTree::build(&vault.capsules);
+        let id_index: HashMap<String, usize> = vault
+            .capsules
+            .iter()
+            .enumerate()
+            .map(|(index, capsule)| (capsule.message_id.clone(), index))
+            .collect();
         let action: Rc<RefCell<Option<ShellAction>>> = Rc::new(RefCell::new(None));
         let dragged: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
 
@@ -1175,6 +1189,7 @@ mod tests {
                                 &mut collapsed,
                                 &crate::search::Bm25Index::default(),
                                 &["".to_string(), "".to_string()],
+                                &id_index,
                                 false,
                                 &crate::ui_state::UiState::default(),
                                 0,
@@ -1242,6 +1257,12 @@ mod tests {
             load_errors: Vec::new(),
         };
         let tree = PageTree::build(&vault.capsules);
+        let id_index: HashMap<String, usize> = vault
+            .capsules
+            .iter()
+            .enumerate()
+            .map(|(index, capsule)| (capsule.message_id.clone(), index))
+            .collect();
         let dragged: Rc<RefCell<Option<usize>>> = Rc::new(RefCell::new(None));
 
         let run = {
@@ -1272,6 +1293,7 @@ mod tests {
                                 &mut collapsed,
                                 &crate::search::Bm25Index::default(),
                                 &["".to_string(), "".to_string()],
+                                &id_index,
                                 false,
                                 &crate::ui_state::UiState::default(),
                                 0,
@@ -1318,6 +1340,12 @@ mod tests {
             ..Default::default()
         };
         let mut collapsed: HashSet<String> = HashSet::new();
+        let id_index: HashMap<String, usize> = vault
+            .capsules
+            .iter()
+            .enumerate()
+            .map(|(index, capsule)| (capsule.message_id.clone(), index))
+            .collect();
         ctx.run_pass(raw, |ctx| {
             egui::Area::new(egui::Id::unique("sidebar-harness-search"))
                 .fixed_pos(egui::Pos2::ZERO)
@@ -1332,6 +1360,7 @@ mod tests {
                         &mut collapsed,
                         &crate::search::Bm25Index::default(),
                         &["".to_string(), "".to_string()],
+                        &id_index,
                         false,
                         &crate::ui_state::UiState::default(),
                         0,

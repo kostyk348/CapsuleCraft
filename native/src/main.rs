@@ -56,7 +56,8 @@ mod views;
 mod watch;
 mod widgets;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -493,12 +494,51 @@ struct NativeApp {
     stt: ai::stt::SttJobs,
     /// TTS result receiver for the single in-flight speak job.
     tts_rx: Option<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    /// Monotonic vault revision: bumped on every vault mutation (load, save,
+    /// create, delete, reparent, reload, content edit, index refresh). All
+    /// derived memos below are keyed on it and nothing rebuilds without it.
+    revision: u64,
+    /// Revision the memo block was last rebuilt for.
+    memo_rev: Option<u64>,
+    /// Memoized page hierarchy (`PageTree::build` runs once per revision).
+    tree_cache: Option<Rc<PageTree>>,
+    /// Memoized Message-ID → capsule index map.
+    id_index_cache: Option<Rc<HashMap<String, usize>>>,
+    /// Memoized (vault word count, thread count) for the sidebar footer.
+    stats_cache: Option<(u64, (usize, usize))>,
+    /// Memoized OS window title for (revision, selected).
+    title_cache: Option<(u64, Option<usize>, String)>,
+    /// Counters for the memo tests (how often derived data was recomputed).
+    tree_builds: u64,
+    stats_computes: u64,
+    /// Cached `(page id, mtime)` for the "edited N minutes ago" meta label;
+    /// the file is only stat'ed when the page changes or after a save/reload.
+    edited_cache: Option<EditedHintCache>,
+    edited_meta_reads: u64,
+    /// Whether a relative-time field was actually drawn this frame; only then
+    /// does the app wake once a second to refresh it.
+    relative_time_shown: bool,
+    /// Full link/backlink/related rebuild deferred after an autosave.
+    links_dirty: bool,
+    links_due: Option<Instant>,
+    /// Number of full `refresh_links` rebuilds (memo tests assert debounce).
+    link_refreshes: u64,
+    /// Whether the watcher wake callback was attached to this ctx.
+    watcher_wake_attached: bool,
+    /// At least one STT job is still running (scanned in `poll_ai_jobs`).
+    stt_running: bool,
 }
 
 struct SnapshotJob {
     path: PathBuf,
     frames_left: u32,
     requested: bool,
+}
+
+/// Memo entry for the document meta line's humanized mtime caption.
+struct EditedHintCache {
+    page_id: String,
+    mtime: Option<std::time::SystemTime>,
 }
 
 /// One in-flight OCR recognition with everything the status card needs.
@@ -758,6 +798,22 @@ impl NativeApp {
             ocr_highlight: None,
             stt: ai::stt::SttJobs::default(),
             tts_rx: None,
+            revision: 0,
+            memo_rev: None,
+            tree_cache: None,
+            id_index_cache: None,
+            stats_cache: None,
+            title_cache: None,
+            tree_builds: 0,
+            stats_computes: 0,
+            edited_cache: None,
+            edited_meta_reads: 0,
+            relative_time_shown: false,
+            links_dirty: false,
+            links_due: None,
+            link_refreshes: 0,
+            watcher_wake_attached: false,
+            stt_running: false,
         }
         .with_links();
         app.show_faq_modal = matches!(launch.view, Some(View::Faq));
@@ -1058,12 +1114,7 @@ impl NativeApp {
     /// "куда оно добавится?" asked in words the user reads, not in toasts
     /// that vanish in two seconds.
     fn apply_ocr_text(&mut self, job: OcrJob, text: String, ctx: &egui::Context) {
-        let Some(index) = self
-            .vault
-            .capsules
-            .iter()
-            .position(|capsule| capsule.message_id == job.target)
-        else {
+        let Some(index) = self.capsule_index_by_id(&job.target) else {
             return;
         };
         let capsule = &mut self.vault.capsules[index];
@@ -1102,6 +1153,11 @@ impl NativeApp {
     /// 2 GB model takes minutes — this card is the honest signal that the
     /// engine is actually working (elapsed timer keeps moving).
     fn draw_ai_overlays(&mut self, ctx: &egui::Context) {
+        if self.ocr_job.is_none() && self.ocr_result.is_none() {
+            // No cards to show: don't create the floating Area at all, or its
+            // fade-in animation would keep requesting extra frames in idle.
+            return;
+        }
         let mut close_result = false;
         egui::Area::new(egui::Id::new("ai-status"))
             .order(egui::Order::Tooltip)
@@ -1234,16 +1290,21 @@ impl NativeApp {
     fn poll_ai_jobs(&mut self, ctx: &egui::Context) {
         // STT: write transcripts back into the matching audio block.
         let mut finished: Vec<(String, ai::stt::SttPhase)> = Vec::new();
+        let mut stt_running = false;
         for index in 0..self.vault.capsules.len() {
             let Some(capsule) = self.vault.capsules.get(index) else {
                 continue;
             };
             for attachment in &capsule.attachments {
+                if self.stt.is_running(&attachment.cid) {
+                    stt_running = true;
+                }
                 if let Some(phase) = self.stt.take_finished(&attachment.cid) {
                     finished.push((attachment.cid.clone(), phase));
                 }
             }
         }
+        self.stt_running = stt_running;
         for (cid, phase) in finished {
             match phase {
                 ai::stt::SttPhase::Done(text) => {
@@ -1354,9 +1415,122 @@ impl NativeApp {
         }
     }
 
+    /// One vault mutation = one revision bump. Derived memos compare their
+    /// stored revision against this and rebuild lazily on the next use.
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Rebuild the revision-keyed memos when (and only when) the revision
+    /// changed since the last rebuild.
+    fn ensure_memos(&mut self) {
+        if self.memo_rev == Some(self.revision) && self.tree_cache.is_some() {
+            return;
+        }
+        let tree = PageTree::build(&self.vault.capsules);
+        self.tree_builds += 1;
+        let id_map: HashMap<String, usize> = self
+            .vault
+            .capsules
+            .iter()
+            .enumerate()
+            .map(|(index, capsule)| (capsule.message_id.clone(), index))
+            .collect();
+        let stats = self.compute_vault_stats();
+        self.stats_computes += 1;
+        self.tree_cache = Some(Rc::new(tree));
+        self.id_index_cache = Some(Rc::new(id_map));
+        self.stats_cache = Some((self.revision, stats));
+        self.memo_rev = Some(self.revision);
+    }
+
+    fn compute_vault_stats(&self) -> (usize, usize) {
+        let words = self
+            .page_texts
+            .iter()
+            .map(|text| text.split_whitespace().count())
+            .sum();
+        let threads = self
+            .vault
+            .capsules
+            .iter()
+            .filter(|capsule| capsule.parent_id.is_some() || capsule.in_reply_to.is_some())
+            .count();
+        (words, threads)
+    }
+
+    fn vault_stats(&self) -> (usize, usize) {
+        if let Some((rev, stats)) = self.stats_cache {
+            if rev == self.revision {
+                return stats;
+            }
+        }
+        self.compute_vault_stats()
+    }
+
+    /// Look up a capsule index by Message-ID through the memoized map when it
+    /// is fresh, falling back to a scan after a mutation not yet memoized.
+    fn capsule_index_by_id(&self, id: &str) -> Option<usize> {
+        if let Some(map) = &self.id_index_cache {
+            if self.memo_rev == Some(self.revision) {
+                return map.get(id).copied();
+            }
+        }
+        self.vault
+            .capsules
+            .iter()
+            .position(|capsule| capsule.message_id == id)
+    }
+
+    /// Defer the full link/backlink/related rebuild: autosave only updates
+    /// page text + the BM25 doc for the saved page.
+    fn mark_links_dirty(&mut self) {
+        self.links_dirty = true;
+        self.links_due = Some(Instant::now() + Duration::from_millis(500));
+    }
+
+    /// Flush the deferred link/backlink/related rebuild when its debounce
+    /// window elapsed, or immediately while a search query is active.
+    fn maybe_refresh_links(&mut self, now: Instant) {
+        if !self.links_dirty || self.dirty {
+            return;
+        }
+        let query_active = !self.search.trim().is_empty();
+        let due = self.links_due.map(|at| now >= at).unwrap_or(true);
+        if query_active || due {
+            self.refresh_links();
+        }
+    }
+
+    /// Incremental index update for one saved page: refresh its snippet text
+    /// and replace its BM25 document without clearing the whole index.
+    fn note_page_saved(&mut self, index: usize) {
+        if self.page_texts.len() != self.vault.capsules.len() {
+            self.refresh_links();
+            return;
+        }
+        let Some(capsule) = self.vault.capsules.get(index) else {
+            return;
+        };
+        let text = links::page_text(capsule);
+        if let Some(slot) = self.page_texts.get_mut(index) {
+            *slot = text.clone();
+        }
+        let mut combined = String::with_capacity(text.len() + 32);
+        for tag in &capsule.tags {
+            combined.push_str(tag);
+            combined.push(' ');
+        }
+        combined.push_str(&text);
+        self.search_index.replace_doc(&capsule.message_id, &combined);
+        self.mark_links_dirty();
+        self.edited_cache = None;
+    }
+
     /// Recompute the link index and this page's backlinks. CPU-bound (it reads
     /// every page's text), so callers do it on navigation rather than per frame.
     fn refresh_links(&mut self) {
+        self.link_refreshes += 1;
         self.page_texts = self.vault.capsules.iter().map(links::page_text).collect();
         self.search_index.clear();
         for (index, capsule) in self.vault.capsules.iter().enumerate() {
@@ -1405,6 +1579,10 @@ impl NativeApp {
             .and_then(|index| self.vault.capsules.get(index))
             .map(|capsule| search::related(&self.search_index, &capsule.message_id, &ids, 0.08, 5))
             .unwrap_or_default();
+        self.links_dirty = false;
+        self.links_due = None;
+        self.edited_cache = None;
+        self.bump_revision();
     }
 
     /// After a rename, rewrite every page that linked to the old title.
@@ -1669,30 +1847,18 @@ impl NativeApp {
         self.search_index
             .rank(&self.search)
             .iter()
-            .filter_map(|hit| {
-                self.vault
-                    .capsules
-                    .iter()
-                    .position(|capsule| capsule.message_id == hit.id)
-            })
+            .filter_map(|hit| self.capsule_index_by_id(&hit.id))
             .collect()
     }
 
     /// Total word count across the vault, for the sidebar footer.
     fn vault_words(&self) -> usize {
-        self.page_texts
-            .iter()
-            .map(|text| text.split_whitespace().count())
-            .sum()
+        self.vault_stats().0
     }
 
     /// Pages taking part in a reply chain, for the sidebar footer.
     fn vault_threads(&self) -> usize {
-        self.vault
-            .capsules
-            .iter()
-            .filter(|capsule| capsule.parent_id.is_some() || capsule.in_reply_to.is_some())
-            .count()
+        self.vault_stats().1
     }
 
     /// Humanized "edited 5m ago" stamp for the page meta line, from the
@@ -1706,24 +1872,36 @@ impl NativeApp {
     }
 
     /// (humanized, absolute) pair for the document meta line.
-    fn page_edited_hint(&self, index: usize) -> Option<(String, String)> {
+    ///
+    /// The `.eml` mtime is memoized per page id; repeated frames reuse the
+    /// cached mtime and only re-format the relative label. The stat runs
+    /// again after a page switch (id differs) or after save/reload clears the
+    /// cache.
+    fn page_edited_hint(&mut self, index: usize) -> Option<(String, String)> {
         let capsule = self.vault.capsules.get(index)?;
-        let modified = std::fs::metadata(self.vault.dir.join(&capsule.file_name))
-            .ok()?
-            .modified()
-            .ok()?;
+        let id = capsule.message_id.clone();
+        let file_name = capsule.file_name.clone();
+        if let Some(cache) = &self.edited_cache {
+            if cache.page_id == id {
+                return cache.mtime.and_then(|m| self.format_edited_hint(m));
+            }
+        }
+        self.edited_meta_reads += 1;
+        let modified = std::fs::metadata(self.vault.dir.join(&file_name))
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        self.edited_cache = Some(EditedHintCache {
+            page_id: id,
+            mtime: modified,
+        });
+        modified.and_then(|m| self.format_edited_hint(m))
+    }
+
+    fn format_edited_hint(&self, modified: std::time::SystemTime) -> Option<(String, String)> {
         let elapsed = modified.elapsed().ok()?;
         let seconds = elapsed.as_secs();
         let (key, count) = if seconds < 60 {
-            return Some((
-                t(self.locale, Key::EditedNow).to_string(),
-                Self::edited_absolute_stamp(
-                    std::fs::metadata(self.vault.dir.join(&capsule.file_name))
-                        .ok()?
-                        .modified()
-                        .ok()?,
-                ),
-            ));
+            (Key::EditedNow, 0)
         } else if seconds < 3600 {
             (Key::EditedMinutes, seconds / 60)
         } else if seconds < 86400 {
@@ -1731,15 +1909,12 @@ impl NativeApp {
         } else {
             (Key::EditedDays, seconds / 86400)
         };
-        Some((
-            t(self.locale, key).replace("{n}", &count.to_string()),
-            Self::edited_absolute_stamp(
-                std::fs::metadata(self.vault.dir.join(&capsule.file_name))
-                    .ok()?
-                    .modified()
-                    .ok()?,
-            ),
-        ))
+        let hint = if seconds < 60 {
+            t(self.locale, key).to_string()
+        } else {
+            t(self.locale, key).replace("{n}", &count.to_string())
+        };
+        Some((hint, Self::edited_absolute_stamp(modified)))
     }
 
     /// Create a page pre-filled with one of the stock templates.
@@ -2121,6 +2296,8 @@ impl NativeApp {
     fn mark_dirty(&mut self) {
         self.dirty = true;
         self.last_edit = Instant::now();
+        self.bump_revision();
+        self.mark_links_dirty();
     }
 
     /// Persists every capsule a view mutated, even when it is not the open
@@ -2132,6 +2309,7 @@ impl NativeApp {
     fn persist_touched(&mut self, indices: Vec<usize>) {
         let mut seen: HashSet<usize> = HashSet::new();
         let mut saved = 0;
+        let mut saved_indices: Vec<usize> = Vec::new();
         for index in indices {
             if !seen.insert(index) {
                 continue;
@@ -2151,7 +2329,10 @@ impl NativeApp {
                 self.snapshot = Some((id, snapshot));
             }
             match self.vault.save(index) {
-                Ok(()) => saved += 1,
+                Ok(()) => {
+                    saved += 1;
+                    saved_indices.push(index);
+                }
                 Err(err) => {
                     self.status = err;
                     self.status_error = true;
@@ -2162,8 +2343,12 @@ impl NativeApp {
             self.last_write = Instant::now();
             self.status = format!("Saved {}", chrono::Local::now().format("%H:%M:%S"));
             self.status_error = false;
-            // Keep search and backlinks in sync with what is on disk.
-            self.refresh_links();
+            // Keep search and snippets in sync incrementally; the full
+            // link/backlink/related pass is deferred/debounced.
+            for index in saved_indices {
+                self.note_page_saved(index);
+            }
+            self.bump_revision();
         }
     }
 
@@ -2182,8 +2367,10 @@ impl NativeApp {
                 self.last_write = Instant::now();
                 self.status = format!("Saved {}", chrono::Local::now().format("%H:%M:%S"));
                 self.status_error = false;
-                // Keep search and backlinks in sync with what is on disk.
-                self.refresh_links();
+                // Update BM25/snippet for this page incrementally; the full
+                // link/backlink/related pass waits for the debounce window.
+                self.note_page_saved(index);
+                self.bump_revision();
                 true
             }
             Err(err) => {
@@ -2260,13 +2447,9 @@ impl NativeApp {
             .and_then(|index| self.vault.capsules.get(index))
             .map(|capsule| capsule.message_id.clone());
         self.vault.reload();
+        self.bump_revision();
         self.selected = selected_id
-            .and_then(|id| {
-                self.vault
-                    .capsules
-                    .iter()
-                    .position(|capsule| capsule.message_id == id)
-            })
+            .and_then(|id| self.capsule_index_by_id(&id))
             .or_else(|| self.vault.selected_root());
         self.dirty = false;
         self.status = "Reloaded".to_string();
@@ -2279,6 +2462,7 @@ impl NativeApp {
         let dir = vault::resolve_vault_path(dir);
         vault::set_active_vault_dir(&dir);
         self.vault = Vault::load(dir);
+        self.bump_revision();
         self.selected = self.vault.selected_root();
         self.collapsed.clear();
 
@@ -2301,6 +2485,7 @@ impl NativeApp {
         self.status_error = false;
         self.last_write = Instant::now();
         self.watcher = watch::VaultWatch::start(&self.vault.dir);
+        self.watcher_wake_attached = false;
         self.refresh_links();
     }
 
@@ -2352,13 +2537,9 @@ impl NativeApp {
                         .and_then(|index| self.vault.capsules.get(index))
                         .map(|capsule| capsule.message_id.clone());
                     self.vault.reload();
+                    self.bump_revision();
                     self.selected = selected_id
-                        .and_then(|id| {
-                            self.vault
-                                .capsules
-                                .iter()
-                                .position(|capsule| capsule.message_id == id)
-                        })
+                        .and_then(|id| self.capsule_index_by_id(&id))
                         .or_else(|| self.vault.selected_root());
                     self.dirty = false;
                     self.last_write = Instant::now();
@@ -2658,6 +2839,7 @@ impl NativeApp {
                     self.dirty = false;
                     self.snapshot = None;
                     self.vault.reload();
+                    self.bump_revision();
                     self.selected = self.vault.selected_root();
                     self.refresh_links();
                     let name = target
@@ -3290,6 +3472,7 @@ impl NativeApp {
         self.dirty = false;
         self.snapshot = None;
         self.vault.reload();
+        self.bump_revision();
         self.selected = self.vault.selected_root();
         self.confirm_delete = false;
         self.last_write = Instant::now();
@@ -3313,6 +3496,8 @@ impl NativeApp {
             capsule.blocks.remove(block_index);
             self.dirty = true;
             self.last_write = Instant::now();
+            self.bump_revision();
+            self.mark_links_dirty();
             self.toast(t(self.locale, Key::BlockDeleted));
         }
         self.confirm_block = None;
@@ -3482,6 +3667,15 @@ impl NativeApp {
         self.sync_snapshot();
         self.drive_snapshot(&ctx);
         self.poll_watcher();
+        if !self.watcher_wake_attached {
+            if let Some(watcher) = self.watcher.as_ref() {
+                let wake_ctx = ctx.clone();
+                watcher.set_wake(move || wake_ctx.request_repaint());
+            }
+            self.watcher_wake_attached = true;
+        }
+        self.maybe_refresh_links(Instant::now());
+        self.ensure_memos();
 
         // Apply persistent zoom factor
         ctx.set_zoom_factor(self.ui_state.zoom_factor);
@@ -3638,6 +3832,7 @@ impl NativeApp {
             self.save_selected();
             let count = self.vault.capsules.len();
             self.vault.reload();
+            self.bump_revision();
             self.refresh_links();
             self.toast(format!(
                 "{}: {}",
@@ -3671,12 +3866,7 @@ impl NativeApp {
             && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft))
         {
             if let Some(previous) = self.nav_stack.pop() {
-                if let Some(index) = self
-                    .vault
-                    .capsules
-                    .iter()
-                    .position(|capsule| capsule.message_id == previous)
-                {
+                if let Some(index) = self.capsule_index_by_id(&previous) {
                     if let Some(current_id) = self
                         .selected
                         .and_then(|index| self.vault.capsules.get(index))
@@ -3697,12 +3887,7 @@ impl NativeApp {
             && ctx.input(|i| i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
         {
             if let Some(next) = self.nav_forward.pop() {
-                if let Some(index) = self
-                    .vault
-                    .capsules
-                    .iter()
-                    .position(|capsule| capsule.message_id == next)
-                {
+                if let Some(index) = self.capsule_index_by_id(&next) {
                     if let Some(current_id) = self
                         .selected
                         .and_then(|index| self.vault.capsules.get(index))
@@ -3844,6 +4029,13 @@ impl NativeApp {
 
         // Track page navigation for Alt+Left and keep the OS window title in
         // sync with what the user is looking at.
+        self.ensure_memos();
+        let id_index = Rc::clone(
+            self.id_index_cache
+                .as_ref()
+                .expect("memoized id index"),
+        );
+        let tree = Rc::clone(self.tree_cache.as_ref().expect("memoized page tree"));
         let current_id = self
             .selected
             .and_then(|index| self.vault.capsules.get(index))
@@ -3870,24 +4062,48 @@ impl NativeApp {
             self.scroll_restore_for = current_id.clone();
             self.nav_last = current_id.clone();
         }
-        let wanted_title = match current_id.as_deref().and_then(|id| {
-            self.vault
-                .capsules
-                .iter()
-                .find(|capsule| capsule.message_id == id)
-        }) {
-            Some(capsule) => format!("{} — CapsuleCraft", capsule.subject),
-            None => "CapsuleCraft".to_string(),
+        let cached_title = match &self.title_cache {
+            Some((rev, selected, title))
+                if *rev == self.revision && *selected == self.selected =>
+            {
+                Some(title.clone())
+            }
+            _ => None,
+        };
+        let wanted_title = match cached_title {
+            Some(title) => title,
+            None => {
+                let title = match current_id
+                    .as_deref()
+                    .and_then(|id| id_index.get(id).copied())
+                    .and_then(|index| self.vault.capsules.get(index))
+                {
+                    Some(capsule) => format!("{} — CapsuleCraft", capsule.subject),
+                    None => "CapsuleCraft".to_string(),
+                };
+                self.title_cache = Some((self.revision, self.selected, title.clone()));
+                title
+            }
         };
         if self.window_title != wanted_title {
             self.window_title = wanted_title.clone();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(wanted_title));
         }
 
-        let tree = PageTree::build(&self.vault.capsules);
         let mut shell = ShellAction::default();
         // Links are resolved before the document borrows its page mutably.
         let link_context = self.current_link_context();
+        // Relative "edited Nm ago" label: computed once per frame from the
+        // memoized mtime; only drawn in the page view.
+        let edited_hint = if self.view == View::Page {
+            self.selected.and_then(|index| self.page_edited_hint(index))
+        } else {
+            None
+        };
+        self.relative_time_shown = edited_hint
+            .as_ref()
+            .map(|(hint, _)| !hint.trim().is_empty())
+            .unwrap_or(false);
 
         let top_inset = if cfg!(target_os = "android") { 28.0 } else { 0.0 };
         let bottom_inset = if cfg!(target_os = "android") { 36.0 } else { 0.0 };
@@ -3994,7 +4210,7 @@ impl NativeApp {
                 });
         }
 
-        let (vault_words, vault_threads) = (self.vault_words(), self.vault_threads());
+        let (vault_words, vault_threads) = self.vault_stats();
         let sidebar_action = if !self.zen_mode && !self.ui_state.sidebar_collapsed && !is_compact {
             let sidebar_resp = egui::Panel::left("sidebar")
                 .default_size(self.ui_state.sidebar_width)
@@ -4016,6 +4232,7 @@ impl NativeApp {
                         &mut self.collapsed,
                         &self.search_index,
                         &self.page_texts,
+                        &id_index,
                         self.watcher.is_some(),
                         &self.ui_state,
                         vault_words,
@@ -4055,6 +4272,7 @@ impl NativeApp {
                         &mut self.collapsed,
                         &self.search_index,
                         &self.page_texts,
+                        &id_index,
                         self.watcher.is_some(),
                         &self.ui_state,
                         vault_words,
@@ -4084,7 +4302,9 @@ impl NativeApp {
                                 // Restore the remembered scroll offset exactly
                                 // once, on the first draw after a page switch
                                 // (snapshot mode keeps its fixed offset).
-                                let edited_hint = self.page_edited_hint(index);
+                                let edited_hint = edited_hint
+                                    .as_ref()
+                                    .map(|(hint, stamp)| (hint.as_ref() as &str, stamp.as_ref() as &str));
                                 let scroll_initial = if self.scroll_restore_for.as_deref()
                                     == Some(self.vault.capsules[index].message_id.as_str())
                                 {
@@ -4115,9 +4335,7 @@ impl NativeApp {
                                     },
                                     self.ocr_highlight.as_ref().map(|(id, _)| id.as_str()),
                                     self.ui_state.wrap_body,
-                                    edited_hint
-                                        .as_ref()
-                                        .map(|(hint, stamp)| (hint.as_str(), stamp.as_str())),
+                                    edited_hint,
                                 ));
 
                                 // Page-mode canvas: a clicked, already-selected
@@ -4633,7 +4851,95 @@ impl NativeApp {
         self.persist_session();
 
         chrome::window_edges(&ctx);
-        ctx.request_repaint_after(Duration::from_millis(200));
+        self.schedule_repaint(&ctx);
+    }
+
+    /// Conditional repaint: stay asleep when nothing is changing, and wake
+    /// only for the things that actually need a future frame — background
+    /// jobs, active toast, autosave/edit debounce, pending external changes,
+    /// deferred link rebuild, OCR highlight expiry, or a relative-time label
+    /// that is on screen (once a second, never 5 FPS in idle).
+    fn schedule_repaint(&self, ctx: &egui::Context) {
+        if self.memo_rev != Some(self.revision) {
+            // A mutation landed after the memos were refreshed this frame;
+            // paint the derived state once.
+            ctx.request_repaint();
+        }
+        let mut wake_after: Option<Duration> = None;
+        let mut wake = |duration: Duration| {
+            wake_after = Some(match wake_after {
+                Some(current) => current.min(duration),
+                None => duration,
+            });
+        };
+        if self.ocr_job.is_some() || self.stt_running || self.tts_rx.is_some() {
+            wake(Duration::from_millis(250));
+        }
+        if self.imap_job.is_some() {
+            wake(Duration::from_millis(500));
+        }
+        if self.imap_config.enabled
+            && self.imap_config.auto_sync
+            && self.imap_job.is_none()
+        {
+            let interval = Duration::from_secs(15 * 60);
+            let remaining = self
+                .imap_last_sync
+                .map(|at| interval.saturating_sub(at.elapsed()))
+                .unwrap_or(Duration::ZERO);
+            if remaining.is_zero() {
+                ctx.request_repaint();
+            } else {
+                wake(remaining);
+            }
+        }
+        if self.dirty {
+            let remaining =
+                Duration::from_millis(750).saturating_sub(self.last_edit.elapsed());
+            if remaining.is_zero() {
+                // The autosave attempt already ran this frame and failed;
+                // retry in a second rather than spinning.
+                wake(Duration::from_secs(1));
+            } else {
+                wake(remaining);
+            }
+        }
+        if self.external_pending && !self.dirty {
+            let remaining = Duration::from_millis(700)
+                .saturating_sub(self.last_write.elapsed());
+            if remaining.is_zero() {
+                wake(Duration::from_millis(50));
+            } else {
+                wake(remaining);
+            }
+        }
+        if self.links_dirty && !self.dirty {
+            if let Some(due) = self.links_due {
+                let remaining = due.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    ctx.request_repaint();
+                } else {
+                    wake(remaining);
+                }
+            }
+        }
+        if let Some((_, since)) = &self.ocr_highlight {
+            let remaining = Duration::from_secs(4).saturating_sub(since.elapsed());
+            if remaining.is_zero() {
+                ctx.request_repaint();
+            } else {
+                wake(remaining);
+            }
+        }
+        if self.relative_time_shown {
+            wake(Duration::from_secs(1));
+        }
+        if self.toast.is_some() {
+            ctx.request_repaint();
+        }
+        if let Some(after) = wake_after {
+            ctx.request_repaint_after(after);
+        }
     }
 }
 
@@ -4752,6 +5058,7 @@ impl NativeApp {
                 self.save_selected();
                 let count = self.vault.capsules.len();
                 self.vault.reload();
+                self.bump_revision();
                 self.refresh_links();
                 self.toast(format!(
                     "{}: {}",
@@ -4866,12 +5173,7 @@ impl NativeApp {
     }
 
     fn select_by_id(&mut self, id: &str) {
-        if let Some(index) = self
-            .vault
-            .capsules
-            .iter()
-            .position(|capsule| capsule.message_id == id)
-        {
+        if let Some(index) = self.capsule_index_by_id(id) {
             self.select_page(index);
             self.view = View::Page;
         }
@@ -5007,6 +5309,8 @@ impl NativeApp {
                 }
                 self.dirty = true;
                 self.last_edit = Instant::now();
+                self.bump_revision();
+                self.mark_links_dirty();
                 self.toast(t(self.locale, Key::CoThinkWorked));
             }
             cothinker::CoThinkOutcome::CalloutBlock(b) => {
@@ -5014,6 +5318,8 @@ impl NativeApp {
                 capsule.blocks.insert(0, b);
                 self.dirty = true;
                 self.last_edit = Instant::now();
+                self.bump_revision();
+                self.mark_links_dirty();
                 self.toast(t(self.locale, Key::CoThinkWorked));
             }
             cothinker::CoThinkOutcome::ReplyCapsule {
@@ -5403,6 +5709,221 @@ mod app_tests {
             ..Default::default()
         };
         run_frame(&ctx, &mut app, raw);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn frame_input() -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        }
+    }
+
+    /// C2: an empty idle window must not ask egui for another frame; an
+    /// active toast or a running OCR job must.
+    #[test]
+    fn idle_frame_requests_no_repaint_but_toast_and_job_do() {
+        let (mut app, dir) = test_app();
+        let ctx = egui::Context::default();
+        let raw = frame_input();
+        // Warm up fonts/layout/zoom/title once; immediate repaint requests
+        // make egui settle over two passes, so assert a steady idle frame.
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app, raw.clone());
+        }
+        assert!(
+            !ctx.has_requested_repaint(),
+            "empty idle frame must not schedule a repaint: {:?}",
+            ctx.repaint_causes()
+        );
+
+        app.toast("hello");
+        run_frame(&ctx, &mut app, raw.clone());
+        assert!(
+            ctx.has_requested_repaint(),
+            "active toast must schedule a repaint"
+        );
+
+        app.toast = None;
+        // Let the toast's immediate repaint settle before asserting idle.
+        run_frame(&ctx, &mut app, raw.clone());
+        run_frame(&ctx, &mut app, raw.clone());
+        assert!(
+            !ctx.has_requested_repaint(),
+            "cleared toast returns to idle: {:?}",
+            ctx.repaint_causes()
+        );
+
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.ocr_job = Some(OcrJob {
+            target: String::new(),
+            file: "scan.png".to_string(),
+            started: Instant::now(),
+            engine_ready: false,
+            rx,
+        });
+        run_frame(&ctx, &mut app, raw.clone());
+        assert!(
+            ctx.has_requested_repaint(),
+            "running OCR job must schedule a repaint"
+        );
+        app.ocr_job = None;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C3: the "edited Nm ago" caption stat'ed the .eml every frame before;
+    /// repeated frames now reuse the cached mtime, and page switch / save
+    /// refresh it once.
+    #[test]
+    fn edited_hint_metadata_is_cached_between_frames() {
+        let (mut app, dir) = test_app();
+        app.open_today();
+        let ctx = egui::Context::default();
+        let raw = frame_input();
+        run_frame(&ctx, &mut app, raw.clone());
+        assert!(app.relative_time_shown, "edited caption is on screen");
+        let first_reads = app.edited_meta_reads;
+        assert!(first_reads >= 1);
+
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app, raw.clone());
+        }
+        assert_eq!(
+            app.edited_meta_reads, first_reads,
+            "idle frames must not re-stat the .eml"
+        );
+
+        // Typing changes blocks, not the file mtime: no new stat.
+        app.record_change();
+        run_frame(&ctx, &mut app, raw.clone());
+        assert_eq!(app.edited_meta_reads, first_reads);
+
+        // Saving writes the file: one fresh stat on the next frame.
+        assert!(app.save_selected());
+        run_frame(&ctx, &mut app, raw.clone());
+        assert_eq!(app.edited_meta_reads, first_reads + 1);
+        run_frame(&ctx, &mut app, raw.clone());
+        assert_eq!(app.edited_meta_reads, first_reads + 1);
+
+        // Switching to another page re-reads its mtime once.
+        app.new_page(None);
+        run_frame(&ctx, &mut app, raw.clone());
+        assert_eq!(app.edited_meta_reads, first_reads + 2);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C1: derived memos (PageTree, word/thread stats, id→index, title) are
+    /// rebuilt once per revision, not per frame.
+    #[test]
+    fn revision_memos_rebuild_once_per_mutation() {
+        let (mut app, dir) = test_app();
+        app.open_today();
+        let ctx = egui::Context::default();
+        let raw = frame_input();
+        run_frame(&ctx, &mut app, raw.clone());
+        run_frame(&ctx, &mut app, raw.clone());
+        let builds = app.tree_builds;
+        let stats = app.stats_computes;
+
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app, raw.clone());
+        }
+        assert_eq!(app.tree_builds, builds, "no PageTree rebuild on idle frames");
+        assert_eq!(
+            app.stats_computes, stats,
+            "no word/thread recount on idle frames"
+        );
+
+        let index = app.selected.expect("page selected");
+        let id = app.vault.capsules[index].message_id.clone();
+        assert_eq!(app.capsule_index_by_id(&id), Some(index));
+        assert_eq!(app.vault_words(), app.vault_stats().0);
+
+        let before_rev = app.revision;
+        app.record_change();
+        assert!(app.revision > before_rev, "mutation bumps revision");
+        run_frame(&ctx, &mut app, raw.clone());
+        run_frame(&ctx, &mut app, raw.clone());
+        assert_eq!(app.tree_builds, builds + 1);
+        assert_eq!(app.stats_computes, stats + 1);
+
+        // Title memo follows the revision, not a per-frame linear scan.
+        app.vault.capsules[index].subject = "Memo Title Check".to_string();
+        app.record_change();
+        run_frame(&ctx, &mut app, raw.clone());
+        assert!(
+            app.window_title.contains("Memo Title Check"),
+            "window title refreshes after the subject change: {}",
+            app.window_title
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C4: autosave updates only the saved page's BM25 doc + snippet text;
+    /// the full link/backlink/related rebuild is debounced (or triggered by
+    /// an active search query), so typing does not rebuild the index per save.
+    #[test]
+    fn incremental_autosave_debounces_full_link_rebuild() {
+        let (mut app, dir) = test_app();
+        app.open_today();
+        let ctx = egui::Context::default();
+        let raw = frame_input();
+        run_frame(&ctx, &mut app, raw.clone());
+        let base = app.link_refreshes;
+        let index = app.selected.expect("page selected");
+        let page_id = app.vault.capsules[index].message_id.clone();
+
+        // Simulate ten seconds of typing with autosave after each burst.
+        for i in 0..20 {
+            let text = format!("typing burst {i} zebraquux");
+            app.vault.capsules[index].blocks.push(json!({
+                "id": format!("s8_p{i}"),
+                "type": "paragraph",
+                "data": { "text": text }
+            }));
+            app.record_change();
+            assert!(app.save_selected());
+            app.maybe_refresh_links(Instant::now());
+        }
+        assert_eq!(
+            app.link_refreshes, base,
+            "full link rebuild must stay deferred while typing"
+        );
+
+        // BM25 was updated incrementally for the saved page.
+        let hits = app.search_index.rank("zebraquux");
+        assert!(
+            hits.iter().any(|hit| hit.id == page_id),
+            "saved page searchable without a full index rebuild"
+        );
+        assert_eq!(app.search_index.doc_count(), app.vault.capsules.len());
+        assert!(app.vault_words() > 0);
+
+        // After the 500 ms debounce window the single full rebuild runs.
+        let due = app.links_due.expect("debounce deadline scheduled");
+        app.maybe_refresh_links(due + Duration::from_millis(1));
+        assert_eq!(app.link_refreshes, base + 1);
+        app.maybe_refresh_links(due + Duration::from_millis(200));
+        assert_eq!(app.link_refreshes, base + 1, "no extra rebuild");
+
+        // An active search query flushes a pending rebuild immediately.
+        app.vault.capsules[index].blocks.push(json!({
+            "id": "s8_p_extra",
+            "type": "paragraph",
+            "data": { "text": "another token orion" }
+        }));
+        app.record_change();
+        assert!(app.save_selected());
+        app.search = "orion".to_string();
+        app.maybe_refresh_links(Instant::now());
+        assert_eq!(app.link_refreshes, base + 2);
+        app.search.clear();
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -8,12 +8,18 @@
 
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
 
 use notify::{RecursiveMode, Watcher};
+
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// A running watcher over one vault folder.
 pub struct VaultWatch {
     receiver: Receiver<()>,
+    /// UI wake callback: called from the watcher thread when an `.eml`
+    /// changed, so an idle window repaints without polling.
+    wake: Arc<Mutex<Option<WakeCallback>>>,
     /// Dropping this stops the watcher thread.
     _watcher: notify::RecommendedWatcher,
 }
@@ -23,7 +29,23 @@ impl VaultWatch {
     /// watch the folder (network shares, permission problems) — the app then
     /// behaves exactly as before, with the manual Reload button.
     pub fn start(dir: &Path) -> Option<Self> {
+        Self::start_inner(dir, None)
+    }
+
+    /// Like [`Self::start`], but wakes the UI immediately when a change
+    /// arrives (usually `move || ctx.request_repaint()`).
+    #[allow(dead_code)]
+    pub fn start_with_wake<F>(dir: &Path, wake: F) -> Option<Self>
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        Self::start_inner(dir, Some(Arc::new(wake)))
+    }
+
+    fn start_inner(dir: &Path, wake: Option<WakeCallback>) -> Option<Self> {
         let (sender, receiver) = channel();
+        let wake_slot: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(wake));
+        let wake_for_watcher = Arc::clone(&wake_slot);
         let mut watcher =
             notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
                 let Ok(event) = result else {
@@ -31,14 +53,33 @@ impl VaultWatch {
                 };
                 if event.paths.iter().any(|path| is_eml(path)) {
                     let _ = sender.send(());
+                    let wake = wake_for_watcher
+                        .lock()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    if let Some(wake) = wake {
+                        wake();
+                    }
                 }
             })
             .ok()?;
         watcher.watch(dir, RecursiveMode::Recursive).ok()?;
         Some(Self {
             receiver,
+            wake: wake_slot,
             _watcher: watcher,
         })
+    }
+
+    /// Attach (or replace) the UI wake callback without restarting the
+    /// watcher thread. Safe to call repeatedly; the latest callback wins.
+    pub fn set_wake<F>(&self, wake: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Ok(mut slot) = self.wake.lock() {
+            *slot = Some(Arc::new(wake));
+        }
     }
 
     /// Drain pending events; `true` when at least one `.eml` changed.
