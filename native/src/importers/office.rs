@@ -32,6 +32,8 @@ pub enum DocumentKind {
     Xlsx,
     Csv,
     Markdown,
+    Pptx,
+    Odt,
     Unknown,
 }
 
@@ -47,6 +49,8 @@ pub fn document_kind(name: &str) -> DocumentKind {
         "xlsx" | "xls" | "xlsb" | "ods" => DocumentKind::Xlsx,
         "csv" => DocumentKind::Csv,
         "md" | "markdown" => DocumentKind::Markdown,
+        "pptx" => DocumentKind::Pptx,
+        "odt" => DocumentKind::Odt,
         _ => DocumentKind::Unknown,
     }
 }
@@ -616,6 +620,9 @@ impl Numbering {
 struct Rel {
     target: String,
     external: bool,
+    /// Relationship `Type` URI (e.g. `…/notesSlide`), used by PPTX import to
+    /// tell slide notes apart from images and hyperlinks.
+    kind: String,
 }
 
 fn parse_styles(bytes: &[u8]) -> HashMap<String, StyleInfo> {
@@ -722,7 +729,15 @@ fn parse_rels(bytes: &[u8]) -> HashMap<String, Rel> {
         let external = node
             .attribute("TargetMode")
             .is_some_and(|mode| mode.eq_ignore_ascii_case("External"));
-        rels.insert(id.to_string(), Rel { target, external });
+        let kind = node.attribute("Type").unwrap_or("").to_string();
+        rels.insert(
+            id.to_string(),
+            Rel {
+                target,
+                external,
+                kind,
+            },
+        );
     }
     rels
 }
@@ -1213,6 +1228,844 @@ impl<'a> DocxCtx<'a> {
         }
         lines.join("\n")
     }
+}
+
+// ---------------------------------------------------------------------------
+// PPTX (zip + roxmltree)
+// ---------------------------------------------------------------------------
+
+/// Hard cap on slides read from one presentation.
+const MAX_PPTX_SLIDES: usize = 2000;
+/// Hard cap on text shapes inspected per slide.
+const MAX_PPTX_SHAPES_PER_SLIDE: usize = 500;
+
+/// Open a zip-backed office container, translating the common zip failures
+/// (corrupt/legacy, encrypted entries) into readable errors for `extension`.
+fn open_zip_container<'a>(
+    bytes: &'a [u8],
+    extension: &str,
+    label: &str,
+) -> Result<ZipArchive<Cursor<&'a [u8]>>, String> {
+    ZipArchive::new(Cursor::new(bytes)).map_err(|err| match &err {
+        ZipError::UnsupportedArchive(message) if is_password_required(message) => {
+            format!("the {label} is password-protected and cannot be imported")
+        }
+        ZipError::InvalidArchive(_) => format!(
+            "the file is not a readable .{extension} (it may be password-protected, encrypted or corrupt)"
+        ),
+        other => format!("could not open the .{extension} archive: {other}"),
+    })
+}
+
+fn zip_entry_names<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Vec<String> {
+    archive
+        .file_names()
+        .filter_map(|name| name.ok().map(|name| name.into_owned()))
+        .collect()
+}
+
+fn parse_xml_part<'a>(raw: &'a [u8], label: &str) -> Result<Document<'a>, String> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| format!("{label} is not valid UTF-8"))?;
+    Document::parse(text.trim_start_matches('\u{feff}'))
+        .map_err(|err| format!("could not parse {label}: {err}"))
+}
+
+/// Directory part of a zip part path (`ppt/slides/slide1.xml` → `ppt/slides`).
+fn part_dir(part: &str) -> &str {
+    match part.rfind('/') {
+        Some(index) => &part[..index],
+        None => "",
+    }
+}
+
+/// `.rels` path for a part (`ppt/slides/slide1.xml` →
+/// `ppt/slides/_rels/slide1.xml.rels`).
+fn rels_path_for(part: &str) -> String {
+    match part.rfind('/') {
+        Some(index) => format!("{}/_rels/{}.rels", &part[..index], &part[index + 1..]),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
+/// Resolve a relationship `Target` relative to `base_dir`, normalising `..`
+/// and `.` segments and refusing absolute/URI targets.
+fn resolve_part_path(base_dir: &str, target: &str) -> Option<String> {
+    let target = target.trim().replace('\\', "/");
+    if target.is_empty() || target.contains("://") || target.starts_with("//") {
+        return None;
+    }
+    let mut segments: Vec<&str> = if target.starts_with('/') || base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir
+            .split('/')
+            .filter(|segment| !segment.is_empty())
+            .collect()
+    };
+    for segment in target.trim_start_matches('/').split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        None
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+/// True when an attribute namespace is an OOXML relationships namespace
+/// (transitional or strict).
+fn is_rel_namespace(namespace: Option<&str>) -> bool {
+    namespace.is_some_and(|namespace| namespace.ends_with("/relationships"))
+}
+
+/// Read an `r:id` / `r:embed`-style attribute, ignoring a same-named
+/// unqualified attribute (e.g. `p:sldId/@id` vs `p:sldId/@r:id`).
+fn rel_attr<'a>(node: Node<'a, '_>, local_name: &str) -> Option<&'a str> {
+    node.attributes()
+        .find(|attribute| {
+            attribute.name() == local_name && is_rel_namespace(attribute.namespace())
+        })
+        .map(|attribute| attribute.value())
+}
+
+/// Visible text of one DrawingML paragraph (`a:p`).
+fn pptx_paragraph_text(para: Node<'_, '_>) -> String {
+    let mut text = String::new();
+    for node in para.descendants().filter(|node| node.is_element()) {
+        match node.tag_name().name() {
+            "t" => {
+                for chunk in node.children().filter_map(|child| child.text()) {
+                    text.push_str(chunk);
+                }
+            }
+            "br" => text.push('\n'),
+            "tab" => text.push('\t'),
+            _ => {}
+        }
+    }
+    text.trim().to_string()
+}
+
+struct PptxParagraph {
+    level: u8,
+    text: String,
+    bullet: bool,
+}
+
+struct PptxShape {
+    placeholder: String,
+    paragraphs: Vec<PptxParagraph>,
+}
+
+fn parse_pptx_shape(shape: Node<'_, '_>) -> PptxShape {
+    let placeholder = shape
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "ph")
+        .map(|ph| ph.attribute("type").unwrap_or("body").to_string())
+        .unwrap_or_default();
+    let mut paragraphs = Vec::new();
+    if let Some(text_body) = child_elem(shape, "txBody") {
+        for para in text_body
+            .children()
+            .filter(|node| node.is_element() && node.tag_name().name() == "p")
+        {
+            let text = pptx_paragraph_text(para);
+            if text.is_empty() {
+                continue;
+            }
+            let props = child_elem(para, "pPr");
+            let level = props
+                .and_then(|props| props.attribute("lvl"))
+                .and_then(|value| value.trim().parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(8);
+            let bullet = props.map_or(true, |props| {
+                !props
+                    .children()
+                    .any(|child| child.is_element() && child.tag_name().name() == "buNone")
+            });
+            paragraphs.push(PptxParagraph {
+                level,
+                text,
+                bullet,
+            });
+        }
+    }
+    PptxShape {
+        placeholder,
+        paragraphs,
+    }
+}
+
+fn collect_pptx_image_rel_ids(root: Node<'_, '_>, out: &mut Vec<String>) {
+    for node in root.descendants().filter(|node| node.is_element()) {
+        let id = match node.tag_name().name() {
+            "blip" => rel_attr(node, "embed").or_else(|| rel_attr(node, "link")),
+            "imagedata" => rel_attr(node, "id"),
+            _ => None,
+        };
+        if let Some(id) = id {
+            let id = id.trim();
+            if !id.is_empty() && !out.iter().any(|existing| existing == id) {
+                out.push(id.to_string());
+            }
+        }
+    }
+}
+
+fn pptx_notes_text(root: Node<'_, '_>) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    for shape in root
+        .descendants()
+        .filter(|node| node.is_element() && node.tag_name().name() == "sp")
+    {
+        let placeholder = shape
+            .descendants()
+            .find(|node| node.is_element() && node.tag_name().name() == "ph")
+            .and_then(|ph| ph.attribute("type"))
+            .unwrap_or("");
+        if matches!(placeholder, "sldNum" | "sldImg" | "dt" | "ftr" | "hdr") {
+            continue;
+        }
+        let Some(text_body) = child_elem(shape, "txBody") else {
+            continue;
+        };
+        for para in text_body
+            .children()
+            .filter(|node| node.is_element() && node.tag_name().name() == "p")
+        {
+            let text = pptx_paragraph_text(para);
+            if !text.is_empty() {
+                lines.push(text);
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+struct PptxContext<'a> {
+    archive: ZipArchive<Cursor<&'a [u8]>>,
+    names: Vec<String>,
+    media_scope: String,
+    media_cids: HashMap<String, String>,
+    media_bytes: usize,
+    attachments: Vec<Attachment>,
+    blocks: Vec<Value>,
+}
+
+impl<'a> PptxContext<'a> {
+    fn read(&mut self, path: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
+        read_zip_entry(&mut self.archive, path, limit)
+    }
+
+    fn read_optional(&mut self, path: &str, limit: u64) -> Option<Vec<u8>> {
+        read_zip_entry(&mut self.archive, path, limit).ok().flatten()
+    }
+
+    fn rels_for(&mut self, part: &str) -> HashMap<String, Rel> {
+        let path = rels_path_for(part);
+        self.read_optional(&path, MAX_AUX_BYTES)
+            .map(|raw| parse_rels(&raw))
+            .unwrap_or_default()
+    }
+
+    /// Import one media relationship as an attachment and return its cid.
+    /// Unsupported formats, missing files, external links and oversized
+    /// media are skipped (never an error, never a panic).
+    fn import_media(
+        &mut self,
+        base_dir: &str,
+        rels: &HashMap<String, Rel>,
+        rel_id: &str,
+    ) -> Option<String> {
+        let rel = rels.get(rel_id)?;
+        if rel.external {
+            return None;
+        }
+        let target = rel.target.clone();
+        let path = resolve_part_path(base_dir, &target)?;
+        if let Some(cid) = self.media_cids.get(&path) {
+            return Some(cid.clone());
+        }
+        if self.media_cids.len() >= MAX_MEDIA_FILES || self.media_bytes >= MAX_MEDIA_TOTAL_BYTES {
+            return None;
+        }
+        let extension = path
+            .rsplit('.')
+            .next()
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        let mime = match extension.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            _ => return None,
+        };
+        let (actual, bytes) = match self.read(&path, MAX_IMAGE_BYTES) {
+            Ok(Some(data)) => (path.clone(), data),
+            _ => {
+                let decoded = percent_decode(&path);
+                if decoded == path {
+                    return None;
+                }
+                match self.read(&decoded, MAX_IMAGE_BYTES) {
+                    Ok(Some(data)) => (decoded, data),
+                    _ => return None,
+                }
+            }
+        };
+        let size_bytes = bytes.len();
+        if size_bytes == 0 || size_bytes > MAX_IMAGE_BYTES as usize {
+            return None;
+        }
+        if self.media_bytes.saturating_add(size_bytes) > MAX_MEDIA_TOTAL_BYTES {
+            return None;
+        }
+        if !image_magic_ok(&extension, &bytes) {
+            return None;
+        }
+        let file_name = actual
+            .rsplit('/')
+            .next()
+            .unwrap_or("image")
+            .to_string();
+        let ordinal = self.attachments.len() + 1;
+        let cid = format!("{}-{ordinal}-{file_name}@capsuleos", self.media_scope);
+        let encoded = BASE64.encode(&bytes);
+        self.attachments.push(Attachment {
+            name: file_name,
+            cid: cid.clone(),
+            mime_type: mime.to_string(),
+            content: String::new(),
+            size_bytes,
+            raw_b64: Some(encoded),
+        });
+        self.media_bytes += size_bytes;
+        self.media_cids.insert(path, cid.clone());
+        Some(cid)
+    }
+
+    fn emit_image(&mut self, base_dir: &str, rels: &HashMap<String, Rel>, rel_id: &str) {
+        if let Some(cid) = self.import_media(base_dir, rels, rel_id) {
+            self.blocks.push(json!({
+                "id": new_block_id("image"),
+                "type": "image",
+                "data": { "cid": format!("cid:{cid}"), "caption": "", "width": 100 }
+            }));
+        }
+    }
+
+    fn emit_slide(&mut self, slide_path: &str, slide_raw: &[u8]) -> Result<(), String> {
+        let doc = parse_xml_part(slide_raw, slide_path)?;
+        let root = doc.root_element();
+        let base_dir = part_dir(slide_path);
+        let slide_rels = self.rels_for(slide_path);
+
+        let mut shapes: Vec<PptxShape> = Vec::new();
+        for shape in root
+            .descendants()
+            .filter(|node| node.is_element() && node.tag_name().name() == "sp")
+            .take(MAX_PPTX_SHAPES_PER_SLIDE)
+        {
+            let parsed = parse_pptx_shape(shape);
+            if !parsed.paragraphs.is_empty() {
+                shapes.push(parsed);
+            }
+        }
+
+        // Title: a `title`/`ctrTitle` placeholder, else the first text shape.
+        let mut title_at: Option<(usize, usize)> = None;
+        for (shape_index, shape) in shapes.iter().enumerate() {
+            if matches!(shape.placeholder.as_str(), "title" | "ctrTitle")
+                && !shape.paragraphs.is_empty()
+            {
+                title_at = Some((shape_index, 0));
+                break;
+            }
+        }
+        if title_at.is_none() {
+            if let Some(shape_index) = shapes.iter().position(|shape| !shape.paragraphs.is_empty())
+            {
+                title_at = Some((shape_index, 0));
+            }
+        }
+
+        if let Some((shape_index, para_index)) = title_at {
+            let text = shapes[shape_index].paragraphs[para_index].text.clone();
+            self.blocks.push(json!({
+                "id": new_block_id("heading"),
+                "type": "heading",
+                "data": { "level": 1, "text": text }
+            }));
+        }
+
+        for (shape_index, shape) in shapes.iter().enumerate() {
+            for (para_index, para) in shape.paragraphs.iter().enumerate() {
+                if title_at == Some((shape_index, para_index)) {
+                    continue;
+                }
+                let indent = "  ".repeat(para.level as usize);
+                let body = if para.bullet {
+                    format!("{indent}• {}", para.text)
+                } else {
+                    format!("{indent}{}", para.text)
+                };
+                self.blocks.push(json!({
+                    "id": new_block_id("paragraph"),
+                    "type": "paragraph",
+                    "data": { "text": body }
+                }));
+            }
+        }
+
+        let mut image_rel_ids: Vec<String> = Vec::new();
+        collect_pptx_image_rel_ids(root, &mut image_rel_ids);
+        for rel_id in image_rel_ids {
+            self.emit_image(base_dir, &slide_rels, &rel_id);
+        }
+
+        // Speaker notes: via the slide's notesSlide relationship, or by the
+        // conventional `notesSlideN.xml` name matching the slide number.
+        let mut notes_path: Option<String> = slide_rels
+            .values()
+            .find(|rel| !rel.external && rel.kind.ends_with("/notesSlide"))
+            .and_then(|rel| resolve_part_path(base_dir, &rel.target));
+        if notes_path.is_none() {
+            if let Some(number) = pptx_part_number(slide_path) {
+                let candidate = format!("ppt/notesSlides/notesSlide{number}.xml");
+                if self
+                    .names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&candidate))
+                {
+                    notes_path = Some(candidate);
+                }
+            }
+        }
+        if let Some(notes_path) = notes_path {
+            if let Some(notes_raw) = self.read_optional(&notes_path, MAX_PART_BYTES) {
+                if let Ok(notes_doc) = parse_xml_part(&notes_raw, &notes_path) {
+                    let notes = pptx_notes_text(notes_doc.root_element());
+                    if !notes.is_empty() {
+                        self.blocks.push(json!({
+                            "id": new_block_id("callout"),
+                            "type": "callout",
+                            "data": {
+                                "title": "Notes",
+                                "content": notes,
+                                "icon": "info",
+                                "tone": "blue"
+                            }
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Trailing number of a slide/notes part name (`slide12.xml` → `12`).
+fn pptx_part_number(part: &str) -> Option<u32> {
+    let stem = part.rsplit('/').next().unwrap_or(part);
+    let digits: String = stem
+        .chars()
+        .skip_while(|ch| !ch.is_ascii_digit())
+        .take_while(|ch| ch.is_ascii_digit())
+        .collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse::<u32>().ok()
+    }
+}
+
+fn pptx_slide_sort_key(name: &str) -> (u32, String) {
+    (
+        pptx_part_number(name).unwrap_or(u32::MAX),
+        name.to_ascii_lowercase(),
+    )
+}
+
+fn pptx_slide_paths(ctx: &mut PptxContext) -> Result<Vec<String>, String> {
+    let presentation_path = "ppt/presentation.xml";
+    let presentation_raw = ctx.read(presentation_path, MAX_PART_BYTES)?;
+    let presentation_rels = if presentation_raw.is_some() {
+        ctx.rels_for(presentation_path)
+    } else {
+        HashMap::new()
+    };
+    let had_presentation = presentation_raw.is_some();
+
+    let mut ordered: Vec<String> = Vec::new();
+    if let Some(raw) = presentation_raw {
+        let doc = parse_xml_part(&raw, presentation_path)?;
+        for slide_id in doc
+            .root_element()
+            .descendants()
+            .filter(|node| node.is_element() && node.tag_name().name() == "sldId")
+        {
+            let Some(rel_id) = rel_attr(slide_id, "id") else {
+                continue;
+            };
+            let Some(rel) = presentation_rels.get(rel_id) else {
+                continue;
+            };
+            if rel.external {
+                continue;
+            }
+            if let Some(path) = resolve_part_path("ppt", &rel.target) {
+                if !ordered.contains(&path) {
+                    ordered.push(path);
+                }
+            }
+        }
+    }
+
+    // Fallback (missing presentation.xml or unlisted slides): enumerate
+    // `ppt/slides/slideN.xml` sorted by N.
+    let mut remaining: Vec<String> = ctx
+        .names
+        .iter()
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.starts_with("ppt/slides/")
+                && lower.ends_with(".xml")
+                && !lower.contains("/_rels/")
+        })
+        .filter(|name| !ordered.iter().any(|path| path.eq_ignore_ascii_case(name)))
+        .cloned()
+        .collect();
+    remaining.sort_by(|left, right| pptx_slide_sort_key(left).cmp(&pptx_slide_sort_key(right)));
+    for path in remaining {
+        if !ordered.contains(&path) {
+            ordered.push(path);
+        }
+    }
+
+    if !had_presentation && ordered.is_empty() {
+        return Err(
+            "not a PowerPoint presentation: ppt/presentation.xml is missing from the archive"
+                .to_string(),
+        );
+    }
+    ordered.truncate(MAX_PPTX_SLIDES);
+    Ok(ordered)
+}
+
+/// Parse a `.pptx` into native blocks: one heading + bullet paragraphs per
+/// slide, speaker notes as a callout, pictures as attachments + image blocks.
+pub fn pptx_to_blocks(bytes: &[u8], source_cid: &str) -> Result<OfficeImport, String> {
+    let archive = open_zip_container(bytes, "pptx", "PowerPoint presentation")?;
+    let mut ctx = PptxContext {
+        archive,
+        names: Vec::new(),
+        media_scope: format!("media-{:016x}", source_hash(source_cid)),
+        media_cids: HashMap::new(),
+        media_bytes: 0,
+        attachments: Vec::new(),
+        blocks: Vec::new(),
+    };
+    ctx.names = zip_entry_names(&mut ctx.archive);
+    let slides = pptx_slide_paths(&mut ctx)?;
+    for slide_path in slides {
+        let Some(slide_raw) = ctx.read(&slide_path, MAX_PART_BYTES)? else {
+            continue;
+        };
+        ctx.emit_slide(&slide_path, &slide_raw)?;
+    }
+    Ok(OfficeImport {
+        blocks: ctx.blocks,
+        attachments: ctx.attachments,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ODT (zip + roxmltree, content.xml)
+// ---------------------------------------------------------------------------
+
+/// Collect the visible text of an ODF element (`text:p`, `text:h`, …).
+fn odt_collect_text(node: Node<'_, '_>, out: &mut String, depth: u8) {
+    if depth > 32 {
+        return;
+    }
+    for child in node.children() {
+        if let Some(text) = child.text() {
+            out.push_str(text);
+            continue;
+        }
+        if !child.is_element() {
+            continue;
+        }
+        match child.tag_name().name() {
+            "s" => {
+                let count = child
+                    .attribute("c")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, 64);
+                out.extend(std::iter::repeat(' ').take(count));
+            }
+            "tab" => out.push('\t'),
+            "line-break" => out.push('\n'),
+            // Comments, footnotes/endnotes and tracked changes are metadata.
+            "annotation" | "annotation-end" | "note" | "tracked-changes" => {}
+            _ => odt_collect_text(child, out, depth + 1),
+        }
+    }
+}
+
+fn odt_collect_cell_parts(node: Node<'_, '_>, parts: &mut Vec<String>, depth: u8) {
+    if depth > 24 {
+        return;
+    }
+    for child in node.children().filter(|child| child.is_element()) {
+        match child.tag_name().name() {
+            // Nested tables are flattened away in a cell's text.
+            "table" => {}
+            "p" | "h" => {
+                let mut text = String::new();
+                odt_collect_text(child, &mut text, 0);
+                let text = text.trim().to_string();
+                if !text.is_empty() {
+                    parts.push(text);
+                }
+            }
+            _ => odt_collect_cell_parts(child, parts, depth + 1),
+        }
+    }
+}
+
+fn odt_cell_text(cell: Node<'_, '_>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    odt_collect_cell_parts(cell, &mut parts, 0);
+    parts.join("\n")
+}
+
+fn odt_collect_table_rows(
+    node: Node<'_, '_>,
+    rows: &mut Vec<Vec<String>>,
+    depth: u8,
+) {
+    if depth > 32 || rows.len() >= MAX_TABLE_ROWS {
+        return;
+    }
+    for child in node.children().filter(|child| child.is_element()) {
+        if rows.len() >= MAX_TABLE_ROWS {
+            break;
+        }
+        match child.tag_name().name() {
+            "table-row" => {
+                let mut cells: Vec<String> = Vec::new();
+                for cell in child.children().filter(|child| child.is_element()) {
+                    if cells.len() >= MAX_TABLE_COLS {
+                        break;
+                    }
+                    match cell.tag_name().name() {
+                        "covered-table-cell" => {
+                            // Placeholder for a column already emitted by a
+                            // preceding `number-columns-spanned` cell.
+                        }
+                        "table-cell" => {
+                            if cells.len() >= MAX_TABLE_COLS {
+                                break;
+                            }
+                            let text = odt_cell_text(cell);
+                            let span = cell
+                                .attribute("number-columns-spanned")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                                .unwrap_or(1)
+                                .clamp(1, MAX_TABLE_COLS);
+                            cells.push(text);
+                            for _ in 1..span {
+                                if cells.len() >= MAX_TABLE_COLS {
+                                    break;
+                                }
+                                cells.push(String::new());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                rows.push(cells);
+            }
+            "table-header-rows" | "table-rows" | "table-row-group" => {
+                odt_collect_table_rows(child, rows, depth + 1);
+            }
+            _ => {}
+        }
+    }
+}
+
+struct OdtContext {
+    source_cid: String,
+    blocks: Vec<Value>,
+}
+
+impl OdtContext {
+    fn emit_paragraph(&mut self, text: &str, prefix: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.blocks.push(json!({
+            "id": new_block_id("paragraph"),
+            "type": "paragraph",
+            "data": { "text": format!("{prefix}{text}") }
+        }));
+    }
+
+    fn emit_heading(&mut self, level: u8, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.blocks.push(json!({
+            "id": new_block_id("heading"),
+            "type": "heading",
+            "data": { "level": level.clamp(1, 3), "text": text }
+        }));
+    }
+
+    fn emit_table(&mut self, table: Node<'_, '_>) {
+        let mut rows: Vec<Vec<String>> = Vec::new();
+        odt_collect_table_rows(table, &mut rows, 0);
+        if rows.is_empty() {
+            return;
+        }
+        for row in rows.iter_mut() {
+            row.truncate(MAX_TABLE_COLS);
+        }
+        let width = rows
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(0)
+            .min(MAX_TABLE_COLS);
+        if width == 0 {
+            return;
+        }
+        for row in rows.iter_mut() {
+            row.truncate(width);
+            row.resize(width, String::new());
+        }
+        trim_grid(&mut rows);
+        if rows.is_empty() {
+            return;
+        }
+        let source_cid = self.source_cid.clone();
+        self.blocks.push(json!({
+            "id": new_block_id("data_grid_view"),
+            "type": "data_grid_view",
+            "data": {
+                "source_cid": source_cid,
+                "view": "table",
+                "rows": rows,
+                "imported_from": "odt",
+            }
+        }));
+    }
+
+    fn walk_list(&mut self, list: Node<'_, '_>, list_depth: usize, recursion: u8) {
+        if recursion > 32 || list_depth > 8 {
+            return;
+        }
+        let indent = "  ".repeat(list_depth);
+        for item in list.children().filter(|child| child.is_element()) {
+            match item.tag_name().name() {
+                "list-item" => {
+                    for child in item.children().filter(|child| child.is_element()) {
+                        match child.tag_name().name() {
+                            "p" | "h" => {
+                                let mut text = String::new();
+                                odt_collect_text(child, &mut text, 0);
+                                self.emit_paragraph(&text, &format!("{indent}• "));
+                            }
+                            "list" => self.walk_list(child, list_depth + 1, recursion + 1),
+                            _ => {}
+                        }
+                    }
+                }
+                "list" => self.walk_list(item, list_depth + 1, recursion + 1),
+                "list-header" => {
+                    for child in item.children().filter(|child| child.is_element()) {
+                        if matches!(child.tag_name().name(), "p" | "h") {
+                            let mut text = String::new();
+                            odt_collect_text(child, &mut text, 0);
+                            self.emit_paragraph(&text, &format!("{indent}• "));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn walk_blocks(&mut self, container: Node<'_, '_>, depth: u8) {
+        if depth > 32 {
+            return;
+        }
+        for child in container.children().filter(|child| child.is_element()) {
+            match child.tag_name().name() {
+                "h" => {
+                    let level = child
+                        .attribute("outline-level")
+                        .and_then(|value| value.trim().parse::<u8>().ok())
+                        .unwrap_or(1);
+                    let mut text = String::new();
+                    odt_collect_text(child, &mut text, 0);
+                    self.emit_heading(level, &text);
+                }
+                "p" => {
+                    let mut text = String::new();
+                    odt_collect_text(child, &mut text, 0);
+                    self.emit_paragraph(&text, "");
+                }
+                "list" => self.walk_list(child, 0, depth + 1),
+                "table" => self.emit_table(child),
+                "section" => self.walk_blocks(child, depth + 1),
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Parse an `.odt` `content.xml` into native blocks: headings, paragraphs,
+/// list items as bullets, tables as inline-rows grids.
+pub fn odt_to_blocks(bytes: &[u8], source_cid: &str) -> Result<OfficeImport, String> {
+    let mut archive = open_zip_container(bytes, "odt", "OpenDocument text")?;
+    let content = read_zip_entry(&mut archive, "content.xml", MAX_PART_BYTES)?
+        .ok_or_else(|| "not an OpenDocument text: content.xml is missing from the archive".to_string())?;
+    let doc = parse_xml_part(&content, "content.xml")?;
+    let root = doc.root_element();
+    let body = if root.tag_name().name() == "text" {
+        root
+    } else {
+        child_elem(root, "body")
+            .and_then(|body| child_elem(body, "text"))
+            .or_else(|| {
+                doc.descendants()
+                    .find(|node| node.is_element() && node.tag_name().name() == "text")
+            })
+            .ok_or_else(|| "the OpenDocument has no text body".to_string())?
+    };
+    let mut ctx = OdtContext {
+        source_cid: source_cid.to_string(),
+        blocks: Vec::new(),
+    };
+    ctx.walk_blocks(body, 0);
+    Ok(OfficeImport {
+        blocks: ctx.blocks,
+        attachments: Vec::new(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1824,6 +2677,321 @@ mod tests {
         assert!(
             err.contains("spreadsheet") || err.contains("workbook"),
             "error should explain the failure: {err}"
+        );
+    }
+
+    // ---- PPTX fixtures ---------------------------------------------------
+
+    const PPTX_PRESENTATION: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:sldIdLst>
+    <p:sldId id="256" r:id="rId2"/>
+    <p:sldId id="257" r:id="rId1"/>
+  </p:sldIdLst>
+</p:presentation>"#;
+
+    const PPTX_PRESENTATION_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide2.xml"/>
+</Relationships>"#;
+
+    const PPTX_SLIDE1: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+  xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <p:cSld>
+    <p:spTree>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>Quarterly Plan</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody>
+          <a:bodyPr/><a:lstStyle/>
+          <a:p><a:pPr lvl="0"/><a:r><a:t>Revenue up</a:t></a:r></a:p>
+          <a:p><a:pPr lvl="1"/><a:r><a:t>Costs down</a:t></a:r></a:p>
+          <a:p><a:pPr lvl="0"><a:buNone/></a:pPr><a:r><a:t>Plain subline</a:t></a:r></a:p>
+          <a:p><a:endParaRPr/></a:p>
+        </p:txBody>
+      </p:sp>
+      <p:pic>
+        <p:nvPicPr><p:cNvPr id="4" name="Picture 1"/><p:cNvPicPr/><p:nvPr/></p:nvPicPr>
+        <p:blipFill><a:blip r:embed="rId3"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>
+        <p:spPr/>
+      </p:pic>
+    </p:spTree>
+  </p:cSld>
+</p:sld>"#;
+
+    const PPTX_SLIDE1_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="https://example.com" TargetMode="External"/>
+</Relationships>"#;
+
+    const PPTX_NOTES1: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="Slide Image"/><p:cNvSpPr/><p:nvPr><p:ph type="sldImg"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody><a:bodyPr/><a:lstStyle/><a:p><a:r><a:t>ignore this</a:t></a:r></a:p></p:txBody>
+      </p:sp>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="3" name="Notes"/><p:cNvSpPr/><p:nvPr><p:ph type="body" idx="1"/></p:nvPr></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody>
+          <a:bodyPr/><a:lstStyle/>
+          <a:p><a:r><a:t>Remember to mention Q4</a:t></a:r></a:p>
+          <a:p><a:r><a:t>Second note line</a:t></a:r></a:p>
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:notes>"#;
+
+    const PPTX_SLIDE2: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+  xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
+  <p:cSld>
+    <p:spTree>
+      <p:sp>
+        <p:nvSpPr><p:cNvPr id="2" name="TextBox 1"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+        <p:spPr/>
+        <p:txBody>
+          <a:bodyPr/><a:lstStyle/>
+          <a:p><a:r><a:t>Fallback Title</a:t></a:r></a:p>
+          <a:p><a:r><a:t>Bullet one</a:t></a:r></a:p>
+        </p:txBody>
+      </p:sp>
+    </p:spTree>
+  </p:cSld>
+</p:sld>"#;
+
+    fn sample_pptx() -> Vec<u8> {
+        let png = tiny_png();
+        build_zip(&[
+            ("[Content_Types].xml", b"<Types/>"),
+            ("ppt/presentation.xml", PPTX_PRESENTATION.as_bytes()),
+            (
+                "ppt/_rels/presentation.xml.rels",
+                PPTX_PRESENTATION_RELS.as_bytes(),
+            ),
+            ("ppt/slides/slide1.xml", PPTX_SLIDE1.as_bytes()),
+            (
+                "ppt/slides/_rels/slide1.xml.rels",
+                PPTX_SLIDE1_RELS.as_bytes(),
+            ),
+            ("ppt/slides/slide2.xml", PPTX_SLIDE2.as_bytes()),
+            ("ppt/notesSlides/notesSlide1.xml", PPTX_NOTES1.as_bytes()),
+            ("ppt/media/image1.png", png.as_slice()),
+        ])
+    }
+
+    #[test]
+    fn document_kind_routes_pptx_and_odt() {
+        assert_eq!(document_kind("Deck.PPTX"), DocumentKind::Pptx);
+        assert_eq!(document_kind("notes.odt"), DocumentKind::Odt);
+        assert_eq!(document_kind("legacy.ppt"), DocumentKind::Unknown);
+        assert_eq!(document_kind("mystery.bin"), DocumentKind::Unknown);
+        // Existing routes stay intact.
+        assert_eq!(document_kind("a.docx"), DocumentKind::Docx);
+        assert_eq!(document_kind("a.ods"), DocumentKind::Xlsx);
+    }
+
+    #[test]
+    fn pptx_slides_titles_bullets_notes_and_images() {
+        let bytes = sample_pptx();
+        let imported = pptx_to_blocks(&bytes, "deck-cid").expect("pptx import");
+        let blocks = &imported.blocks;
+
+        let types: Vec<&str> = blocks.iter().map(block_type).collect();
+        assert_eq!(
+            types,
+            vec![
+                "heading",   // slide2 (presentation order: rId2 first)
+                "paragraph", // "• Bullet one"
+                "heading",   // slide1 title placeholder
+                "paragraph", // "• Revenue up"
+                "paragraph", // "  • Costs down"
+                "paragraph", // "Plain subline" (buNone)
+                "image",
+                "callout", // speaker notes
+            ],
+            "unexpected block sequence: {types:?}"
+        );
+
+        // Slide order follows presentation.xml (slide2 before slide1).
+        assert_eq!(block_text(&blocks[0]), "Fallback Title");
+        assert_eq!(blocks[0]["data"]["level"], 1);
+        assert_eq!(block_text(&blocks[1]), "• Bullet one");
+
+        assert_eq!(block_text(&blocks[2]), "Quarterly Plan");
+        assert_eq!(blocks[2]["data"]["level"], 1);
+        assert_eq!(block_text(&blocks[3]), "• Revenue up");
+        assert_eq!(block_text(&blocks[4]), "  • Costs down");
+        assert_eq!(block_text(&blocks[5]), "Plain subline");
+
+        // Image attachment follows the same scoped-cid convention as DOCX.
+        assert_eq!(imported.attachments.len(), 1);
+        let attachment = &imported.attachments[0];
+        assert_eq!(attachment.name, "image1.png");
+        assert_eq!(attachment.mime_type, "image/png");
+        assert_eq!(attachment.cid, media_cid("deck-cid", 1, "image1.png"));
+        assert_eq!(blocks[6]["data"]["cid"], format!("cid:{}", media_cid("deck-cid", 1, "image1.png")));
+
+        // Speaker notes become a callout; slide-image placeholder is ignored.
+        assert_eq!(blocks[7]["data"]["title"], "Notes");
+        assert_eq!(
+            blocks[7]["data"]["content"],
+            "Remember to mention Q4\nSecond note line"
+        );
+    }
+
+    #[test]
+    fn pptx_rejects_garbage_and_missing_presentation() {
+        let err = pptx_to_blocks(b"not a zip archive", "cid").expect_err("must reject");
+        let lower = err.to_lowercase();
+        assert!(
+            lower.contains("pptx") || lower.contains("zip"),
+            "error should explain the container is unreadable: {err}"
+        );
+
+        let bytes = build_zip(&[("readme.txt", b"hello".as_slice())]);
+        let err = pptx_to_blocks(&bytes, "cid").expect_err("must reject");
+        assert!(
+            err.contains("presentation.xml"),
+            "error should name the missing part: {err}"
+        );
+    }
+
+    // ---- ODT fixtures ----------------------------------------------------
+
+    const ODT_CONTENT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content
+  xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
+  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
+  xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0"
+  office:version="1.3">
+  <office:body>
+    <office:text>
+      <text:h text:outline-level="1">Project Notes</text:h>
+      <text:p>Intro <text:span>with span</text:span> and<text:s text:c="2"/>spacing</text:p>
+      <text:p/>
+      <text:h text:outline-level="5">Deep Heading</text:h>
+      <text:list>
+        <text:list-item><text:p>First item</text:p></text:list-item>
+        <text:list-item>
+          <text:p>Second item</text:p>
+          <text:list>
+            <text:list-item><text:p>Nested item</text:p></text:list-item>
+          </text:list>
+        </text:list-item>
+      </text:list>
+      <table:table>
+        <table:table-header-rows>
+          <table:table-row>
+            <table:table-cell><text:p>Name</text:p></table:table-cell>
+            <table:table-cell><text:p>Qty</text:p></table:table-cell>
+          </table:table-row>
+        </table:table-header-rows>
+        <table:table-row>
+          <table:table-cell><text:p>Widget</text:p></table:table-cell>
+          <table:table-cell><text:p>3</text:p></table:table-cell>
+        </table:table-row>
+        <table:table-row>
+          <table:table-cell table:number-columns-spanned="2"><text:p>Wide</text:p></table:table-cell>
+          <table:covered-table-cell/>
+        </table:table-row>
+      </table:table>
+    </office:text>
+  </office:body>
+</office:document-content>"#;
+
+    fn sample_odt() -> Vec<u8> {
+        build_zip(&[
+            (
+                "mimetype",
+                b"application/vnd.oasis.opendocument.text".as_slice(),
+            ),
+            ("content.xml", ODT_CONTENT.as_bytes()),
+        ])
+    }
+
+    #[test]
+    fn odt_content_headings_paragraphs_lists_and_tables() {
+        let bytes = sample_odt();
+        let imported = odt_to_blocks(&bytes, "odt-cid").expect("odt import");
+        let blocks = &imported.blocks;
+        assert!(imported.attachments.is_empty());
+
+        let types: Vec<&str> = blocks.iter().map(block_type).collect();
+        assert_eq!(
+            types,
+            vec![
+                "heading",
+                "paragraph",
+                "heading",
+                "paragraph",
+                "paragraph",
+                "paragraph",
+                "data_grid_view",
+            ],
+            "unexpected block sequence: {types:?}"
+        );
+
+        assert_eq!(block_text(&blocks[0]), "Project Notes");
+        assert_eq!(blocks[0]["data"]["level"], 1);
+        assert_eq!(block_text(&blocks[1]), "Intro with span and  spacing");
+        // outline-level 5 clamps to the supported heading depth.
+        assert_eq!(block_text(&blocks[2]), "Deep Heading");
+        assert_eq!(blocks[2]["data"]["level"], 3);
+        assert_eq!(block_text(&blocks[3]), "• First item");
+        assert_eq!(block_text(&blocks[4]), "• Second item");
+        assert_eq!(block_text(&blocks[5]), "  • Nested item");
+
+        let table = &blocks[6];
+        assert_eq!(table["data"]["imported_from"], "odt");
+        assert_eq!(table["data"]["source_cid"], "odt-cid");
+        assert_eq!(table["data"]["view"], "table");
+        assert_eq!(
+            table["data"]["rows"],
+            json!([
+                ["Name", "Qty"],
+                ["Widget", "3"],
+                ["Wide", ""],
+            ])
+        );
+    }
+
+    #[test]
+    fn odt_rejects_garbage_missing_and_malformed_content() {
+        let err = odt_to_blocks(b"not a zip archive", "cid").expect_err("must reject");
+        let lower = err.to_lowercase();
+        assert!(
+            lower.contains("odt") || lower.contains("zip"),
+            "error should explain the container is unreadable: {err}"
+        );
+
+        let bytes = build_zip(&[("styles.xml", b"<x/>".as_slice())]);
+        let err = odt_to_blocks(&bytes, "cid").expect_err("must reject");
+        assert!(
+            err.contains("content.xml"),
+            "error should name the missing part: {err}"
+        );
+
+        let bytes = build_zip(&[("content.xml", b"<office:document-content".as_slice())]);
+        let err = odt_to_blocks(&bytes, "cid").expect_err("must reject");
+        assert!(
+            err.contains("content.xml"),
+            "parse error should name the broken part: {err}"
         );
     }
 }

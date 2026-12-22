@@ -42,7 +42,9 @@ pub struct Bm25Index {
     /// doc -> term -> term frequency
     doc_tf: HashMap<String, HashMap<String, f32>>,
     doc_lengths: HashMap<String, f32>,
-    total_length: f32,
+    /// Kept in f64 so integer token counts sum exactly and incremental updates
+    /// match a from-scratch rebuild without floating-point drift.
+    total_length: f64,
     /// Terms sorted once per reindex so prefix scans stay predictable.
     sorted_terms: Vec<String>,
 }
@@ -66,7 +68,7 @@ impl Bm25Index {
         if self.doc_lengths.is_empty() {
             0.0
         } else {
-            self.total_length / self.doc_lengths.len() as f32
+            (self.total_length / self.doc_lengths.len() as f64) as f32
         }
     }
 
@@ -99,16 +101,26 @@ impl Bm25Index {
             self.sorted_terms = self.postings.keys().cloned().collect();
             self.sorted_terms.sort();
         }
-        self.total_length += tokens.len() as f32;
+        self.total_length += tokens.len() as f64;
         self.doc_lengths.insert(id.to_string(), tokens.len() as f32);
         self.doc_tf.insert(id.to_string(), counts);
+    }
+
+    /// Incrementally re-index one document from raw text.
+    ///
+    /// Removes the old postings, term frequencies and length for `id`, then
+    /// tokenizes `text` with the same [`tokenize`] rules as a full rebuild.
+    /// Empty text keeps the document registered with length zero, matching
+    /// `add(id, tokenize(""))`.
+    pub fn replace_doc(&mut self, id: &str, text: &str) {
+        self.add(id, tokenize(text));
     }
 
     pub fn remove(&mut self, id: &str) {
         let Some(counts) = self.doc_tf.remove(id) else {
             return;
         };
-        self.total_length -= self.doc_lengths.remove(id).unwrap_or(0.0);
+        self.total_length -= self.doc_lengths.remove(id).unwrap_or(0.0) as f64;
         for term in counts.keys() {
             if let Some(docs) = self.postings.get_mut(term) {
                 docs.remove(id);
@@ -630,5 +642,128 @@ mod tests {
         assert!(related(&index, "a", &ids, 0.0, 0).is_empty());
         let isolated = related(&index, "c", &ids, 0.0, 5);
         assert!(isolated.is_empty(), "no shared terms means no neighbours");
+    }
+
+    fn build_index(docs: &[(&str, &str)]) -> Bm25Index {
+        let mut index = Bm25Index::default();
+        for (id, text) in docs {
+            index.add(id, tokenize(text));
+        }
+        index
+    }
+
+    fn assert_same_ranking(incremental: &Bm25Index, rebuilt: &Bm25Index, queries: &[&str]) {
+        assert_eq!(incremental.doc_count(), rebuilt.doc_count());
+        assert_eq!(incremental.term_count(), rebuilt.term_count());
+        assert!(
+            (incremental.avg_doc_length() - rebuilt.avg_doc_length()).abs() <= 1e-6,
+            "avgdl {} vs {}",
+            incremental.avg_doc_length(),
+            rebuilt.avg_doc_length()
+        );
+        for query in queries {
+            let left = incremental.rank(query);
+            let right = rebuilt.rank(query);
+            let left_top: Vec<&Hit> = left.iter().take(20).collect();
+            let right_top: Vec<&Hit> = right.iter().take(20).collect();
+            assert_eq!(left_top.len(), right_top.len(), "hit count for `{}`", query);
+            for (a, b) in left_top.iter().zip(right_top.iter()) {
+                assert_eq!(a.id, b.id, "ranking order for `{}`", query);
+                assert!(
+                    (a.score - b.score).abs() <= 1e-6,
+                    "score for `{}` on `{}`: {} vs {}",
+                    a.id,
+                    query,
+                    a.score,
+                    b.score
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn replace_doc_matches_full_rebuild() {
+        let docs = vec![
+            ("a", "mmap arena allocator zero copy vault"),
+            ("b", "allocator latency budget and mmap experiments"),
+            ("c", "цветы и кофе"),
+            (
+                "d",
+                "Память отображается в адресное пространство, заголовки лениво",
+            ),
+            ("e", "vault snapshot allocator arena latency"),
+            ("f", "zero copy reader maps headers lazily"),
+        ];
+        let replacement = "инкрементальный индекс памяти mmap latency allocator";
+        let mut incremental = build_index(&docs);
+        incremental.replace_doc("b", replacement);
+
+        let mut expected = docs.clone();
+        for (id, text) in &mut expected {
+            if *id == "b" {
+                *text = replacement;
+            }
+        }
+        let rebuilt = build_index(&expected);
+
+        assert_same_ranking(
+            &incremental,
+            &rebuilt,
+            &[
+                "allocator",
+                "alloc",
+                "mmap latency",
+                "памяти",
+                "память",
+                "vault arena zero",
+                "кофе",
+                "budget experiments",
+                "индекс",
+            ],
+        );
+        assert!(incremental
+            .rank("budget")
+            .iter()
+            .all(|hit| hit.id != "b"));
+    }
+
+    #[test]
+    fn replace_doc_with_empty_text_and_remove() {
+        let docs = vec![
+            ("a", "mmap arena allocator zero copy vault"),
+            ("b", "allocator latency budget and mmap experiments"),
+            ("c", "цветы и кофе"),
+        ];
+        let mut index = build_index(&docs);
+        index.replace_doc("a", "");
+        assert!(index.rank("allocator").iter().all(|hit| hit.id != "a"));
+        assert!(index.rank("mmap").iter().all(|hit| hit.id != "a"));
+        assert_eq!(index.doc_count(), docs.len());
+        assert_eq!(index.df("arena"), 0);
+        assert_eq!(index.df("zero"), 0);
+        assert_eq!(index.df("copy"), 0);
+        assert_eq!(index.df("vault"), 0);
+
+        let empty_docs = vec![
+            ("a", ""),
+            ("b", "allocator latency budget and mmap experiments"),
+            ("c", "цветы и кофе"),
+        ];
+        let rebuilt = build_index(&empty_docs);
+        assert_same_ranking(
+            &index,
+            &rebuilt,
+            &["allocator", "цветы", "mmap", "кофе", "vault"],
+        );
+
+        index.remove("b");
+        let after_remove = vec![("a", ""), ("c", "цветы и кофе")];
+        let rebuilt_after_remove = build_index(&after_remove);
+        assert_same_ranking(
+            &index,
+            &rebuilt_after_remove,
+            &["цветы", "allocator", "кофе"],
+        );
+        assert_eq!(index.doc_count(), 2);
     }
 }

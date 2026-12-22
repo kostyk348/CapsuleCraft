@@ -39,8 +39,8 @@ pub fn classify_drop(path: &Path) -> DropKind {
         Some("eml") => DropKind::Eml,
         Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") => DropKind::Image,
         Some(
-            "pdf" | "drawio" | "docx" | "xlsx" | "xls" | "xlsb" | "ods" | "csv" | "md"
-            | "markdown",
+            "pdf" | "drawio" | "docx" | "pptx" | "odt" | "xlsx" | "xls" | "xlsb" | "ods"
+            | "csv" | "md" | "markdown",
         ) => DropKind::Document,
         _ => DropKind::Other,
     }
@@ -105,6 +105,8 @@ mod tests {
             "report.pdf",
             "arch.drawio",
             "spec.docx",
+            "deck.pptx",
+            "minutes.odt",
             "budget.xlsx",
             "legacy.xls",
             "sheet.ods",

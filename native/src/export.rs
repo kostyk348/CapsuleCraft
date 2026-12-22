@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::mime::{block_type, Capsule};
+use crate::mime::{block_type, Attachment, Capsule};
 
 /// Render one page as Markdown.
 pub fn page_markdown(capsule: &Capsule) -> String {
@@ -53,6 +53,813 @@ pub fn page_markdown(capsule: &Capsule) -> String {
         out.pop();
     }
     out
+}
+
+/// Render one page as a self-contained HTML document.
+///
+/// The output is a complete `<!DOCTYPE html>` document with an inline
+/// stylesheet (neutral light/dark via `prefers-color-scheme`), no external
+/// resources and UTF-8 metadata. Block text and attributes are HTML-escaped;
+/// image attachments are embedded as `data:` URIs from `raw_b64`.
+///
+/// Math blocks are rendered as their escaped LaTeX source (`$…$` for inline,
+/// `$$…$$` for display) — an honest fallback, not a typeset formula.
+pub fn page_html(capsule: &Capsule) -> String {
+    let title = if capsule.subject.trim().is_empty() {
+        "Untitled"
+    } else {
+        capsule.subject.trim()
+    };
+    let title_html = html_escape(title);
+    let from_html = html_escape(capsule.from.trim());
+    let date_html = html_escape(capsule.date.trim());
+
+    let mut tags_html = String::new();
+    if !capsule.tags.is_empty() {
+        tags_html.push_str("<p class=\"tags\">");
+        for (index, tag) in capsule.tags.iter().enumerate() {
+            if index > 0 {
+                tags_html.push(' ');
+            }
+            tags_html.push_str("<span class=\"tag\">#");
+            tags_html.push_str(&html_escape(tag));
+            tags_html.push_str("</span>");
+        }
+        tags_html.push_str("</p>\n");
+    }
+
+    let mut body = String::new();
+    for block in &capsule.blocks {
+        render_html_block(block, &capsule.attachments, &mut body);
+    }
+
+    let mut attachments_html = String::new();
+    if !capsule.attachments.is_empty() {
+        attachments_html.push_str("<section class=\"attachments\">\n<h2>Attachments</h2>\n<ul>\n");
+        for attachment in &capsule.attachments {
+            attachments_html.push_str("<li>");
+            if attachment.mime_type.trim().to_ascii_lowercase().starts_with("image/") {
+                if let Some(uri) = image_data_uri(attachment) {
+                    attachments_html.push_str(&format!(
+                        "<img class=\"attachment-thumb\" src=\"{}\" alt=\"{}\"> ",
+                        html_escape(&uri),
+                        html_escape(&attachment.name)
+                    ));
+                }
+            }
+            attachments_html.push_str(&format!(
+                "<code>{}</code> — {} · {} bytes</li>\n",
+                html_escape(&attachment.name),
+                html_escape(attachment.mime_type.trim()),
+                attachment.size_bytes
+            ));
+        }
+        attachments_html.push_str("</ul>\n</section>\n");
+    }
+
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title_html}</title>
+<style>
+{style}
+</style>
+</head>
+<body>
+<main class="page">
+<header class="page-header">
+<h1 class="doc-title">{title_html}</h1>
+<p class="meta"><span class="from">{from_html}</span> · <span class="date">{date_html}</span></p>
+{tags_html}</header>
+{body}{attachments_html}</main>
+</body>
+</html>
+"#,
+        style = HTML_STYLE
+    )
+}
+
+/// Inline stylesheet: neutral light/dark palette, readable prose, no external
+/// URLs or `@import`.
+const HTML_STYLE: &str = r##"
+:root {
+  color-scheme: light dark;
+  --bg: #f4f5f7;
+  --surface: #ffffff;
+  --surface-2: #eef1f5;
+  --ink: #1b2027;
+  --muted: #5a6472;
+  --faint: #8a94a3;
+  --border: #dce1e8;
+  --accent: #2f6fed;
+  --accent-soft: #e8f0fe;
+  --code-bg: #f0f2f6;
+  --code-ink: #1b2027;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0f1216;
+    --surface: #171b21;
+    --surface-2: #1e242c;
+    --ink: #e6e9ee;
+    --muted: #a8b2c0;
+    --faint: #778291;
+    --border: #2a323d;
+    --accent: #7aa7ff;
+    --accent-soft: #1b2740;
+    --code-bg: #12171e;
+    --code-ink: #dbe3ee;
+  }
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, "Noto Sans", sans-serif;
+  font-size: 16px;
+  line-height: 1.65;
+}
+.page {
+  max-width: 840px;
+  min-height: 100vh;
+  margin: 0 auto;
+  padding: 40px 28px 64px;
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+}
+.page-header { margin-bottom: 28px; padding-bottom: 18px; border-bottom: 1px solid var(--border); }
+.doc-title { margin: 0 0 10px; font-size: 2rem; line-height: 1.2; letter-spacing: -0.01em; }
+.meta { margin: 0 0 8px; color: var(--muted); font-size: 0.9rem; }
+.tags { margin: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.tag {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+h1, h2, h3 { margin: 1.6em 0 0.55em; line-height: 1.25; letter-spacing: -0.01em; }
+h1 { font-size: 1.7rem; }
+h2 { font-size: 1.4rem; }
+h3 { font-size: 1.15rem; }
+p { margin: 0.75em 0; }
+a { color: var(--accent); }
+code {
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+  background: var(--code-bg);
+  color: var(--code-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.9em;
+}
+pre {
+  margin: 1em 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--code-bg);
+  line-height: 1.5;
+}
+pre code { padding: 0; background: transparent; font-size: 0.88rem; white-space: pre; }
+.code-output { border-left: 3px solid var(--accent); }
+.code-error { border-left: 3px solid #dc2626; color: #dc2626; }
+.wikilink { color: var(--accent); text-decoration: underline; text-decoration-style: dotted; }
+.task-title { margin-top: 1.2em; }
+.task-list { margin: 0.6em 0 1.2em; padding: 0; list-style: none; }
+.task-item { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0.3em 0; }
+.task-item label { display: inline-flex; align-items: baseline; gap: 8px; }
+.task-item input[type="checkbox"] { margin: 0; transform: translateY(1px); accent-color: var(--accent); }
+.task-item.is-done .task-text { color: var(--muted); text-decoration: line-through; }
+.task-meta { color: var(--faint); font-size: 0.82rem; }
+blockquote {
+  margin: 1em 0;
+  padding: 12px 16px;
+  border-left: 4px solid var(--accent);
+  border-radius: 0 8px 8px 0;
+  background: var(--accent-soft);
+}
+blockquote p { margin: 0.25em 0; }
+.callout-title { margin-top: 0; font-weight: 700; }
+.callout-emerald { border-left-color: #10b981; }
+.callout-amber { border-left-color: #f59e0b; }
+.callout-purple { border-left-color: #a78bfa; }
+.callout-rose { border-left-color: #fb7185; }
+.math { font-family: "Cambria Math", "STIX Two Math", "Latin Modern Math", Georgia, serif; }
+.math code { padding: 0; background: transparent; font-family: inherit; font-size: 1em; }
+.math-display {
+  margin: 1em 0;
+  padding: 12px 16px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  text-align: center;
+}
+.math-inline { display: inline; }
+.table-meta { margin: 1.2em 0 0.4em; color: var(--muted); font-size: 0.88rem; }
+.table-wrap { margin: 0.6em 0 1.2em; overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; font-size: 0.93rem; }
+th, td { padding: 7px 10px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+th { background: var(--surface-2); font-weight: 700; }
+tbody tr:nth-child(even) td { background: var(--surface-2); }
+.grid-missing { color: var(--muted); }
+figure.image-block { max-width: 100%; margin: 1.2em 0; }
+figure.image-block img { display: block; max-width: 100%; height: auto; border: 1px solid var(--border); border-radius: 6px; }
+figcaption { margin-top: 6px; color: var(--muted); font-size: 0.88rem; }
+.image-placeholder {
+  padding: 14px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+.pdf-embed, .audio-note, .canvas-embed, .ai-opponent, .diagram-embed { margin: 1em 0; }
+.diagram-caption { margin-bottom: 0.4em; }
+.canvas-elements { margin: 0.4em 0 1em; }
+.element-kind { color: var(--muted); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.attachments { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); }
+.attachments h2 { margin-top: 0; }
+.attachments ul { padding-left: 1.2em; }
+.attachment-thumb {
+  max-width: 160px;
+  max-height: 120px;
+  margin-right: 6px;
+  vertical-align: middle;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+@media (max-width: 640px) {
+  .page { padding: 22px 16px 40px; border: 0; }
+  .doc-title { font-size: 1.55rem; }
+}
+@media print {
+  :root { color-scheme: light; }
+  body { background: #fff; color: #111; }
+  .page { max-width: none; padding: 0; border: 0; }
+  pre, blockquote, table, figure { break-inside: avoid; }
+}
+"##;
+
+/// Escape `&`, `<`, `>`, `"` and `'` for use in HTML text and attributes.
+fn html_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        push_html_escaped(&mut out, ch);
+    }
+    out
+}
+
+fn push_html_escaped(out: &mut String, ch: char) {
+    match ch {
+        '&' => out.push_str("&amp;"),
+        '<' => out.push_str("&lt;"),
+        '>' => out.push_str("&gt;"),
+        '"' => out.push_str("&quot;"),
+        '\'' => out.push_str("&#39;"),
+        other => out.push(other),
+    }
+}
+
+fn data_str<'a>(data: &'a Value, key: &str) -> &'a str {
+    data.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+/// Minimal inline rich-text rendering: escapes everything first and turns
+/// `[[wiki]]` into a visible wikilink span, `` `code` `` into `<code>`,
+/// `**bold**` into `<strong>` and `_italic_`/`*italic*` into `<em>`.
+/// Newlines become `<br>`. No raw HTML from the page ever passes through.
+fn inline_html(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut i = 0usize;
+    while i < text.len() {
+        let tail = &text[i..];
+
+        if tail.starts_with("[[") {
+            if let Some(end) = tail[2..].find("]]") {
+                let inner = &tail[2..2 + end];
+                if !inner.trim().is_empty() && !inner.contains('[') && !inner.contains(']') {
+                    out.push_str("<span class=\"wikilink\">[[");
+                    out.push_str(&html_escape(inner));
+                    out.push_str("]]</span>");
+                    i += 2 + end + 2;
+                    continue;
+                }
+            }
+        }
+
+        if tail.starts_with('`') {
+            if let Some(end) = tail[1..].find('`') {
+                let inner = &tail[1..1 + end];
+                if !inner.is_empty() {
+                    out.push_str("<code>");
+                    out.push_str(&html_escape(inner));
+                    out.push_str("</code>");
+                    i += 1 + end + 1;
+                    continue;
+                }
+            }
+        }
+
+        if tail.starts_with("**") {
+            if let Some(end) = tail[2..].find("**") {
+                let inner = &tail[2..2 + end];
+                if !inner.is_empty() {
+                    out.push_str("<strong>");
+                    out.push_str(&inline_html(inner));
+                    out.push_str("</strong>");
+                    i += 2 + end + 2;
+                    continue;
+                }
+            }
+        }
+
+        let marker = tail.chars().next().unwrap_or('\0');
+        if (marker == '_' || marker == '*')
+            && !tail.starts_with("**")
+            && text[..i]
+                .chars()
+                .next_back()
+                .map_or(true, |prev| !prev.is_alphanumeric())
+        {
+            if let Some(end) = tail[1..].find(marker) {
+                let inner = &tail[1..1 + end];
+                let first_ws = inner.chars().next().is_some_and(char::is_whitespace);
+                let last_ws = inner.chars().next_back().is_some_and(char::is_whitespace);
+                if !inner.is_empty() && !first_ws && !last_ws && !inner.contains('\n') {
+                    out.push_str("<em>");
+                    out.push_str(&inline_html(inner));
+                    out.push_str("</em>");
+                    i += 1 + end + 1;
+                    continue;
+                }
+            }
+        }
+
+        let ch = tail.chars().next().unwrap();
+        if ch == '\n' {
+            out.push_str("<br>\n");
+        } else {
+            push_html_escaped(&mut out, ch);
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Resolve a block's `cid`/`source_cid` (with or without `cid:` / `<…>`) to
+/// an attachment, matching the same tolerance as the grid and image blocks.
+fn attachment_for_cid<'a>(attachments: &'a [Attachment], raw: &str) -> Option<&'a Attachment> {
+    let trimmed = raw.trim();
+    let clean = trimmed
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim_start_matches("cid:")
+        .trim();
+    if clean.is_empty() {
+        return None;
+    }
+    attachments.iter().find(|attachment| {
+        let cid = attachment.cid.trim();
+        cid == clean
+            || cid.trim_start_matches("cid:") == clean
+            || attachment.name == clean
+            || attachment.name.eq_ignore_ascii_case(clean)
+    })
+}
+
+/// Build a `data:` URI for an image attachment from its stored base64 bytes.
+/// Returns `None` when no raw bytes are available (placeholder is used).
+fn image_data_uri(attachment: &Attachment) -> Option<String> {
+    let raw = attachment.raw_b64.as_deref()?;
+    let compact: String = raw.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+    if compact.is_empty()
+        || !compact
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '-' | '_'))
+    {
+        return None;
+    }
+    let lowered = attachment.mime_type.trim().to_ascii_lowercase();
+    let mime = if lowered.starts_with("image/")
+        && lowered
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '+' | '.' | '-'))
+    {
+        lowered
+    } else {
+        "image/png".to_string()
+    };
+    Some(format!("data:{mime};base64,{compact}"))
+}
+
+fn table_cell_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Render a `data_grid_view` table (inline rows or CSV attachment) as HTML.
+fn html_table(rows: &[Vec<String>]) -> String {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return String::new();
+    }
+    let mut out = String::from("<div class=\"table-wrap\">\n<table>\n");
+    for (row_index, row) in rows.iter().enumerate() {
+        if row_index == 0 {
+            out.push_str("<thead>\n");
+        } else if row_index == 1 {
+            out.push_str("<tbody>\n");
+        }
+        out.push_str("<tr>");
+        for column in 0..columns {
+            let raw = row.get(column).map(String::as_str).unwrap_or("");
+            let normalized = raw.replace("\r\n", "\n").replace('\r', "");
+            let escaped = html_escape(normalized.trim()).replace('\n', "<br>");
+            if row_index == 0 {
+                out.push_str("<th scope=\"col\">");
+            } else {
+                out.push_str("<td>");
+            }
+            out.push_str(&escaped);
+            if row_index == 0 {
+                out.push_str("</th>");
+            } else {
+                out.push_str("</td>");
+            }
+        }
+        out.push_str("</tr>\n");
+        if row_index == 0 {
+            out.push_str("</thead>\n");
+        }
+    }
+    if rows.len() > 1 {
+        out.push_str("</tbody>\n");
+    }
+    out.push_str("</table>\n</div>\n");
+    out
+}
+
+fn render_html_block(block: &Value, attachments: &[Attachment], out: &mut String) {
+    let kind = block_type(block).to_string();
+    let data = block.get("data").cloned().unwrap_or(Value::Null);
+
+    match kind.as_str() {
+        "heading" => {
+            let level = data
+                .get("level")
+                .and_then(Value::as_u64)
+                .unwrap_or(1)
+                .clamp(1, 3);
+            let body = data_str(&data, "text").trim();
+            out.push_str(&format!("<h{level}>{}</h{level}>\n", inline_html(body)));
+        }
+        "paragraph" => {
+            let body = data_str(&data, "text").trim();
+            if !body.is_empty() {
+                out.push_str("<p>");
+                out.push_str(&inline_html(body));
+                out.push_str("</p>\n");
+            }
+        }
+        "todo_list" => {
+            let title = data_str(&data, "title").trim();
+            if !title.is_empty() {
+                out.push_str(&format!(
+                    "<h3 class=\"task-title\">{}</h3>\n",
+                    inline_html(title)
+                ));
+            }
+            if let Some(items) = data.get("items").and_then(Value::as_array) {
+                out.push_str("<ul class=\"task-list\">\n");
+                for item in items {
+                    let checked = item
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .map(|status| status == "done")
+                        .or_else(|| item.get("done").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    let label = item.get("text").and_then(Value::as_str).unwrap_or("");
+                    out.push_str("<li class=\"task-item");
+                    if checked {
+                        out.push_str(" is-done");
+                    }
+                    out.push_str("\"><label><input type=\"checkbox\" disabled");
+                    if checked {
+                        out.push_str(" checked");
+                    }
+                    out.push_str("> <span class=\"task-text\">");
+                    out.push_str(&inline_html(label));
+                    out.push_str("</span></label>");
+
+                    let mut meta: Vec<String> = Vec::new();
+                    if let Some(due) = item.get("due").and_then(Value::as_str) {
+                        let due = due.trim();
+                        if !due.is_empty() {
+                            meta.push(format!("due {due}"));
+                        }
+                    }
+                    if let Some(days) = item.get("remindDaysBefore").and_then(Value::as_i64) {
+                        if days >= 0 {
+                            meta.push(format!("remind {days}d before"));
+                        }
+                    }
+                    if let Some(priority) = item.get("priority").and_then(Value::as_str) {
+                        let priority = priority.trim();
+                        if !priority.is_empty() && priority != "normal" {
+                            meta.push(priority.to_string());
+                        }
+                    }
+                    if !meta.is_empty() {
+                        out.push_str(" <span class=\"task-meta\">(");
+                        for (index, entry) in meta.iter().enumerate() {
+                            if index > 0 {
+                                out.push_str(", ");
+                            }
+                            out.push_str(&html_escape(entry));
+                        }
+                        out.push_str(")</span>");
+                    }
+                    out.push_str("</li>\n");
+                }
+                out.push_str("</ul>\n");
+            }
+        }
+        "callout" => {
+            let tone = match data_str(&data, "tone").trim() {
+                "emerald" => "emerald",
+                "amber" => "amber",
+                "purple" => "purple",
+                "rose" => "rose",
+                _ => "blue",
+            };
+            let title = data_str(&data, "title").trim();
+            let mut content = data_str(&data, "content");
+            if content.trim().is_empty() {
+                content = data_str(&data, "text");
+            }
+            out.push_str(&format!("<blockquote class=\"callout callout-{tone}\">\n"));
+            if !title.is_empty() {
+                out.push_str(&format!(
+                    "<p class=\"callout-title\">{}</p>\n",
+                    inline_html(title)
+                ));
+            }
+            if !content.trim().is_empty() {
+                out.push_str(&format!("<p>{}</p>\n", inline_html(content.trim())));
+            }
+            out.push_str("</blockquote>\n");
+        }
+        "code_repl" | "code" => {
+            let language = data_str(&data, "language").trim();
+            let code = data_str(&data, "code");
+            out.push_str(&format!(
+                "<pre class=\"code-block\" data-language=\"{}\"><code>{}</code></pre>\n",
+                html_escape(language),
+                html_escape(code)
+            ));
+            if let Some(output) = data.get("output").and_then(Value::as_str) {
+                if !output.trim().is_empty() {
+                    out.push_str(&format!(
+                        "<pre class=\"code-output\"><code>{}</code></pre>\n",
+                        html_escape(output)
+                    ));
+                }
+            }
+            if let Some(error) = data.get("error").and_then(Value::as_str) {
+                if !error.trim().is_empty() {
+                    out.push_str(&format!(
+                        "<pre class=\"code-error\"><code>{}</code></pre>\n",
+                        html_escape(error)
+                    ));
+                }
+            }
+        }
+        "data_grid_view" => {
+            let source = data_str(&data, "source_cid").trim();
+            let sheet = data_str(&data, "sheet").trim();
+            let truncated = data
+                .get("truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            out.push_str("<div class=\"table-meta\">📊 <strong>Data table</strong>");
+            if !sheet.is_empty() {
+                out.push_str(&format!(" — sheet: {}", html_escape(sheet)));
+            }
+            if !source.is_empty() {
+                out.push_str(&format!(" · source: <code>{}</code>", html_escape(source)));
+            }
+            if truncated {
+                out.push_str(" · <span class=\"truncated\">truncated</span>");
+            }
+            out.push_str("</div>\n");
+
+            let inline_rows = data
+                .get("rows")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| {
+                            row.as_array()
+                                .map(|cells| cells.iter().map(table_cell_text).collect::<Vec<_>>())
+                                .unwrap_or_default()
+                        })
+                        .collect::<Vec<Vec<String>>>()
+                })
+                .filter(|rows| rows.iter().any(|row| !row.is_empty()));
+
+            let csv_rows = if inline_rows.is_none() {
+                attachment_for_cid(attachments, source).and_then(|attachment| {
+                    let parsed = crate::blocks::parse_csv(&attachment.content);
+                    if parsed.is_empty() {
+                        None
+                    } else {
+                        Some(parsed)
+                    }
+                })
+            } else {
+                None
+            };
+
+            match inline_rows.or(csv_rows) {
+                Some(rows) => out.push_str(&html_table(&rows)),
+                None => {
+                    let missing = if source.is_empty() { "none" } else { source };
+                    out.push_str(&format!(
+                        "<p class=\"grid-missing\">Data table — source attachment: <code>{}</code></p>\n",
+                        html_escape(missing)
+                    ));
+                }
+            }
+        }
+        "math" => {
+            let body = data_str(&data, "content").trim();
+            if body.is_empty() {
+                return;
+            }
+            let display = data
+                .get("display")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if display {
+                out.push_str("<div class=\"math math-display\" role=\"math\"><code>$$");
+                out.push_str(&html_escape(body));
+                out.push_str("$$</code></div>\n");
+            } else {
+                out.push_str("<span class=\"math math-inline\" role=\"math\"><code>$");
+                out.push_str(&html_escape(body));
+                out.push_str("$</code></span>\n");
+            }
+        }
+        "image" => {
+            let raw_cid = data_str(&data, "cid");
+            let caption = data_str(&data, "caption").trim();
+            let width = data
+                .get("width")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(1, 100);
+            let attachment = attachment_for_cid(attachments, raw_cid)
+                .filter(|attachment| attachment.mime_type.trim().to_ascii_lowercase().starts_with("image/"));
+
+            out.push_str(&format!("<figure class=\"image-block\" style=\"width: {width}%\">\n"));
+            match attachment {
+                Some(attachment) => {
+                    let alt = if caption.is_empty() {
+                        attachment.name.as_str()
+                    } else {
+                        caption
+                    };
+                    if let Some(uri) = image_data_uri(attachment) {
+                        out.push_str(&format!(
+                            "<img src=\"{}\" alt=\"{}\">\n",
+                            html_escape(&uri),
+                            html_escape(alt)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "<div class=\"image-placeholder\">🖼 <span>{}</span> — image data not available</div>\n",
+                            html_escape(&attachment.name)
+                        ));
+                    }
+                }
+                None => {
+                    let label = if raw_cid.trim().is_empty() {
+                        "image"
+                    } else {
+                        raw_cid.trim()
+                    };
+                    out.push_str(&format!(
+                        "<div class=\"image-placeholder\">🖼 <span>{}</span></div>\n",
+                        html_escape(label)
+                    ));
+                }
+            }
+            if !caption.is_empty() {
+                out.push_str(&format!("<figcaption>{}</figcaption>\n", inline_html(caption)));
+            }
+            out.push_str("</figure>\n");
+        }
+        "pdf_embed" => {
+            let source = data_str(&data, "cid").trim();
+            let page = data
+                .get("page")
+                .and_then(Value::as_u64)
+                .map(|page| page.saturating_add(1))
+                .unwrap_or(1);
+            let caption = data_str(&data, "caption").trim();
+            out.push_str("<aside class=\"pdf-embed\">\n<p>📄 <strong>PDF</strong> — attachment: <code>");
+            out.push_str(&html_escape(if source.is_empty() { "none" } else { source }));
+            out.push_str(&format!("</code> (p. {page})</p>\n"));
+            if !caption.is_empty() {
+                out.push_str(&format!("<p class=\"caption\">{}</p>\n", inline_html(caption)));
+            }
+            out.push_str("</aside>\n");
+        }
+        "drawio" => {
+            let caption = data_str(&data, "caption").trim();
+            if !caption.is_empty() {
+                out.push_str(&format!(
+                    "<h3 class=\"diagram-caption\">{}</h3>\n",
+                    inline_html(caption)
+                ));
+            }
+            out.push_str("<div class=\"diagram-embed\">\n<p>🧭 <strong>draw.io diagram</strong></p>\n<pre class=\"code-block\"><code class=\"language-xml\">");
+            out.push_str(&html_escape(data_str(&data, "content")));
+            out.push_str("</code></pre>\n</div>\n");
+        }
+        "audio_note" => {
+            let duration = data_str(&data, "duration").trim();
+            let transcript = data_str(&data, "transcript").trim();
+            out.push_str("<aside class=\"audio-note callout\">\n<p>🎧 <strong>Audio note</strong>");
+            if !duration.is_empty() {
+                out.push_str(&format!(" ({})", html_escape(duration)));
+            }
+            out.push_str("</p>\n");
+            if !transcript.is_empty() {
+                out.push_str(&format!("<p>{}</p>\n", inline_html(transcript)));
+            }
+            out.push_str("</aside>\n");
+        }
+        "interactive_canvas" => {
+            out.push_str("<section class=\"canvas-embed\">\n<p>🧩 <strong>Whiteboard</strong></p>\n");
+            if let Some(elements) = data.get("elements").and_then(Value::as_array) {
+                if !elements.is_empty() {
+                    out.push_str("<ul class=\"canvas-elements\">\n");
+                    for element in elements {
+                        let element_kind = element
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("element");
+                        let label = element.get("text").and_then(Value::as_str).unwrap_or("");
+                        out.push_str(&format!(
+                            "<li><span class=\"element-kind\">{}</span>: {}</li>\n",
+                            html_escape(element_kind),
+                            inline_html(label)
+                        ));
+                    }
+                    out.push_str("</ul>\n");
+                }
+            }
+            out.push_str("</section>\n");
+        }
+        "ai_opponent_block" => {
+            let claim = data_str(&data, "sourceClaim").trim();
+            let criticism = data_str(&data, "criticism").trim();
+            out.push_str("<section class=\"ai-opponent\">\n");
+            if !claim.is_empty() {
+                out.push_str(&format!(
+                    "<p class=\"claim\"><strong>Claim:</strong> {}</p>\n",
+                    inline_html(claim)
+                ));
+            }
+            if !criticism.is_empty() {
+                out.push_str(&format!(
+                    "<blockquote class=\"criticism\">{}</blockquote>\n",
+                    inline_html(criticism)
+                ));
+            }
+            out.push_str("</section>\n");
+        }
+        other => {
+            // Preserve unknown blocks as an HTML comment, like the Markdown
+            // exporter does; `--` cannot appear inside an HTML comment.
+            let safe_kind = html_escape(&other.replace("--", "- -"));
+            out.push_str(&format!("<!-- preserved block: {safe_kind} -->\n"));
+        }
+    }
 }
 
 /// Outcome of exporting a whole vault to a Markdown folder.
@@ -545,4 +1352,289 @@ mod tests {
         assert!(markdown.contains("a\\|b"));
         assert!(markdown.contains("x<br>y"));
     }
+
+    #[test]
+    fn html_document_shell_has_charset_inline_style_and_metadata() {
+        let mut page = capsule(vec![json!({
+            "id": "p",
+            "type": "paragraph",
+            "data": {"text": "Привет, мир"}
+        })]);
+        page.subject = "Заметка".into();
+        let html = page_html(&page);
+        assert!(html.starts_with("<!DOCTYPE html>\n"));
+        assert!(html.contains("<meta charset=\"utf-8\">"));
+        assert!(html.contains("<title>Заметка</title>"));
+        assert!(html.contains("<h1 class=\"doc-title\">Заметка</h1>"));
+        assert!(html.contains("<span class=\"from\">you@vault.local</span>"));
+        assert!(html.contains("<span class=\"tag\">#architecture</span>"));
+        assert!(html.contains("<p>Привет, мир</p>"));
+        assert!(html.contains("<style>"));
+        assert!(html.contains("color-scheme: light dark"));
+        assert!(html.contains("prefers-color-scheme: dark"));
+        assert!(!html.contains("<link "));
+        assert!(!html.contains("http://"));
+        assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn html_escapes_script_in_title_heading_and_paragraph() {
+        let mut page = capsule(vec![
+            json!({"id": "h", "type": "heading", "data": {"level": 1, "text": "Heading <script>alert(1)</script>"}}),
+            json!({"id": "p", "type": "paragraph", "data": {"text": "Body <script>alert('x')</script> & \"quoted\""}}),
+        ]);
+        page.subject = "Title <script>t</script>".into();
+        let html = page_html(&page);
+        assert!(html.contains("<title>Title &lt;script&gt;t&lt;/script&gt;</title>"));
+        assert!(html.contains("<h1>Heading &lt;script&gt;alert(1)&lt;/script&gt;</h1>"));
+        assert!(html.contains(
+            "<p>Body &lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;quoted&quot;</p>"
+        ));
+        assert!(!html.contains("<script>"));
+    }
+
+    #[test]
+    fn html_headings_map_to_h1_h2_h3() {
+        let html = page_html(&capsule(vec![
+            json!({"id": "h1", "type": "heading", "data": {"level": 1, "text": "One"}}),
+            json!({"id": "h2", "type": "heading", "data": {"level": 2, "text": "Two"}}),
+            json!({"id": "h3", "type": "heading", "data": {"level": 3, "text": "Three"}}),
+            json!({"id": "h9", "type": "heading", "data": {"level": 9, "text": "Clamped"}}),
+        ]));
+        assert!(html.contains("<h1>One</h1>"));
+        assert!(html.contains("<h2>Two</h2>"));
+        assert!(html.contains("<h3>Three</h3>"));
+        assert!(html.contains("<h3>Clamped</h3>"));
+    }
+
+    #[test]
+    fn html_inline_formatting_and_wikilinks() {
+        let html = page_html(&capsule(vec![json!({
+            "id": "p",
+            "type": "paragraph",
+            "data": {"text": "**bold** and _italic_ and `code` and [[Wiki]]"}
+        })]));
+        assert!(html.contains(
+            "<p><strong>bold</strong> and <em>italic</em> and <code>code</code> and <span class=\"wikilink\">[[Wiki]]</span></p>"
+        ));
+    }
+
+    #[test]
+    fn html_task_list_renders_checkboxes_and_metadata() {
+        let html = page_html(&capsule(vec![json!({
+            "id": "t",
+            "type": "todo_list",
+            "data": {
+                "title": "Work <now>",
+                "items": [
+                    {"id": "1", "text": "Ship [[Release]]", "status": "done", "due": "2026-10-23", "priority": "normal"},
+                    {"id": "2", "text": "Review <b>", "status": "todo", "priority": "high", "remindDaysBefore": 2},
+                    {"id": "3", "text": "Legacy done", "done": true}
+                ]
+            }
+        })]));
+        assert!(html.contains("<h3 class=\"task-title\">Work &lt;now&gt;</h3>"));
+        assert!(html.contains("<ul class=\"task-list\">"));
+        assert!(html.contains(
+            "<li class=\"task-item is-done\"><label><input type=\"checkbox\" disabled checked> <span class=\"task-text\">Ship <span class=\"wikilink\">[[Release]]</span></span></label> <span class=\"task-meta\">(due 2026-10-23)</span></li>"
+        ));
+        assert!(html.contains(
+            "<li class=\"task-item\"><label><input type=\"checkbox\" disabled> <span class=\"task-text\">Review &lt;b&gt;</span></label> <span class=\"task-meta\">(remind 2d before, high)</span></li>"
+        ));
+        assert!(html.contains(
+            "<input type=\"checkbox\" disabled checked> <span class=\"task-text\">Legacy done</span>"
+        ));
+    }
+
+    #[test]
+    fn html_callout_wiki_link_and_unknown_block_fallback() {
+        let html = page_html(&capsule(vec![
+            json!({
+                "id": "c",
+                "type": "callout",
+                "data": {"tone": "amber", "title": "Careful <x>", "content": "Line one\nSee [[Roadmap & more]]"}
+            }),
+            json!({"id": "m", "type": "mystery_block", "data": {"text": "keep"}}),
+        ]));
+        assert!(html.contains("<blockquote class=\"callout callout-amber\">"));
+        assert!(html.contains("<p class=\"callout-title\">Careful &lt;x&gt;</p>"));
+        assert!(html.contains(
+            "<p>Line one<br>\nSee <span class=\"wikilink\">[[Roadmap &amp; more]]</span></p>"
+        ));
+        assert!(html.contains("<!-- preserved block: mystery_block -->"));
+    }
+
+    #[test]
+    fn html_code_block_escapes_source_and_output() {
+        let html = page_html(&capsule(vec![json!({
+            "id": "c",
+            "type": "code_repl",
+            "data": {
+                "language": "rust",
+                "code": "fn main() { println!(\"<hi>\"); }",
+                "output": "<ok>"
+            }
+        })]));
+        assert!(html.contains(
+            "<pre class=\"code-block\" data-language=\"rust\"><code>fn main() { println!(&quot;&lt;hi&gt;&quot;); }</code></pre>"
+        ));
+        assert!(html.contains("<pre class=\"code-output\"><code>&lt;ok&gt;</code></pre>"));
+        assert!(!html.contains("<hi>"));
+        assert!(!html.contains("<ok>"));
+    }
+
+    #[test]
+    fn html_inline_grid_rows_render_as_table() {
+        let html = page_html(&capsule(vec![json!({
+            "id": "g",
+            "type": "data_grid_view",
+            "data": {
+                "source_cid": "budget.xlsx@capsuleos",
+                "sheet": "Q4",
+                "truncated": true,
+                "rows": [["Item", "Amount"], ["Rent", 1200], ["a<b", "x\ny"], [null]]
+            }
+        })]));
+        assert!(html.contains(
+            "<div class=\"table-meta\">📊 <strong>Data table</strong> — sheet: Q4 · source: <code>budget.xlsx@capsuleos</code> · <span class=\"truncated\">truncated</span></div>"
+        ));
+        assert!(html.contains(
+            "<thead>\n<tr><th scope=\"col\">Item</th><th scope=\"col\">Amount</th></tr>\n</thead>"
+        ));
+        assert!(html.contains("<td>Rent</td><td>1200</td>"));
+        assert!(html.contains("<td>a&lt;b</td><td>x<br>y</td>"));
+        assert!(html.contains("<tr><td></td><td></td></tr>"));
+        assert!(html.contains("<table>"));
+        assert!(html.contains("</table>"));
+    }
+
+    #[test]
+    fn html_csv_attachment_renders_as_table_and_lists_attachment() {
+        let mut page = capsule(vec![json!({
+            "id": "g",
+            "type": "data_grid_view",
+            "data": {"source_cid": "cid:csv-1", "sheet": "Sheet 1"}
+        })]);
+        page.attachments = vec![Attachment {
+            name: "data.csv".into(),
+            cid: "csv-1".into(),
+            mime_type: "text/csv".into(),
+            content: "Name,Qty\nBolt,12".into(),
+            raw_b64: None,
+            size_bytes: 16,
+        }];
+        let html = page_html(&page);
+        assert!(html.contains("<th scope=\"col\">Name</th><th scope=\"col\">Qty</th>"));
+        assert!(html.contains("<td>Bolt</td><td>12</td>"));
+        assert!(html.contains("<section class=\"attachments\">"));
+        assert!(html.contains("<code>data.csv</code> — text/csv · 16 bytes"));
+
+        let missing = page_html(&capsule(vec![json!({
+            "id": "g",
+            "type": "data_grid_view",
+            "data": {"source_cid": "cid:gone"}
+        })]));
+        assert!(missing.contains(
+            "<p class=\"grid-missing\">Data table — source attachment: <code>cid:gone</code></p>"
+        ));
+    }
+
+    #[test]
+    fn html_math_blocks_fall_back_to_escaped_tex_source() {
+        let html = page_html(&capsule(vec![
+            json!({"id": "m1", "type": "math", "data": {"content": "\\frac{a}{b}", "display": true}}),
+            json!({"id": "m2", "type": "math", "data": {"content": "x^2 < y", "display": false}}),
+        ]));
+        assert!(html.contains(
+            "<div class=\"math math-display\" role=\"math\"><code>$$\\frac{a}{b}$$</code></div>"
+        ));
+        assert!(html.contains(
+            "<span class=\"math math-inline\" role=\"math\"><code>$x^2 &lt; y$</code></span>"
+        ));
+    }
+
+    #[test]
+    fn html_image_attachment_embeds_as_data_uri() {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfake");
+        let mut page = capsule(vec![json!({
+            "id": "img",
+            "type": "image",
+            "data": {"cid": "cid:image-pic_png", "caption": "Diagram \"A\" <x>", "width": 50}
+        })]);
+        page.attachments = vec![Attachment {
+            name: "pic.png".into(),
+            cid: "image-pic_png".into(),
+            mime_type: "image/png".into(),
+            content: String::new(),
+            raw_b64: Some(b64.clone()),
+            size_bytes: 12,
+        }];
+        let html = page_html(&page);
+        assert!(html.contains("<figure class=\"image-block\" style=\"width: 50%\">"));
+        assert!(html.contains(&format!(
+            "<img src=\"data:image/png;base64,{b64}\" alt=\"Diagram &quot;A&quot; &lt;x&gt;\">"
+        )));
+        assert!(html.contains(
+            "<figcaption>Diagram &quot;A&quot; &lt;x&gt;</figcaption>"
+        ));
+        assert!(html.contains(&format!(
+            "<img class=\"attachment-thumb\" src=\"data:image/png;base64,{b64}\" alt=\"pic.png\">"
+        )));
+        assert!(!html.contains("<x>"));
+    }
+
+    #[test]
+    fn html_missing_image_or_bytes_uses_placeholder() {
+        let html = page_html(&capsule(vec![json!({
+            "id": "img",
+            "type": "image",
+            "data": {"cid": "cid:missing_png", "caption": "Gone"}
+        })]));
+        assert!(html.contains(
+            "<div class=\"image-placeholder\">🖼 <span>cid:missing_png</span></div>"
+        ));
+        assert!(html.contains("<figcaption>Gone</figcaption>"));
+
+        let mut page = capsule(vec![json!({
+            "id": "img",
+            "type": "image",
+            "data": {"cid": "cid:image-no_bytes"}
+        })]);
+        page.attachments = vec![Attachment {
+            name: "no.png".into(),
+            cid: "image-no_bytes".into(),
+            mime_type: "image/png".into(),
+            content: String::new(),
+            raw_b64: None,
+            size_bytes: 0,
+        }];
+        let html = page_html(&page);
+        assert!(html.contains(
+            "<div class=\"image-placeholder\">🖼 <span>no.png</span> — image data not available</div>"
+        ));
+    }
+
+    #[test]
+    fn html_other_blocks_keep_readable_escaped_fallbacks() {
+        let html = page_html(&capsule(vec![
+            json!({"id": "p1", "type": "pdf_embed", "data": {"cid": "cid:scan.pdf", "page": 2, "caption": "Scan <1>"}}),
+            json!({"id": "d1", "type": "drawio", "data": {"content": "<mxGraphModel/>", "caption": "Flow"}}),
+            json!({"id": "a1", "type": "audio_note", "data": {"duration": "0:42", "transcript": "Hello <b>"}}),
+            json!({"id": "c1", "type": "interactive_canvas", "data": {"elements": [{"type": "sticky", "text": "Note <x>"}]}}),
+            json!({"id": "o1", "type": "ai_opponent_block", "data": {"sourceClaim": "Claim <x>", "criticism": "Weak <y>"}}),
+        ]));
+        assert!(html.contains(
+            "<p>📄 <strong>PDF</strong> — attachment: <code>cid:scan.pdf</code> (p. 3)</p>"
+        ));
+        assert!(html.contains("<p class=\"caption\">Scan &lt;1&gt;</p>"));
+        assert!(html.contains("<h3 class=\"diagram-caption\">Flow</h3>"));
+        assert!(html.contains("<code class=\"language-xml\">&lt;mxGraphModel/&gt;</code>"));
+        assert!(html.contains("<p>🎧 <strong>Audio note</strong> (0:42)</p>"));
+        assert!(html.contains("<p>Hello &lt;b&gt;</p>"));
+        assert!(html.contains("<span class=\"element-kind\">sticky</span>: Note &lt;x&gt;"));
+        assert!(html.contains("<p class=\"claim\"><strong>Claim:</strong> Claim &lt;x&gt;</p>"));
+        assert!(html.contains("<blockquote class=\"criticism\">Weak &lt;y&gt;</blockquote>"));
+    }
 }
+

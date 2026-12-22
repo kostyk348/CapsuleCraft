@@ -2751,7 +2751,7 @@ impl NativeApp {
             .set_title(t(self.locale, Key::ImportDocumentTitle))
             .add_filter(
                 t(self.locale, Key::CommandImportDocHint),
-                &["pdf", "drawio", "docx", "xlsx", "xls", "xlsb", "ods", "csv", "md", "markdown"],
+                &["pdf", "drawio", "docx", "pptx", "odt", "xlsx", "xls", "xlsb", "ods", "csv", "md", "markdown"],
             )
             .pick_file()
         else {
@@ -2861,6 +2861,30 @@ impl NativeApp {
                 new_blocks = outcome.blocks;
                 replace_imported = true;
             }
+            DocumentKind::Pptx => {
+                new_attachments.push(source_attachment(
+                    name,
+                    &cid,
+                    &mime,
+                    bytes,
+                ));
+                let outcome = importers::office::pptx_to_blocks(bytes, &cid)?;
+                new_attachments.extend(outcome.attachments);
+                new_blocks = outcome.blocks;
+                replace_imported = true;
+            }
+            DocumentKind::Odt => {
+                new_attachments.push(source_attachment(
+                    name,
+                    &cid,
+                    &mime,
+                    bytes,
+                ));
+                let outcome = importers::office::odt_to_blocks(bytes, &cid)?;
+                new_attachments.extend(outcome.attachments);
+                new_blocks = outcome.blocks;
+                replace_imported = true;
+            }
             DocumentKind::Markdown => {
                 let text = String::from_utf8_lossy(bytes);
                 new_blocks = importers::obsidian::parse_markdown_to_blocks(&text);
@@ -2924,6 +2948,8 @@ impl NativeApp {
         let outcome = match document_kind(name) {
             DocumentKind::Docx => importers::office::docx_to_blocks(bytes, cid),
             DocumentKind::Xlsx => importers::office::xlsx_to_blocks(bytes, cid),
+            DocumentKind::Pptx => importers::office::pptx_to_blocks(bytes, cid),
+            DocumentKind::Odt => importers::office::odt_to_blocks(bytes, cid),
             _ => return,
         };
         let outcome = match outcome {

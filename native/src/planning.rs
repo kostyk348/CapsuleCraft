@@ -4,7 +4,7 @@
 //! filters, buckets, Gantt geometry and ICS output can be tested without a UI.
 //! Dates are local calendar days (`YYYY-MM-DD`), never UTC instants.
 
-use chrono::{Datelike, Local, NaiveDate};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime};
 use serde_json::{json, Value};
 
 use crate::mime::block_type;
@@ -18,7 +18,13 @@ pub struct TodoItem {
     pub done: bool,
     /// Explicit board status; falls back to `done ? done : todo`.
     pub status: Option<String>,
+    /// Start of the task. Legacy values are calendar days (`YYYY-MM-DD`,
+    /// used by the Gantt view); time-blocking values are floating local
+    /// ISO-8601 instants (`YYYY-MM-DDTHH:MM` or `...:SS`).
     pub start: Option<String>,
+    /// Optional end of a time block paired with `start`; same formats as
+    /// `start`. Absent for plain (non time-blocked) tasks.
+    pub end: Option<String>,
     pub blocked_by: Vec<String>,
     pub due: Option<String>,
     pub priority: Option<String>,
@@ -112,8 +118,9 @@ impl TodoItem {
 
     /// First day of the task: explicit start, otherwise the due day.
     pub fn start_day(&self) -> Option<&str> {
-        if let Some(start) = self.start.as_deref().filter(|v| is_date_key(v)) {
-            return Some(start);
+        if let Some(start) = self.start.as_deref().filter(|v| is_time_key(v)) {
+            // Date prefix of either `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM[:SS]`.
+            return Some(&start[..10]);
         }
         self.due.as_deref().filter(|v| is_date_key(v))
     }
@@ -129,6 +136,9 @@ impl TodoItem {
         }
         if let Some(start) = &self.start {
             value["start"] = json!(start);
+        }
+        if let Some(end) = &self.end {
+            value["end"] = json!(end);
         }
         if !self.blocked_by.is_empty() {
             value["blockedBy"] = json!(self.blocked_by);
@@ -168,7 +178,12 @@ impl TodoItem {
             start: value
                 .get("start")
                 .and_then(Value::as_str)
-                .filter(|v| is_date_key(v))
+                .filter(|v| is_time_key(v))
+                .map(str::to_string),
+            end: value
+                .get("end")
+                .and_then(Value::as_str)
+                .filter(|v| is_time_key(v))
                 .map(str::to_string),
             blocked_by: value
                 .get("blockedBy")
@@ -328,6 +343,29 @@ pub fn parse_key(value: &str) -> Option<NaiveDate> {
 
 pub fn is_date_key(value: &str) -> bool {
     parse_key(value).is_some()
+}
+
+/// Parsed value of a time-block field (`start`/`end`). Accepts either a
+/// calendar day (`YYYY-MM-DD`, the legacy `start` format) or a floating
+/// local ISO-8601 instant (`YYYY-MM-DDTHH:MM` / `YYYY-MM-DDTHH:MM:SS`).
+/// No UTC offsets or zones: the app's planning model is local wall time.
+enum BlockTime {
+    Date(NaiveDate),
+    DateTime(NaiveDateTime),
+}
+
+fn parse_block_time(value: &str) -> Option<BlockTime> {
+    if let Some(date) = parse_key(value) {
+        return Some(BlockTime::Date(date));
+    }
+    let dt = NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S")
+        .or_else(|_| NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M"))
+        .ok()?;
+    Some(BlockTime::DateTime(dt))
+}
+
+fn is_time_key(value: &str) -> bool {
+    parse_block_time(value).is_some()
 }
 
 pub fn add_days(key: &str, days: i64) -> String {
@@ -895,6 +933,53 @@ fn ics_priority(priority: &str) -> u8 {
     }
 }
 
+/// `DTSTART`/`DTEND` properties for a time-block `VEVENT`.
+///
+/// Time-block values are floating local time (RFC 5545 §3.3.5): the same
+/// wall-clock time in the calendar owner's zone. This matches the app's
+/// local-day model and stays deterministic (no timezone database lookup).
+///
+/// Duration rules when `end` is missing, invalid, or not after `start`:
+/// - timed block (`start` has HH:MM): one hour;
+/// - all-day block (date-only `start`): one full day. `DTEND` is exclusive
+///   per RFC 5545, so both `end == start` and a missing `end` emit
+///   `start + 1 day`.
+/// A date-only block is an all-day event (`VALUE=DATE`). If `start` is timed
+/// and `end` is date-only, the block ends at 23:59:59 of that date.
+fn ics_event_bounds(start: &str, end: Option<&str>) -> Option<(String, String)> {
+    let end_parsed = end.and_then(parse_block_time);
+    match parse_block_time(start)? {
+        BlockTime::Date(start_date) => {
+            let end_date = match end_parsed {
+                Some(BlockTime::Date(d)) if d >= start_date => d,
+                Some(BlockTime::DateTime(dt)) if dt.date() >= start_date => dt.date(),
+                _ => start_date,
+            };
+            let end_exclusive = end_date
+                .checked_add_signed(chrono::Duration::days(1))
+                .unwrap_or(end_date);
+            Some((
+                format!("DTSTART;VALUE=DATE:{}", start_date.format("%Y%m%d")),
+                format!("DTEND;VALUE=DATE:{}", end_exclusive.format("%Y%m%d")),
+            ))
+        }
+        BlockTime::DateTime(start_dt) => {
+            let end_dt = match end_parsed {
+                Some(BlockTime::DateTime(dt)) if dt > start_dt => dt,
+                Some(BlockTime::Date(d)) => match d.and_hms_opt(23, 59, 59) {
+                    Some(eod) if eod > start_dt => eod,
+                    _ => start_dt + chrono::Duration::hours(1),
+                },
+                _ => start_dt + chrono::Duration::hours(1),
+            };
+            Some((
+                format!("DTSTART:{}", start_dt.format("%Y%m%dT%H%M%S")),
+                format!("DTEND:{}", end_dt.format("%Y%m%dT%H%M%S")),
+            ))
+        }
+    }
+}
+
 pub struct IcsOptions {
     pub calendar_name: String,
     pub include_completed: bool,
@@ -1031,6 +1116,40 @@ pub fn build_ics(
             }
         }
         lines.push("END:VTODO".into());
+
+        // Time-block calendar event. Legacy date-only `start` without `end`
+        // (Gantt bar start) emits no VEVENT, so old tasks' ICS is unchanged.
+        // A timed `start`, or a date-only block with an explicit `end`,
+        // emits a floating-local VEVENT with DTSTART/DTEND.
+        let has_block = match task.item.start.as_deref().and_then(parse_block_time) {
+            Some(BlockTime::DateTime(_)) => true,
+            Some(BlockTime::Date(_)) => task.item.end.as_deref().is_some_and(is_time_key),
+            None => false,
+        };
+        if has_block {
+            if let Some((dtstart, dtend)) = task
+                .item
+                .start
+                .as_deref()
+                .and_then(|s| ics_event_bounds(s, task.item.end.as_deref()))
+            {
+                lines.push("BEGIN:VEVENT".into());
+                lines.push(format!(
+                    "UID:{}.{}.event@capsuleos.local",
+                    sanitize_uid(&task.block_id),
+                    sanitize_uid(&task.item.id)
+                ));
+                lines.push(format!("DTSTAMP:{stamp}"));
+                lines.push(dtstart);
+                lines.push(dtend);
+                lines.push(format!("SUMMARY:{}", escape_ics_text(&summary)));
+                lines.push(format!(
+                    "DESCRIPTION:{}",
+                    escape_ics_text(&description.join("\n"))
+                ));
+                lines.push("END:VEVENT".into());
+            }
+        }
     }
 
     lines.push("END:VCALENDAR".into());
@@ -1073,6 +1192,7 @@ pub fn patch_item(block: &mut Value, item_id: &str, patch: &TodoItem) -> bool {
                 for key in [
                     "status",
                     "start",
+                    "end",
                     "blockedBy",
                     "due",
                     "priority",
@@ -1111,6 +1231,7 @@ mod tests {
                 done: false,
                 status: None,
                 start: None,
+                end: None,
                 blocked_by: vec![],
                 due: due.map(str::to_string),
                 priority: priority.map(str::to_string),
@@ -1252,6 +1373,113 @@ mod tests {
         assert!(ru.contains("SUMMARY:(без названия)"));
         assert!(ru.contains("Капсула: Spec"));
         assert!(ru.contains("Теги: #plan"));
+    }
+
+    #[test]
+    fn ics_due_only_task_is_unchanged_by_time_blocking() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-10-23T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let tasks = vec![task("a", "open", Some("2026-10-25"), Some("high"))];
+        let ics = build_ics(&tasks, &IcsOptions::default(), now);
+        let expected = [
+            "BEGIN:VCALENDAR",
+            "VERSION:2.0",
+            "PRODID:-//CapsuleCraft//Planning//EN",
+            "CALSCALE:GREGORIAN",
+            "METHOD:PUBLISH",
+            "X-WR-CALNAME:CapsuleCraft Planning",
+            "BEGIN:VTODO",
+            "UID:blk-1.a@capsuleos.local",
+            "DTSTAMP:20261023T120000Z",
+            "DUE;VALUE=DATE:20261025",
+            "SUMMARY:open",
+            "DESCRIPTION:Capsule: Spec\\nTags: #plan",
+            "STATUS:NEEDS-ACTION",
+            "PRIORITY:1",
+            "CATEGORIES:#plan",
+            "BEGIN:VALARM",
+            "ACTION:DISPLAY",
+            "DESCRIPTION:open",
+            "TRIGGER;RELATED=END:-P1D",
+            "END:VALARM",
+            "END:VTODO",
+            "END:VCALENDAR",
+        ]
+        .join("\r\n")
+            + "\r\n";
+        assert_eq!(ics, expected);
+        assert!(!ics.contains("BEGIN:VEVENT"));
+    }
+
+    #[test]
+    fn ics_time_block_emits_vevent_with_dtstart_and_dtend() {
+        let mut t = task("a", "focus", Some("2026-10-25"), None);
+        t.item.start = Some("2026-10-25T09:30".into());
+        t.item.end = Some("2026-10-25T11:00".into());
+        let ics = build_ics(&[t], &IcsOptions::default(), chrono::Utc::now());
+        assert_eq!(ics.matches("BEGIN:VEVENT").count(), 1);
+        assert_eq!(ics.matches("BEGIN:VTODO").count(), 1);
+        assert!(ics.contains("UID:blk-1.a.event@capsuleos.local"));
+        // Floating local wall time, RFC 5545 §3.3.5 (no Z, no TZID).
+        assert!(ics.contains("DTSTART:20261025T093000"));
+        assert!(ics.contains("DTEND:20261025T110000"));
+        assert!(ics.contains("SUMMARY:focus"));
+    }
+
+    #[test]
+    fn ics_time_block_defaults_and_all_day() {
+        // Timed start without end → one hour default.
+        let mut timed = task("a", "timed", None, None);
+        timed.item.start = Some("2026-10-25T09:30:00".into());
+        let ics = build_ics(&[timed.clone()], &IcsOptions::default(), chrono::Utc::now());
+        assert!(ics.contains("DTSTART:20261025T093000"));
+        assert!(ics.contains("DTEND:20261025T103000"));
+
+        // Legacy date-only start without end (Gantt) → no VEVENT, as before.
+        let mut legacy = task("b", "gantt", None, None);
+        legacy.item.start = Some("2026-10-25".into());
+        let ics = build_ics(&[legacy], &IcsOptions::default(), chrono::Utc::now());
+        assert!(!ics.contains("BEGIN:VEVENT"));
+
+        // Date-only start + end → inclusive all-day range, exclusive DTEND.
+        let mut all_day = task("c", "offsite", None, None);
+        all_day.item.start = Some("2026-10-25".into());
+        all_day.item.end = Some("2026-10-26".into());
+        let ics = build_ics(&[all_day], &IcsOptions::default(), chrono::Utc::now());
+        assert!(ics.contains("DTSTART;VALUE=DATE:20261025"));
+        assert!(ics.contains("DTEND;VALUE=DATE:20261027"));
+
+        // End before start falls back to the default duration.
+        let mut reversed = task("d", "reversed", None, None);
+        reversed.item.start = Some("2026-10-25T09:30".into());
+        reversed.item.end = Some("2026-10-25T08:00".into());
+        let ics = build_ics(&[reversed], &IcsOptions::default(), chrono::Utc::now());
+        assert!(ics.contains("DTEND:20261025T103000"));
+    }
+
+    #[test]
+    fn time_block_fields_round_trip_through_json() {
+        let mut item = task("a", "focus", Some("2026-10-25"), None);
+        item.item.start = Some("2026-10-25T09:30".into());
+        item.item.end = Some("2026-10-25T11:00".into());
+        let json = item.item.to_json();
+        assert_eq!(json["start"], json!("2026-10-25T09:30"));
+        assert_eq!(json["end"], json!("2026-10-25T11:00"));
+        let restored = TodoItem::from_json(&json).unwrap();
+        assert_eq!(restored, item.item);
+        assert_eq!(restored.start_day(), Some("2026-10-25"));
+
+        // Absent / invalid time fields deserialize to None.
+        let plain = TodoItem::from_json(&json!({
+            "id": "b", "text": "x", "done": false,
+            "start": "not-a-time", "end": "2026-10-25T99:00"
+        }))
+        .unwrap();
+        assert_eq!(plain.start, None);
+        assert_eq!(plain.end, None);
+        assert_eq!(plain.to_json().get("start"), None);
+        assert_eq!(plain.to_json().get("end"), None);
     }
 
     #[test]

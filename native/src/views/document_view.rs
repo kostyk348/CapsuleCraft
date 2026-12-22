@@ -1312,6 +1312,8 @@ pub fn attachments_editor(
             crate::importers::office::document_kind(&attachment.name),
             crate::importers::office::DocumentKind::Docx
                 | crate::importers::office::DocumentKind::Xlsx
+                | crate::importers::office::DocumentKind::Pptx
+                | crate::importers::office::DocumentKind::Odt
         );
         ui.horizontal(|ui| {
             icons::paint(
@@ -1436,6 +1438,8 @@ pub(crate) fn guess_mime(name: &str) -> String {
         "pdf" => "application/pdf",
         "drawio" => "application/vnd.jgraph.mxfile",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "xls" => "application/vnd.ms-excel",
         "xlsb" => "application/vnd.ms-excel.sheet.binary.macroenabled.12",

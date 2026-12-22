@@ -297,6 +297,8 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                     "pdf".into(),
                     "drawio".into(),
                     "docx".into(),
+                    "pptx".into(),
+                    "odt".into(),
                     "xlsx".into(),
                     "excel".into(),
                     "word".into(),
