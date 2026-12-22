@@ -408,15 +408,17 @@ jobs:
     name: "Native macOS app (universal: arm64 + x64)"
     needs: create-release
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-latest
+    # v2.14.0 rerun: macos-latest (arm64) never acquired a runner — the job
+    # was cancelled after 15 min in queue ("capacity constraints"). Intel
+    # runners (`macos-15-intel`, 14 GB disk) have capacity; both targets are
+    # built explicitly below (aarch64 cross-compiles, then x86_64 native).
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin
 
       # v2.14.0: hdiutil died with "No space left on device" — two targets in
       # one native/target (plus a restored rust-cache) filled the runner.
@@ -424,9 +426,10 @@ jobs:
       - name: Build native shell (arm64 + x64, one target at a time)
         run: |
           set -e
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
           df -H /
-          cargo build --release --manifest-path native/Cargo.toml --bin capsuleos-native
-          cp native/target/release/capsuleos-native capsuleos-native-arm64
+          cargo build --release --manifest-path native/Cargo.toml --target aarch64-apple-darwin --bin capsuleos-native
+          cp native/target/aarch64-apple-darwin/release/capsuleos-native capsuleos-native-arm64
           rm -rf native/target
           df -H /
           cargo build --release --manifest-path native/Cargo.toml --target x86_64-apple-darwin --bin capsuleos-native
@@ -783,6 +786,21 @@ jobs:
           gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt.asc --clobber --repo "$GITHUB_REPOSITORY"
 
+      # v2.14.0: the completeness guard + publish used to sit after the GPG
+      # step's early exit — a repo without the GPG secret never published the
+      # draft even with every build green. It is its own step now.
+      - name: Verify artifact set and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NATIVE_WINDOWS: ${{ needs.native-windows.result }}
+          NATIVE_APPIMAGE: ${{ needs.native-appimage.result }}
+          NATIVE_MACOS: ${{ needs.native-macos.result }}
+          OCR_ENGINE: ${{ needs.ocr-engine.result }}
+          ANDROID_APK: ${{ needs.android-apk.result }}
+        run: |
+          set -e
+          TAG="${{ needs.create-release.outputs.tag }}"
+          [ -n "$TAG" ] || TAG="${GITHUB_REF#refs/tags/}"
           # Guard: never publish a release whose artifact set is incomplete.
           # (v1.8.0 shipped without the AppImage and macOS bundle because the
           # native jobs died on a 404; the release was published anyway.)
@@ -803,7 +821,6 @@ jobs:
             echo "Artifact set is incomplete — leaving $TAG as a draft."
             exit 1
           fi
-
           if [ "${{ github.event_name }}" != "workflow_dispatch" ] || [ "${{ inputs.draft }}" = "false" ]; then
             echo "Publishing release $TAG..."
             gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"

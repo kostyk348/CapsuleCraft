@@ -2,7 +2,7 @@
 
 Проект: https://github.com/kostyk348/CapsuleCraft
 Релизы: https://github.com/kostyk348/CapsuleCraft/releases
-К цифре прикладывать: demo.gif (Telegram/VK), banner_habr_1200x600_ru.png (Habr).
+К цифре прикладывать: demo.gif (Telegram/VK; полный ролик — https://github.com/kostyk348/CapsuleCraft/raw/main/screenshots/demo.mp4), banner_habr_1200x600_ru.png (Habr).
 
 ---
 

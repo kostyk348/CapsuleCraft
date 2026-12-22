@@ -89,6 +89,7 @@ All of it works with zero network calls after download. No API keys, no telemetr
 
 **Get it:** https://github.com/kostyk348/CapsuleCraft/releases — native installers only: Linux AppImage + .deb, Windows setup.exe (NSIS) + portable zip, macOS universal .dmg; SHA256SUMS included, plus `mistralrs-engine-*.tar.gz` for all three OSes · Source: https://github.com/kostyk348/CapsuleCraft · MIT.
 
-**Demo GIF:** https://github.com/kostyk348/CapsuleCraft/raw/main/assets/promo/demo.gif
+**Demo GIF (preview):** https://github.com/kostyk348/CapsuleCraft/raw/main/assets/promo/demo.gif
+**Demo MP4 (27 s, 1280×720):** https://github.com/kostyk348/CapsuleCraft/raw/main/screenshots/demo.mp4
 
 Feedback very welcome — especially on the `.eml` format decisions (headers, MIME part layout) and on the integrations-catalog UX (what components would you want next?). PRs open: CONTRIBUTING.md.

@@ -28,7 +28,8 @@ back to Markdown with one command. Your files stay readable without the app.
 
 ---
 
-<p align="center"><img src="screenshots/demo.gif" alt="CapsuleCraft in motion — themes, onboarding, the canvas, picture nodes, freehand drawing, icon styles and the release train v2.2 → v2.8" width="720"></p>
+<p align="center"><a href="screenshots/demo.mp4"><img src="screenshots/demo.gif" alt="CapsuleCraft in motion — eight themes, the .eml block editor, BM25 search, planning, the 200k-page graph, today's Hobonichi page, and documents / diagrams / formulas (v2.14)" width="800"></a></p>
+<p align="center"><sub>▶ <a href="screenshots/demo.mp4">Watch the 27-second MP4</a> (1280×720, H.264) — rendered from real screenshots by <code>scripts/make_demo_video.py</code></sub></p>
 
 ## What is CapsuleCraft?
 
@@ -45,7 +46,7 @@ editor, search, planning and structure on top — and the files stay yours.
 - 🖥 **Tiny native shell** — Rust + egui, no browser engine. Ships as an AppImage with **zero bundled libraries**.
 
 CapsuleCraft starts **empty** — no demo notes, no filler. A bilingual
-**interactive onboarding tour** (auto-opens on first launch, 12 steps, with
+**interactive onboarding tour** (auto-opens on first launch, 13 steps, with
 "try it" buttons that jump straight into the real feature) and a built-in
 **FAQ** (`F1`, `ⓘ FAQ`, or the command palette) explain storage, search and
 data transfer right inside the app.
@@ -60,7 +61,7 @@ captures the real window with the real fonts, layout and the active theme.
 | ![Native page editor with a task list and status pills](screenshots/capsulecraft-native-page.png) | ![BM25 search with snippets](screenshots/capsulecraft-native-search.png) |
 | **Planning** | **Graph** |
 | ![Agenda buckets with due dates and source pages](screenshots/capsulecraft-native-planning.png) | ![Link graph](screenshots/capsulecraft-native-graph.png) |
-| **Onboarding tour (12 steps, RU/EN)** | **FAQ (built-in)** |
+| **Onboarding tour (13 steps, RU/EN)** | **FAQ (built-in)** |
 | ![The onboarding tour step that opens the command palette](screenshots/capsulecraft-native-onboarding.png) | ![Built-in FAQ on a fresh empty vault](screenshots/capsulecraft-native-faq.png) |
 
 <details>
@@ -126,7 +127,14 @@ to a single `native-appearance.json`.
   picker: theme cards with live swatches, a personal accent colour layered over
   any preset, and an 80–140 % interface scale. Everything persists to
   `native-appearance.json` — copy one file to a new machine and the look follows.
-- **Interactive onboarding** — a 12-step bilingual tour opens on first launch
+- **Documents, diagrams and formulas (v2.14)** — LaTeX math blocks
+  (`latex-rust`, click-to-edit source + live preview), embedded PDF pages via
+  the pdfium component, draw.io diagrams rendered natively (mxGraphModel XML
+  with a raw-XML fallback), and DOCX/XLSX/XLS/XLSB/ODS import into native
+  blocks or editable data-table blocks (5000×128 cap, the original file stays
+  an attachment); one «Import document…» palette command, drag-and-drop, and
+  an «Import into page» button on office attachments.
+- **Interactive onboarding** — a 13-step bilingual tour opens on first launch
   and stays available from ⌘K («Обзор приложения / Onboarding tour»): it walks
   through every feature and its "try it" buttons open the real thing — the
   command palette, the theme picker, the graph, the integrations catalog.
@@ -347,13 +355,20 @@ native/src/
 ```bash
 # native shell
 cd native
-cargo test          # 313 unit tests
+cargo test          # 429 unit tests
 ```
 
 ## Releases
 
 | Version | What | When |
 |---|---|---|
+| **v2.14.0** | **Documents, diagrams, formulas**: native LaTeX math blocks (vendored `latex-rust` 3.0.3, click-to-edit source + live preview); embedded PDF page blocks (`pdf_embed`, pdfium pager/zoom, opens the viewer at the same page); draw.io diagrams rendered natively (mxGraphModel XML, arrows, labels, zoom, raw-XML fallback); DOCX and XLSX/XLS/XLSB/ODS import into native blocks / editable data-table blocks (5000×128 cap, original kept as an attachment, re-import replaces); one «Import document…» palette command + drag-and-drop; onboarding step 13; `docs/ROADMAP.md` Studio audit. Tests 429 | 2026-12-21 |
+| **v2.13.0** | **Everyday planning**: due-date reminders (`remindDaysBefore` in the task's `.eml`, Planning banner, `VALARM` in ICS); Hobonichi-style templates (day / week / month / year); `Ctrl+Shift+T` today page + `Ctrl+Alt+←/→` diary days; inbox capture to today (`Ctrl+Shift+I`), on-this-day, evening review, future letter, person page, month mood strip, reading mode (`Ctrl+Shift+R`), week export as one `.eml`; recurring tasks + snooze; OCR / voice / lock in the daily flow | 2026-12-17 |
+| **v2.12.4** | Android app finally launches on every device: `libc++_shared.so` bundled into `jniLibs` + an APK gate (`scripts/check_apk_native_deps.py`: `DT_NEEDED`, 16 KB alignment, `ANativeActivity_onCreate`); `versionCode` follows the version | 2026-11-08 |
+| **v2.12.3** | Create a page straight from the sidebar search field; `Esc` empties the search; absolute timestamp in the page meta line; `Enter` opens the top result | 2026-11-08 |
+| **v2.12.2** | Drag-and-drop page reorder fixed: drop targets visible again, release reliably lands, no stuck drag state | 2026-11-08 |
+| **v2.12.1** | Planning edits (add, tick, reschedule) survive reload; quick add lands on a savable page; due-date field no longer fights the keyboard | 2026-11-08 |
+| **v2.12.0** | Android launch fix (per-target eframe, `NativeActivity`), the APK gets the app icon; navigation wave (`Alt+Right` forward, `Ctrl+1…9` Nth page, `Ctrl+Tab` views, `N` quick capture, `F2` rename), window size persistence | 2026-11-08 |
 | **v2.11.0** | Five user-reported bugs fixed — **checkboxes clickable again** (egui does not set `CHANGED` on plain click widgets; `mark_changed()`), the **insert-below popup survives the pointer** (registered every frame instead of living inside the hover gate), **IMAP sync updates existing letters** (newer server copy + different body digest overwrites the stale local file), **imported email pages render their body** (HTML stripped to text, copy button), and thread numbering lives in **Threads only**. QoL wave: `J`/`K` page walking, `Alt+Left` back-stack, `F5` reload, `Ctrl+F` search focus, `Ctrl+D` duplicate, palette commands (duplicate / copy link / reload / sync folder), folder sync made discoverable in the vault menu, reading-time estimate, window title follows the page. Tests 310 → 313 | 2026-11-08 |
 | **v2.10.1** | The graph stops overlapping: cluster bubbles are **packed** (radii scaled to an area budget, overlaps relaxed apart with an anchor pull to the real centroids, cached by input fingerprint), labels are **de-collided** in the pages view and the overview (greedy priority placement instead of drawing over each other), and the layout ends with a deterministic **separation pass** that pushes coincident nodes apart (golden-angle split when pushes would cancel). Tests 304 → 310 | 2026-11-08 |
 | **v2.10.0** | The graph survives vault scale: three LOD levels (cluster overview with fit-to-screen bubbles + weighted aggregate edges; screen-space **density bins** when thousands of nodes share the viewport; individual pages with capped labels near zoom), folder **clusters** + label-propagation communities, **background Barnes–Hut layout** above 384 nodes streaming snapshots with a progress chip, layout cached by Message-ID between launches; **every release now ships a signed Android APK** (arm64-v8a, repo-borne release keystore, enforced by the finalizer); `--stress-graph N` + `--zoom` harness. Tests 291 → 304 | 2026-11-07 |
@@ -396,12 +411,13 @@ built-in cloud transport.
 
 ## Roadmap
 
-- ✅ v1.0 – v2.2 (current milestone)
+- ✅ v1.0 – v2.14 (current milestone): native-only shell, 8 themes + onboarding, planning (Agenda / Kanban / Gantt / calendar + ICS), graph at 200k pages, documents / LaTeX / PDF / draw.io / Office import (v2.14)
+- ⬜ **Studio roadmap** — [`docs/ROADMAP.md`](docs/ROADMAP.md): project workspace view, project actions (verify, changed-since-index), saved views, split panes, HTML/PDF export, inline math in prose, diagram editing, hot-path performance (idle repaint, revision cache, incremental search)
 - ✅ Native code execution (REPL / JS table formulas) — done in v1.9.0 (boa)
 - ✅ Audio playback in the native shell — done in v1.9.0 (rodio)
 - ✅ GPG-encrypted capsules — done in v1.9.0 (rPGP, passphrase `.eml.asc`)
-- ✅ macOS native builds in CI (arm64)
-- ✅ Full theming (8 presets, accent, font scale) + onboarding tour — done in v2.2.0
+- ✅ macOS native builds in CI (arm64 + x64 universal)
+- ✅ Full theming (8 presets, accent, font scale) + onboarding tour — done in v2.2.0 (13 steps since v2.14)
 - ⬜ Optional end-to-end-encrypted vault sync (tamper/censor-proof, still zero-cloud)
 
 ## Community
