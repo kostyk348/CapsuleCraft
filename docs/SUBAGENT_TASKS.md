@@ -1,7 +1,7 @@
 # ROADMAP → задачи для субагентов
 
 Источник: [`docs/ROADMAP.md`](ROADMAP.md) (аудит v2.14.0). Составлено после проверки фактического
-состояния репозитория: `v2.14.0` (`ba6c416`), нативный тестовый набор — 429 тестов на момент релиза; после волны 1 (S1–S4 + проводка) — 454 passed; после волны 2 — 465 passed; после волны 3 (S8 C1–C4, виртуализация grid, C7, C9) — **485 passed, 2 ignored** (`cargo test --manifest-path native/Cargo.toml`).
+состояния репозитория: `v2.14.0` (`ba6c416`), нативный тестовый набор — 429 тестов на момент релиза; после волны 1 (S1–S4 + проводка) — 454 passed; после волны 2 — 465 passed; после волны 3 — 485 passed; после волны 4 (S10+A7, S11-core, C8-core, B9-core) — **517 passed, 2 ignored** (`cargo test --manifest-path native/Cargo.toml`).
 
 Правила выдачи (обязательны для каждой карточки):
 
@@ -17,7 +17,6 @@
   не выдавать непроверенное за зелёное.
 - **Отчёт субагента:** файлы + строки, что сделано, вывод теста (числа), узкие места/риски.
 
-> **Статус на 2026-12-22 (волна 3):** S1–S6, S8, S9 закрыты; S7 — закрыт A6, остался A7; S12 закрыт (grid-кэш + виртуализация строк >60 `show_rows`, document_view без per-frame клонов, planning_view мемо по fingerprint); C7 (Gantt drag/zoom/фильтры) и C9 (поиск в PDF-вьюере) сделаны. `cargo test`: **485 passed, 0 failed, 2 ignored**. Открыты: S7 (A7 undo вложений/канваса), S10 (project view), S11 (saved views), S13 (сайдбар-меню), S14-остаток (B4 split panes, B5 шаблоны, B9 git-панель, C8 move/copy+bundle).
 > Попутно исправлен баг: `EditorAction::absorb()` терял `delete_block` и `toast` — клик «Удалить блок» теперь открывает подтверждение и удаляет блок.
 
 ## Волна 1 — параллельно (файлы не пересекаются)
@@ -85,3 +84,11 @@
 | **S11-core** | B3 | `saved_views.rs` (заглушка уже объявлена), `planning.rs`, `views/planning_view.rs`, `ui_state.rs`, `vault.rs` | Модель `SavedView` (режим + фильтры + имя) и хранение как `view`-блок в обычной `.eml`-странице: `create/list/delete`, применение к `PlanningState`, round-trip тесты. UI-секция сайдбара — в волне 5. |
 | **C8-core** | C8 | `page_bundle.rs` (заглушка объявлена), при необходимости `export.rs`/`importers/*` | Move/copy поддерева между двумя хранилищами (дети едут, `[[ссылки]]` переписываются) + bundle export/import zip (`.eml` + дети) с round-trip тестом на временных хранилищах. UI-команды — в волне 5. |
 | **B9-core** | B9 | `git_info.rs` (заглушка объявлена) | Опциональная локальная git-осведомлённость через `std::process::Command` (`git` только если в PATH; отсутствие — мягкий `None`): `git_available`, `status_porcelain(vault)`, `changed_since_index` (mtime/size vs `.index_state.json`), `page_history(vault, id)`, `commit_vault`; тесты на temp-git-репозитории, skip если git нет. |
+
+
+## Волна 5 — проводка Studio (файлы не пересекаются)
+
+| ID | Пункт ROADMAP | Владелец файлов | Суть и критерий приёмки |
+|---|---|---|---|
+| **S13 + S11-UI** | C6 + B3 | `main.rs`, `views/sidebar/{mod,tree,dnd}.rs`, `views/palette.rs`, `views/planning_view.rs` (минимум), `views/mod.rs`, `saved_views.rs` (только фиксы), `i18n.rs` | C6: ПКМ/меню-клавиша по строке дерева → Rename/Duplicate/Pin/Delete/Export/Copy `[[link]]`, Shift/Ctrl-click мультивыбор, массовые операции, удаление через `confirm_delete` (батч), клавиатурный путь открывает то же меню. B3-UI: секция «Сохранить представление»/«Views» в сайдбаре: список `saved_views::list_saved_views`, клик применяет `apply_saved_view` и открывает Planning; сохранить текущие фильтры/режим Planning как view (команда палитры), удалить view; RU/EN ключи, тесты (мультивыбор, батч-удаление, сохранение/применение/удаление view). |
+| **B5-core** | B5 | `templates.rs` (заглушка объявлена), при необходимости `vault.rs` (только если без него никак; согласовать — волна 5 владеет только `templates.rs`) | Пользовательские шаблоны как `.eml`-страницы в папке `Templates`: `Template { id/subject, blocks }`, `list_templates(&Vault)`, `save_template(&mut Vault, name, blocks)`, `delete_template`, `instantiate_template(&mut Vault, &Template, parent) -> Result<usize,String>`, опционально `seed_builtin_templates` из переданных снаружи определений; редактирование страницы-шаблона меняет результат instantiate, удаление убирает; round-trip тесты; UI-проводка — волна 6. |
