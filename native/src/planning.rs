@@ -281,7 +281,7 @@ pub const BUCKET_ORDER: [Bucket; 7] = [
     Bucket::Done,
 ];
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TaskFilters {
     pub text: String,
     /// all | open | todo | doing | done
