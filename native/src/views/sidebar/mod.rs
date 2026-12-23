@@ -472,9 +472,6 @@ pub fn draw_sidebar(
         && ui.ctx().input(|i| {
             i.key_pressed(egui::Key::Menu) || (i.modifiers.shift && i.key_pressed(egui::Key::F10))
         });
-    if ui.ctx().input(|i| i.key_pressed(egui::Key::F10)) {
-        eprintln!("DEBUG keyboard_menu={} focused={:?} mods={:?}", keyboard_menu, ui.memory(|m| m.focused()), ui.ctx().input(|i| i.modifiers));
-    }
 
     let mut list = ui.new_child(
         UiBuilder::new()
@@ -1257,6 +1254,10 @@ mod tests {
                     egui::Area::new(egui::Id::unique("sidebar-harness"))
                         .fixed_pos(egui::Pos2::ZERO)
                         .show(ctx, |ui| {
+                            // Pin the harness to a real panel-sized sidebar so
+                            // rows pushed down by the Views header are not
+                            // clipped out of the auto-sized Area.
+                            ui.set_min_size(egui::vec2(260.0, 900.0));
                             let mut act = draw_sidebar(
                                 ui,
                                 &vault,
@@ -1891,7 +1892,7 @@ mod tests {
             },
         ]);
         assert!(
-            ctx.any_popup_open(),
+            egui::Popup::is_any_open(&ctx),
             "Shift+F10 on the selected row must open its context menu"
         );
     }

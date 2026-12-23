@@ -757,7 +757,7 @@ impl NativeApp {
                     })
                     .unwrap_or(View::Page)
             },
-            planning: PlanningState::default(),
+            planning: PlanningState::from_persisted_ui(),
             project: views::project::ProjectState::default(),
             graph: GraphState::new(),
             mail: MailState::default(),
@@ -6034,6 +6034,10 @@ mod app_tests {
         (
             NativeApp::new(cli::Launch {
                 vault: Some(dir.clone()),
+                // Pin the view: `ui_state.last_view` lives in the shared user
+                // data dir, so parallel tests would otherwise race each other
+                // through it (one opens Planning, another asserts Page).
+                view: Some(View::Page),
                 ..Default::default()
             }),
             dir,

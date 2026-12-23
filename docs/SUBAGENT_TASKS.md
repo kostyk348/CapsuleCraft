@@ -1,7 +1,7 @@
 # ROADMAP → задачи для субагентов
 
 Источник: [`docs/ROADMAP.md`](ROADMAP.md) (аудит v2.14.0). Составлено после проверки фактического
-состояния репозитория: `v2.14.0` (`ba6c416`), нативный тестовый набор — 429 тестов на момент релиза; после волны 1 (S1–S4 + проводка) — 454 passed; после волны 2 — 465 passed; после волны 3 — 485 passed; после волны 4 (S10+A7, S11-core, C8-core, B9-core) — **517 passed, 2 ignored** (`cargo test --manifest-path native/Cargo.toml`).
+состояния репозитория: `v2.14.0` (`ba6c416`), нативный тестовый набор — 429 тестов на момент релиза; после волны 1 (S1–S4 + проводка) — 454 passed; после волны 2 — 465 passed; после волны 3 — 485 passed; после волны 4 — 517 passed; после волны 5 (S13+S11-UI, B5-core) — **534 passed, 2 ignored** (`cargo test --manifest-path native/Cargo.toml`).
 
 Правила выдачи (обязательны для каждой карточки):
 
@@ -16,6 +16,8 @@
   `cargo +stable-x86_64-pc-windows-gnu test`; если сборка недоступна — написать это в отчёте,
   не выдавать непроверенное за зелёное.
 - **Отчёт субагента:** файлы + строки, что сделано, вывод теста (числа), узкие места/риски.
+
+> **Статус на 2026-12-23 (волна 5 влита):** S13 + S11-UI закрыты (ПКМ/Shift+F10-меню строк, Shift/Ctrl-мультивыбор, массовые duplicate/pin/delete через подтверждение, секция Views в сайдбаре, сохранение/применение/удаление `SavedView`, палитра `save_planning_view`); B5-core — `templates.rs` (шаблоны как `.eml`-страницы в папке Templates, save/list/delete/instantiate/seed, +9 тестов). Полный `cargo test`: **534 passed, 0 failed, 2 ignored** (lib и bin). Попутно: `PlanningState::default()` больше не читает `ui_state.json` (по умолчанию чистое состояние; приложение грузит фильтры через `from_persisted_ui()`), тесты `test_app()` пиннят `View::Page`, чтобы не гонялись через общий `ui_state.json`; починены harness-тесты сайдбара (Area без `set_min_size` обрезал строки после Views-секции) и проверка открытого меню (`egui::Popup::is_any_open`). Открыто: волна 6 — проводка C8 (move/copy/bundle), B9 (git-история/commit vault), B5 (список шаблонов в палитре/создание страницы), S14-B4 split panes.
 
 > Попутно исправлен баг: `EditorAction::absorb()` терял `delete_block` и `toast` — клик «Удалить блок» теперь открывает подтверждение и удаляет блок.
 
@@ -92,3 +94,11 @@
 |---|---|---|---|
 | **S13 + S11-UI** | C6 + B3 | `main.rs`, `views/sidebar/{mod,tree,dnd}.rs`, `views/palette.rs`, `views/planning_view.rs` (минимум), `views/mod.rs`, `saved_views.rs` (только фиксы), `i18n.rs` | C6: ПКМ/меню-клавиша по строке дерева → Rename/Duplicate/Pin/Delete/Export/Copy `[[link]]`, Shift/Ctrl-click мультивыбор, массовые операции, удаление через `confirm_delete` (батч), клавиатурный путь открывает то же меню. B3-UI: секция «Сохранить представление»/«Views» в сайдбаре: список `saved_views::list_saved_views`, клик применяет `apply_saved_view` и открывает Planning; сохранить текущие фильтры/режим Planning как view (команда палитры), удалить view; RU/EN ключи, тесты (мультивыбор, батч-удаление, сохранение/применение/удаление view). |
 | **B5-core** | B5 | `templates.rs` (заглушка объявлена), при необходимости `vault.rs` (только если без него никак; согласовать — волна 5 владеет только `templates.rs`) | Пользовательские шаблоны как `.eml`-страницы в папке `Templates`: `Template { id/subject, blocks }`, `list_templates(&Vault)`, `save_template(&mut Vault, name, blocks)`, `delete_template`, `instantiate_template(&mut Vault, &Template, parent) -> Result<usize,String>`, опционально `seed_builtin_templates` из переданных снаружи определений; редактирование страницы-шаблона меняет результат instantiate, удаление убирает; round-trip тесты; UI-проводка — волна 6. |
+
+
+## Волна 6 — остаток Studio (один владелец `main.rs`, остальное параллельно)
+
+| ID | Пункт ROADMAP | Владелец файлов | Суть и критерий приёмки |
+|---|---|---|---|
+| **W6-wire** | C8 + B9 + B5 | `main.rs`, `views/sidebar/*`, `views/palette.rs`, `views/mime_view.rs`, `views/mod.rs`, `i18n.rs`, `templates.rs`/`page_bundle.rs`/`git_info.rs` (только фиксы) | Проводка ядер волны 4–5: (C8) команды палитры/меню «Переместить страницу в хранилище…», «Копировать в хранилище…», «Экспорт набора страниц (zip)…», «Импорт набора…» с диалогом папки/файла и тостами отчёта; (B9) секция «История git» в MIME-вьюере при `git_info::git_available()/is_repo` + команда «Закоммитить хранилище»; (B5) шаблоны из `templates::list_templates` в палитре/«Новая страница из шаблона» + сохранение текущей страницы как шаблона + удаление; RU/EN i18n; тесты пайплайнов и софт-деградации без git. |
+| **B4-panes** | B4 | `main.rs`, `views/mod.rs`, `ui_state.rs`, `views/sidebar/*` — запускать строго ПОСЛЕ W6 (или отдельной волной) | Вторичная панель справа (graph/planning/вторая страница), минимальная ширина 980×640 без перекрытий, состояние в `ui_state`, без per-frame регрессий. |

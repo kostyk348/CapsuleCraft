@@ -469,9 +469,6 @@ pub fn draw_page_nodes(
             action.context_action = Some((chosen, index));
             action.row_click = true;
         }
-        if capsule.subject == "Beta" && menu_trigger {
-            eprintln!("DEBUG beta after popup open={} id={:?}", ui.ctx().any_popup_open(), ui.ctx().data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("page-menu-anchor", key.clone())))));
-        }
 
         if toggle {
             if is_collapsed {

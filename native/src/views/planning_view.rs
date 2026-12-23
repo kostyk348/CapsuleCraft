@@ -334,11 +334,17 @@ impl PlanningState {
 }
 
 impl Default for PlanningState {
+    /// Default planning state is **UI-free**: it never reads `ui_state.json`,
+    /// so headless tests and direct `draw` callers get deterministic defaults
+    /// regardless of what the user last persisted. The app opts in to the
+    /// persisted filters explicitly through [`PlanningState::from_persisted_ui`].
     fn default() -> Self {
         let today = chrono::Local::now().date_naive();
+        let filters = default_task_filters();
+        let persisted_filters = Some(FilterSnap::of(&filters));
         Self {
             mode: Mode::Agenda,
-            filters: default_task_filters(),
+            filters,
             quick_text: String::new(),
             quick_due: today_key(),
             quick_priority: "normal".into(),
@@ -353,9 +359,20 @@ impl Default for PlanningState {
             cache: PlanningMemo::default(),
             gantt_zoom: 1.0,
             gantt_drag: None,
-            filters_restored: false,
-            persisted_filters: None,
+            filters_restored: true,
+            persisted_filters,
         }
+    }
+}
+
+impl PlanningState {
+    /// App startup constructor: load the filters saved in `ui_state.json`.
+    pub fn from_persisted_ui() -> Self {
+        let mut state = Self::default();
+        let filters = load_saved_filters();
+        state.persisted_filters = Some(FilterSnap::of(&filters));
+        state.filters = filters;
+        state
     }
 }
 
