@@ -31,12 +31,39 @@ use crate::{
 
 use super::{centred, empty_state, header, section, segments, stat, ViewAction};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Agenda,
     Kanban,
     Gantt,
     Calendar,
+}
+
+impl Mode {
+    /// Board modes in toolbar order (matches the mode segments).
+    pub const ALL: [Mode; 4] = [Mode::Agenda, Mode::Kanban, Mode::Gantt, Mode::Calendar];
+
+    /// Stable persistence key used by saved views (`view` block `mode`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Agenda => "agenda",
+            Mode::Kanban => "kanban",
+            Mode::Gantt => "gantt",
+            Mode::Calendar => "calendar",
+        }
+    }
+
+    /// Decode a persisted key; unknown values are `None` (caller ignores the
+    /// malformed saved view instead of guessing a mode).
+    pub fn from_key(key: &str) -> Option<Mode> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "agenda" => Some(Mode::Agenda),
+            "kanban" => Some(Mode::Kanban),
+            "gantt" => Some(Mode::Gantt),
+            "calendar" => Some(Mode::Calendar),
+            _ => None,
+        }
+    }
 }
 
 pub struct PlanningState {
@@ -408,7 +435,7 @@ pub fn draw(
         (t(locale, Key::Calendar), state.mode == Mode::Calendar),
     ];
     if let Some(index) = segments(&mut bar, &options) {
-        state.mode = [Mode::Agenda, Mode::Kanban, Mode::Gantt, Mode::Calendar][index];
+        state.mode = Mode::ALL[index];
     }
     bar.add_space(10.0);
     let filters_active = state.filters.is_active();

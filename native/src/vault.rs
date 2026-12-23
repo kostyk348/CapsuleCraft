@@ -155,6 +155,25 @@ impl Vault {
         Ok(index)
     }
 
+    /// Remove the page at `index` from the vault and delete its `.eml` file
+    /// from disk. A missing file counts as removed; indices after `index`
+    /// shift down. Used for disposable saved-view pages (ordinary page
+    /// deletion in the UI still goes through the OS trash first).
+    pub fn remove_page(&mut self, index: usize) -> Result<(), String> {
+        let capsule = self
+            .capsules
+            .get(index)
+            .ok_or_else(|| "No page selected".to_string())?;
+        let path = self.dir.join(&capsule.file_name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("Delete failed: {err}")),
+        }
+        self.capsules.remove(index);
+        Ok(())
+    }
+
     pub fn reparent_page(
         &mut self,
         index: usize,
