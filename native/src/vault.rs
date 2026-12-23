@@ -48,6 +48,43 @@ fn collect_vault_eml_files(dir: &Path, base_dir: &Path, out: &mut Vec<(PathBuf, 
     }
 }
 
+/// Normalize a vault-relative page folder (`"Templates"`, `"Templates/weekly"`).
+/// Blank or `.`-only input is `None` (vault root). `..`, drive prefixes and
+/// absolute paths are rejected: a page folder must stay inside the vault.
+fn normalize_page_folder(folder: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = folder.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let normalized = raw.replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in normalized.split('/') {
+        let part = part.trim();
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("Page folder may not contain '..'".to_string());
+        }
+        if part.contains(':') {
+            return Err("Page folder may not contain a drive prefix".to_string());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join("/")))
+    }
+}
+
+/// Vault-relative `file_name` for a page in `folder` (already normalized).
+fn join_page_folder(folder: &Option<String>, file_name: &str) -> String {
+    match folder {
+        Some(folder) => format!("{folder}/{file_name}"),
+        None => file_name.to_string(),
+    }
+}
+
 impl Vault {
     pub fn load(dir: PathBuf) -> Self {
         let mut vault = Self {
@@ -118,6 +155,20 @@ impl Vault {
     }
 
     pub fn create_page(&mut self, parent: Option<String>) -> Result<usize, String> {
+        self.create_page_in_folder(parent, None)
+    }
+
+    /// Create a blank page inside a vault-relative `folder` (for example
+    /// `"Templates"`), creating the folder on save. `None` or a blank folder is
+    /// identical to [`Vault::create_page`]: the page lands in the vault root.
+    /// `..`, drive prefixes and absolute paths are dropped/rejected so a page
+    /// can never be written outside the vault.
+    pub fn create_page_in_folder(
+        &mut self,
+        parent: Option<String>,
+        folder: Option<&str>,
+    ) -> Result<usize, String> {
+        let folder = normalize_page_folder(folder)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|err| format!("Clock error: {err}"))?;
@@ -126,15 +177,19 @@ impl Vault {
 
         let mut file_name = format!("capsule_native_{suffix}.eml");
         let mut counter = 1;
-        while self.dir.join(&file_name).exists()
+        while self
+            .dir
+            .join(join_page_folder(&folder, &file_name))
+            .exists()
             || self
                 .capsules
                 .iter()
-                .any(|capsule| capsule.file_name == file_name)
+                .any(|capsule| capsule.file_name == join_page_folder(&folder, &file_name))
         {
             file_name = format!("capsule_native_{suffix}_{counter}.eml");
             counter += 1;
         }
+        let file_name = join_page_folder(&folder, &file_name);
         let message_id = format!(
             "<capsule-native-{suffix}-{stamp}-{}@vault.local>",
             self.capsules.len()
@@ -676,6 +731,65 @@ mod tests {
             .capsules
             .iter()
             .any(|c| c.file_name == "docs/doc_guide.eml"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_page_in_folder_places_the_page_in_a_subfolder() {
+        let dir = std::env::temp_dir().join(format!(
+            "capsuleos-vault-folder-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut vault = Vault::load(dir.clone());
+
+        // A page in a folder: written under `<vault>/Templates/…`, never at the root.
+        let in_folder = vault
+            .create_page_in_folder(None, Some("Templates"))
+            .unwrap();
+        let file_name = vault.capsules[in_folder].file_name.clone();
+        assert!(file_name.starts_with("Templates/"), "{file_name}");
+        assert!(dir.join(&file_name).is_file());
+        assert!(dir.join("Templates").is_dir());
+
+        // Blank / `none` folder and `create_page` stay in the vault root.
+        let root_page = vault.create_page(None).unwrap();
+        assert!(!vault.capsules[root_page].file_name.contains('/'));
+        let dotted = vault.create_page_in_folder(None, Some("./")).unwrap();
+        assert!(!vault.capsules[dotted].file_name.contains('/'));
+
+        // Nested folders are normalized with forward slashes.
+        let nested = vault
+            .create_page_in_folder(None, Some("Templates\\weekly/"))
+            .unwrap();
+        assert_eq!(
+            vault.capsules[nested].file_name,
+            format!(
+                "Templates/weekly/{}",
+                vault.capsules[nested].file_name.rsplit('/').next().unwrap()
+            )
+        );
+
+        // Escaping the vault is refused.
+        assert!(vault
+            .create_page_in_folder(None, Some("../outside"))
+            .is_err());
+        assert!(vault
+            .create_page_in_folder(None, Some("C:/Windows"))
+            .is_err());
+        assert_eq!(vault.capsules.len(), 4, "rejected folders create no page");
+
+        // A reload walks the subfolders and keeps the vault-relative names.
+        let reloaded = Vault::load(dir.clone());
+        assert_eq!(reloaded.capsules.len(), 4);
+        assert!(reloaded
+            .capsules
+            .iter()
+            .any(|capsule| capsule.file_name == file_name));
 
         let _ = fs::remove_dir_all(&dir);
     }
