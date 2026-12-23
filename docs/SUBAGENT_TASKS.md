@@ -72,3 +72,16 @@
 - S5 (LIMITATIONS.md, NATIVE_MAIN_DECOMPOSITION.md) закрыт: main.rs = 5205 строк, 93 .rs файла / 58 110 строк.
 - A1 (drag-and-drop документов), A6 (кэш inline-строк), C3 (кэш пути pdfium) закрыты частично
   в v2.14.0 — в карточках S7 и S8 делать только незакрытые половины.
+
+
+## Волна 4 — параллельно (файлы не пересекаются)
+
+Статус-заголовки `page_bundle.rs`, `saved_views.rs`, `templates.rs`, `git_info.rs` объявлены в `main.rs`
+до старта, поэтому субагенты не трогают `main.rs` (кроме S10+A7).
+
+| ID | Пункт ROADMAP | Владелец файлов | Суть и критерий приёмки |
+|---|---|---|---|
+| **S10+A7** | B1–B2 + A7 | `main.rs`, `views/mod.rs`, `views/project.rs` (новый), `sidebar/*`, `views/palette.rs`, `cli.rs`, `i18n.rs` | `View::Project`: дашборд по `index.eml` + `IndexState` + `PlanningState` (мета, дерево модулей, реестр доков, техдолг, задачи, «последняя индексация»), действия re-index / verify (существующая модалка S6) / reveal / «изменилось с индексации» (mtime+size vs `.index_state.json`), пустое состояние для не-проектного хранилища; RU/EN. Плюс A7: `PageSnapshot` покрывает `attachments` и `page_canvas` (undo удаления вложения/штриха). |
+| **S11-core** | B3 | `saved_views.rs` (заглушка уже объявлена), `planning.rs`, `views/planning_view.rs`, `ui_state.rs`, `vault.rs` | Модель `SavedView` (режим + фильтры + имя) и хранение как `view`-блок в обычной `.eml`-странице: `create/list/delete`, применение к `PlanningState`, round-trip тесты. UI-секция сайдбара — в волне 5. |
+| **C8-core** | C8 | `page_bundle.rs` (заглушка объявлена), при необходимости `export.rs`/`importers/*` | Move/copy поддерева между двумя хранилищами (дети едут, `[[ссылки]]` переписываются) + bundle export/import zip (`.eml` + дети) с round-trip тестом на временных хранилищах. UI-команды — в волне 5. |
+| **B9-core** | B9 | `git_info.rs` (заглушка объявлена) | Опциональная локальная git-осведомлённость через `std::process::Command` (`git` только если в PATH; отсутствие — мягкий `None`): `git_available`, `status_porcelain(vault)`, `changed_since_index` (mtime/size vs `.index_state.json`), `page_history(vault, id)`, `commit_vault`; тесты на temp-git-репозитории, skip если git нет. |
