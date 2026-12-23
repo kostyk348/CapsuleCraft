@@ -1251,6 +1251,17 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 shortcut: None,
             },
         ),
+        (
+            Command::SetView(View::Project),
+            PaletteCommand {
+                id: "view_project",
+                title: View::Project.title(locale).into(),
+                hint: t(locale, Key::ProjectTitle).into(),
+                group: t(locale, Key::PaletteNavigation).into(),
+                keywords: nav(View::Project),
+                shortcut: None,
+            },
+        ),
     ]
 }
 

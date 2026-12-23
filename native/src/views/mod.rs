@@ -9,6 +9,7 @@ pub mod mail_view;
 pub mod mime_view;
 pub mod palette;
 pub mod planning_view;
+pub mod project;
 pub mod sidebar;
 pub use sidebar as sidebar_view;
 pub mod threads_view;
@@ -34,11 +35,12 @@ pub enum View {
     Threads,
     Mime,
     Mail,
+    Project,
     Faq,
 }
 
 impl View {
-    pub fn all() -> [View; 6] {
+    pub fn all() -> [View; 7] {
         [
             View::Page,
             View::Planning,
@@ -46,6 +48,7 @@ impl View {
             View::Threads,
             View::Mime,
             View::Mail,
+            View::Project,
         ]
     }
     pub fn key(self) -> Key {
@@ -56,6 +59,7 @@ impl View {
             View::Threads => Key::NavThreads,
             View::Mime => Key::NavMime,
             View::Mail => Key::NavPreview,
+            View::Project => Key::NavProject,
             View::Faq => Key::Faq,
         }
     }
@@ -70,6 +74,7 @@ impl View {
             View::Threads => "threads",
             View::Mime => "mime",
             View::Mail => "mail",
+            View::Project => "project",
             View::Faq => "faq",
         }
     }
@@ -82,6 +87,7 @@ impl View {
             "threads" => Some(View::Threads),
             "mime" => Some(View::Mime),
             "mail" => Some(View::Mail),
+            "project" => Some(View::Project),
             "faq" => Some(View::Faq),
             _ => None,
         }
@@ -95,6 +101,7 @@ impl View {
             View::Threads => Icon::Mail,
             View::Mime => Icon::Code,
             View::Mail => Icon::Mail,
+            View::Project => Icon::Folder,
             View::Faq => Icon::Info,
         }
     }
@@ -120,6 +127,8 @@ pub struct ViewAction {
     pub toast: Option<String>,
     pub request_palette: bool,
     pub request_save: bool,
+    /// Project dashboard asked for a shell-side action (re-index, verify…).
+    pub project: Option<project::ProjectAction>,
 }
 
 impl ViewAction {
@@ -132,6 +141,7 @@ impl ViewAction {
         self.toast = other.toast.or_else(|| self.toast.take());
         self.request_palette |= other.request_palette;
         self.request_save |= other.request_save;
+        self.project = other.project.or(self.project);
     }
 }
 

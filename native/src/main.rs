@@ -280,6 +280,10 @@ struct PageSnapshot {
     tags: Vec<String>,
     status: String,
     blocks: Vec<Value>,
+    /// A7: attachments and the full-page canvas are page state too — a
+    /// deleted attachment or a canvas stroke must be undoable.
+    attachments: Vec<mime::Attachment>,
+    page_canvas: Option<Value>,
 }
 
 impl PageSnapshot {
@@ -289,6 +293,8 @@ impl PageSnapshot {
             tags: capsule.tags.clone(),
             status: capsule.status.clone(),
             blocks: capsule.blocks.clone(),
+            attachments: capsule.attachments.clone(),
+            page_canvas: capsule.page_canvas.clone(),
         }
     }
 
@@ -297,6 +303,8 @@ impl PageSnapshot {
         capsule.tags = self.tags.clone();
         capsule.status = self.status.clone();
         capsule.blocks = self.blocks.clone();
+        capsule.attachments = self.attachments.clone();
+        capsule.page_canvas = self.page_canvas.clone();
     }
 }
 
@@ -389,6 +397,7 @@ struct NativeApp {
     locale: Locale,
     view: View,
     planning: PlanningState,
+    project: views::project::ProjectState,
     graph: GraphState,
     mail: MailState,
     threads: ThreadsState,
@@ -740,6 +749,7 @@ impl NativeApp {
                     .unwrap_or(View::Page)
             },
             planning: PlanningState::default(),
+            project: views::project::ProjectState::default(),
             graph: GraphState::new(),
             mail: MailState::default(),
             threads: ThreadsState::default(),
@@ -1785,14 +1795,31 @@ impl NativeApp {
     }
 
     fn reveal_vault_folder(&mut self) {
+        let dir = self.vault.dir.clone();
+        self.reveal_folder(dir, Key::CommandRevealVault);
+    }
+
+    /// B2: reveal the project root (the folder containing `.capsule`).
+    fn reveal_project_source(&mut self) {
+        let source = self
+            .vault
+            .dir
+            .parent()
+            .filter(|parent| parent.is_dir())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.vault.dir.clone());
+        self.reveal_folder(source, Key::ProjectSourceRevealed);
+    }
+
+    fn reveal_folder(&mut self, dir: PathBuf, toast_key: Key) {
         #[cfg(target_os = "android")]
         {
+            let _ = (dir, toast_key);
             // A NativeActivity has no file-manager intent to reuse.
             self.toast(t(self.locale, Key::RevealFailed));
         }
         #[cfg(not(target_os = "android"))]
         {
-            let dir = self.vault.dir.clone();
             let opened = match std::env::consts::OS {
                 "windows" => std::process::Command::new("explorer")
                     .arg(&dir)
@@ -1805,7 +1832,7 @@ impl NativeApp {
                     .is_ok(),
             };
             if opened {
-                self.toast(t(self.locale, Key::CommandRevealVault));
+                self.toast(t(self.locale, toast_key));
             } else {
                 self.status_error = true;
                 self.status = t(self.locale, Key::RevealFailed).to_string();
@@ -2591,19 +2618,28 @@ impl NativeApp {
             match project_parser::ingest_project(&folder, &target) {
                 Ok(summary) => {
                     self.switch_to_vault(target);
-                    self.toast(format!(
-                        "Project {} synchronized: {} modules ({} updated, {} removed)",
-                        summary.project_name,
-                        summary.modules_count,
-                        summary.capsules_updated,
-                        summary.capsules_removed
-                    ));
+                    self.project.invalidate();
+                    self.toast_project_sync(&summary);
                 }
                 Err(err) => {
-                    self.toast(format!("Error indexing project: {err}"));
+                    self.toast(format!("{}: {err}", t(self.locale, Key::ProjectIndexError)));
                 }
             }
         }
+    }
+
+    fn toast_project_sync(&mut self, summary: &project_parser::IngestSummary) {
+        self.toast(format!(
+            "{} {}: {} {} ({} / {}, {} / {})",
+            t(self.locale, Key::ProjectSyncDone),
+            summary.project_name,
+            summary.modules_count,
+            t(self.locale, Key::ProjectModulesWord),
+            summary.capsules_updated,
+            t(self.locale, Key::ProjectUpdatedWord),
+            summary.capsules_removed,
+            t(self.locale, Key::ProjectRemovedWord),
+        ));
     }
 
     fn ingest_current_project(&mut self) {
@@ -2616,16 +2652,11 @@ impl NativeApp {
         match project_parser::ingest_project(root, &target) {
             Ok(summary) => {
                 self.switch_to_vault(target);
-                self.toast(format!(
-                    "Project {} synchronized: {} modules ({} updated, {} removed)",
-                    summary.project_name,
-                    summary.modules_count,
-                    summary.capsules_updated,
-                    summary.capsules_removed
-                ));
+                self.project.invalidate();
+                self.toast_project_sync(&summary);
             }
             Err(err) => {
-                self.toast(format!("Error syncing project: {err}"));
+                self.toast(format!("{}: {err}", t(self.locale, Key::ProjectSyncError)));
             }
         }
     }
@@ -3513,11 +3544,43 @@ impl NativeApp {
     }
 }
 
+fn same_attachments(a: &[mime::Attachment], b: &[mime::Attachment]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(left, right)| {
+            left.name == right.name
+                && left.cid == right.cid
+                && left.mime_type == right.mime_type
+                && left.content == right.content
+                && left.size_bytes == right.size_bytes
+                && left.raw_b64 == right.raw_b64
+        })
+}
+
+fn attachment_snapshot_json(attachments: &[mime::Attachment]) -> Value {
+    Value::Array(
+        attachments
+            .iter()
+            .map(|attachment| {
+                json!({
+                    "name": attachment.name,
+                    "cid": attachment.cid,
+                    "mime_type": attachment.mime_type,
+                    "content": attachment.content,
+                    "size_bytes": attachment.size_bytes,
+                    "raw_b64": attachment.raw_b64,
+                })
+            })
+            .collect(),
+    )
+}
+
 fn same_snapshot(a: &PageSnapshot, b: &PageSnapshot) -> bool {
     a.subject == b.subject
         && a.tags == b.tags
         && a.status == b.status
         && Value::Array(a.blocks.clone()) == Value::Array(b.blocks.clone())
+        && same_attachments(&a.attachments, &b.attachments)
+        && a.page_canvas == b.page_canvas
 }
 
 fn snapshot_to_string(snapshot: &PageSnapshot) -> String {
@@ -3526,12 +3589,51 @@ fn snapshot_to_string(snapshot: &PageSnapshot) -> String {
         "tags": snapshot.tags,
         "status": snapshot.status,
         "blocks": snapshot.blocks,
+        "attachments": attachment_snapshot_json(&snapshot.attachments),
+        "page_canvas": snapshot.page_canvas,
     })
     .to_string()
 }
 
 fn snapshot_from_string(raw: &str) -> Option<PageSnapshot> {
     let value: Value = serde_json::from_str(raw).ok()?;
+    let attachments = value
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| mime::Attachment {
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    cid: item
+                        .get("cid")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    mime_type: item
+                        .get("mime_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    content: item
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    size_bytes: item.get("size_bytes").and_then(Value::as_u64).unwrap_or(0)
+                        as usize,
+                    raw_b64: item
+                        .get("raw_b64")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(PageSnapshot {
         subject: value.get("subject")?.as_str()?.to_string(),
         tags: value
@@ -3542,6 +3644,11 @@ fn snapshot_from_string(raw: &str) -> Option<PageSnapshot> {
             .collect(),
         status: value.get("status")?.as_str()?.to_string(),
         blocks: value.get("blocks")?.as_array()?.clone(),
+        attachments,
+        page_canvas: value
+            .get("page_canvas")
+            .filter(|canvas| !canvas.is_null())
+            .cloned(),
     })
 }
 
@@ -4256,6 +4363,7 @@ impl NativeApp {
         shell.absorb(sidebar_action);
 
         let mut view_action = ViewAction::default();
+        self.project.observe_view(self.view);
         let central_margin = if is_compact { 0 } else { 8 };
         let central_corner = if is_compact { 0 } else { 8 };
         egui::CentralPanel::default()
@@ -4417,6 +4525,13 @@ impl NativeApp {
                                 ),
                             }
                         }
+                        View::Project => view_action.absorb(views::project::draw(
+                            ui,
+                            &self.vault,
+                            &mut self.project,
+                            self.locale,
+                            self.revision,
+                        )),
                         View::Faq => {
                             // The content area stays empty; the FAQ overlay carries the view.
                         }
@@ -4634,6 +4749,14 @@ impl NativeApp {
         }
         if let Some(path) = shell.switch_vault {
             self.switch_to_vault(path);
+        }
+        if let Some(project_action) = view_action.project.take() {
+            match project_action {
+                views::project::ProjectAction::Reindex => self.ingest_current_project(),
+                views::project::ProjectAction::Verify => self.verify_vault_integrity(),
+                views::project::ProjectAction::RevealSource => self.reveal_project_source(),
+                views::project::ProjectAction::IndexProject => self.open_project_dialog(),
+            }
         }
         if editor.toggle_wide {
             self.toggle_wide_canvas();
@@ -5930,6 +6053,212 @@ mod app_tests {
         app.search.clear();
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A7: attaching a file is an undo step; Ctrl+Z removes the attachment and
+    /// redo brings it back.
+    #[test]
+    fn attach_then_undo_removes_attachment() {
+        let (mut app, dir) = test_app();
+        app.new_page(None);
+        app.sync_snapshot();
+        let index = app.selected.expect("page selected");
+        assert!(app.vault.capsules[index].attachments.is_empty());
+        app.vault.capsules[index]
+            .attachments
+            .push(mime::Attachment {
+                name: "spec.pdf".into(),
+                cid: "spec-pdf@capsuleos".into(),
+                mime_type: "application/pdf".into(),
+                content: String::new(),
+                size_bytes: 128,
+                raw_b64: Some("JVBERi0=".into()),
+            });
+        app.record_change();
+        assert_eq!(app.vault.capsules[index].attachments.len(), 1);
+        app.undo();
+        assert!(
+            app.vault.capsules[index].attachments.is_empty(),
+            "undo must remove the attached file"
+        );
+        app.redo();
+        assert_eq!(
+            app.vault.capsules[index].attachments.len(),
+            1,
+            "redo must restore the attachment"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A7: a canvas stroke is an undo step; Ctrl+Z restores the previous canvas.
+    #[test]
+    fn canvas_edit_then_undo_reverts_the_edit() {
+        let (mut app, dir) = test_app();
+        app.new_page(None);
+        app.sync_snapshot();
+        let index = app.selected.expect("page selected");
+        assert!(app.vault.capsules[index].page_canvas.is_none());
+        app.vault.capsules[index].page_canvas = Some(json!({
+            "elements": [{"kind": "stroke", "points": [[1.0, 2.0], [3.0, 4.0]]}],
+            "snap": false
+        }));
+        app.record_change();
+        assert_eq!(
+            app.vault.capsules[index].page_canvas.as_ref().unwrap()["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        app.undo();
+        assert!(
+            app.vault.capsules[index].page_canvas.is_none(),
+            "undo must revert the canvas stroke"
+        );
+        app.redo();
+        assert_eq!(
+            app.vault.capsules[index].page_canvas.as_ref().unwrap()["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "redo must restore the stroke"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A7 snapshot JSON round-trip: attachments and page_canvas survive the
+    /// serialization the history store persists between steps.
+    #[test]
+    fn page_snapshot_round_trips_attachments_and_canvas() {
+        let mut capsule = Capsule::blank("snap@test".into(), "snap.eml".into(), "Snap".into());
+        capsule.attachments.push(mime::Attachment {
+            name: "scan.pdf".into(),
+            cid: "scan-pdf@capsuleos".into(),
+            mime_type: "application/pdf".into(),
+            content: "lossy".into(),
+            size_bytes: 42,
+            raw_b64: Some("JVBERi0=".into()),
+        });
+        capsule.page_canvas = Some(json!({"elements": [{"kind": "stroke"}], "snap": true}));
+        let snapshot = PageSnapshot::of(&capsule);
+        let raw = snapshot_to_string(&snapshot);
+        let restored = snapshot_from_string(&raw).expect("snapshot parses");
+        assert!(same_snapshot(&snapshot, &restored));
+        assert_eq!(restored.attachments.len(), 1);
+        assert_eq!(restored.attachments[0].name, "scan.pdf");
+        assert_eq!(restored.attachments[0].raw_b64.as_deref(), Some("JVBERi0="));
+        assert!(restored.page_canvas.is_some());
+
+        // Legacy history entries without the new keys still parse.
+        let legacy = json!({
+            "subject": "Snap",
+            "tags": [],
+            "status": "Active",
+            "blocks": []
+        })
+        .to_string();
+        let parsed = snapshot_from_string(&legacy).expect("legacy snapshot parses");
+        assert!(parsed.attachments.is_empty());
+        assert!(parsed.page_canvas.is_none());
+    }
+
+    /// B1: the Project view renders a project vault (index.eml + state) and a
+    /// plain vault (empty state) headlessly without panicking; the shell wires
+    /// the palette/nav view switch.
+    #[test]
+    fn project_view_renders_project_and_empty_state() {
+        let root = std::env::temp_dir().join(format!(
+            "cc_project_view_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let vault_dir = root.join(".capsule");
+        std::fs::create_dir_all(&vault_dir).unwrap();
+        let mut index = Capsule::blank(
+            "<project-index-demo@capsuleos.local>".into(),
+            "index.eml".into(),
+            "📦 demo (Overview)".into(),
+        );
+        index.blocks = vec![json!({
+            "id": "c1",
+            "type": "callout",
+            "data": {"icon": "info", "text": "Ecosystem: Rust (Cargo)\nRoot path: /tmp/demo"}
+        })];
+        std::fs::write(vault_dir.join("index.eml"), mime::assemble_eml(&index)).unwrap();
+        let state = project_parser::IndexState {
+            version: 1,
+            project_name: "demo".into(),
+            files: HashMap::new(),
+        };
+        std::fs::write(
+            vault_dir.join(".index_state.json"),
+            serde_json::to_string(&state).unwrap(),
+        )
+        .unwrap();
+
+        // The shell accepts `--view project` without entering a frame (frames
+        // persist the active view into the user's ui_state.json).
+        let app = NativeApp::new(cli::Launch {
+            vault: Some(vault_dir.clone()),
+            view: Some(View::Project),
+            ..Default::default()
+        });
+        assert_eq!(app.view, View::Project);
+        drop(app);
+
+        // Render the dashboard through the real draw pass on a scratch state.
+        let vault = Vault::load(vault_dir.clone());
+        let mut project_state = views::project::ProjectState::default();
+        project_state.observe_view(View::Project);
+        let ctx = egui::Context::default();
+        let raw = frame_input();
+        {
+            let mut out = ctx.run_ui(raw.clone(), |ui| {
+                let action = views::project::draw(
+                    ui,
+                    &vault,
+                    &mut project_state,
+                    Locale::En,
+                    0,
+                );
+                assert!(action.project.is_none(), "no action without a click");
+            });
+            out.textures_delta.clear();
+        }
+        assert!(project_state.scan_count >= 1, "project dashboard built");
+        {
+            let dashboard = project_state.dashboard(&vault, 0, false);
+            assert!(dashboard.is_project);
+            assert_eq!(dashboard.project_name, "demo");
+        }
+        let _ = std::fs::remove_dir_all(root);
+
+        // Plain vault: same view must show the empty state, not a panic.
+        let plain_root = std::env::temp_dir().join(format!(
+            "cc_project_view_plain_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&plain_root).unwrap();
+        let plain = Vault::load(plain_root.join("plain-vault"));
+        let mut plain_state = views::project::ProjectState::default();
+        plain_state.observe_view(View::Project);
+        {
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = views::project::draw(ui, &plain, &mut plain_state, Locale::En, 0);
+            });
+            out.textures_delta.clear();
+        }
+        let dashboard = plain_state.dashboard(&plain, 0, false);
+        assert!(!dashboard.is_project);
+        let _ = std::fs::remove_dir_all(plain_root);
     }
 }
 

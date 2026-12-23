@@ -50,6 +50,20 @@ pub fn render_vault_menu_contents(
 
     if menu_row(
         ui,
+        Some(Icon::Graph),
+        t(locale, Key::NavProject),
+        Some(&t(locale, Key::ProjectMenuHint)),
+        true,
+        false,
+        false,
+    )
+    .clicked()
+    {
+        action.view = Some(crate::views::View::Project);
+    }
+
+    if menu_row(
+        ui,
         Some(Icon::Reload),
         &t(locale, Key::SyncFolderMenu).to_string(),
         Some(&t(locale, Key::SyncFolderMenuHint)),
