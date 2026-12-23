@@ -178,6 +178,7 @@ fn parse_view(value: &str) -> Option<View> {
         "threads" => Some(View::Threads),
         "mime" => Some(View::Mime),
         "mail" | "email" => Some(View::Mail),
+        "project" | "dashboard" => Some(View::Project),
         "faq" | "help" => Some(View::Faq),
         _ => None,
     }
@@ -252,6 +253,18 @@ mod tests {
         assert_eq!(launch.view, Some(View::Faq));
         let alias = parse(&args(&["--view", "help"]));
         assert_eq!(alias.view, Some(View::Faq));
+    }
+
+    #[test]
+    fn project_view_flag_matches_storage_key() {
+        let launch = parse(&args(&["--view", "project"]));
+        assert_eq!(launch.view, Some(View::Project));
+        assert_eq!(View::Project.storage_key(), "project");
+        assert_eq!(View::from_storage_key("project"), Some(View::Project));
+        assert_eq!(
+            parse(&args(&["--view", "dashboard"])).view,
+            Some(View::Project)
+        );
     }
 
     #[test]
