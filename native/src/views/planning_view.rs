@@ -246,6 +246,12 @@ fn vault_fingerprint(vault: &Vault) -> u64 {
 }
 
 impl PlanningState {
+    /// Wave 5 (B3): a saved view was applied from outside, so the first-frame
+    /// `ui_state.json` restore must not overwrite the view's filters.
+    pub fn mark_filters_restored(&mut self) {
+        self.filters_restored = true;
+    }
+
     /// On the first frame load the persisted planning filters unless the
     /// caller already set non-default filters in memory.
     fn restore_filters(&mut self) {

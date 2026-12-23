@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Align2, Color32, FontId, Frame, Margin, Stroke};
+use eframe::egui::{self, Align2, Color32, FontId, Frame, Margin, RichText, Sense, Stroke};
 use i18n::{t, Key, Locale};
 use icons::Icon;
 use mime::Capsule;
@@ -388,6 +388,8 @@ fn hobonichi_year(locale: Locale) -> (String, Vec<serde_json::Value>) {
 struct NativeApp {
     vault: Vault,
     selected: Option<usize>,
+    /// C6 multi-selection of sidebar tree rows (Message-IDs).
+    multi_selected: views::sidebar::MultiSelect,
     collapsed: HashSet<String>,
     search: String,
     dirty: bool,
@@ -421,6 +423,12 @@ struct NativeApp {
     confirm_delete: bool,
     /// Block index pending confirmation (None = no block delete in flight).
     confirm_block: Option<usize>,
+    /// B3: cached saved planning views keyed by `revision` (no per-frame scan).
+    saved_views: Vec<saved_views::SavedView>,
+    saved_views_rev: Option<u64>,
+    /// B3: open "save planning view" name prompt (Some = modal open, text is
+    /// the current input so an empty/whitespace name can be rejected).
+    save_view_prompt: Option<String>,
     show_appearance: bool,
     show_onboarding: bool,
     onboarding_step: usize,
@@ -727,6 +735,7 @@ impl NativeApp {
             frame_log_since: Instant::now(),
             vault,
             selected,
+            multi_selected: views::sidebar::MultiSelect::default(),
             collapsed: HashSet::new(),
             search: launch.search.clone().unwrap_or_default(),
             dirty: false,
@@ -765,6 +774,9 @@ impl NativeApp {
             toast: None,
             confirm_delete: false,
             confirm_block: None,
+            saved_views: Vec::new(),
+            saved_views_rev: None,
+            save_view_prompt: None,
             show_appearance: false,
             show_onboarding: false,
             onboarding_step: 0,
@@ -1433,6 +1445,24 @@ impl NativeApp {
     /// stored revision against this and rebuild lazily on the next use.
     fn bump_revision(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        // Any vault mutation can add/remove a saved-view page: re-list lazily
+        // on the next `ensure_saved_views`.
+        self.saved_views_rev = None;
+    }
+
+    /// B3: re-list saved views only when the vault revision changed.
+    fn ensure_saved_views(&mut self) {
+        if self.saved_views_rev == Some(self.revision) {
+            return;
+        }
+        self.saved_views = saved_views::list_saved_views(&self.vault);
+        self.saved_views_rev = Some(self.revision);
+    }
+
+    /// Force a saved-view list refresh right after a save/delete action.
+    fn refresh_saved_views(&mut self) {
+        self.saved_views = saved_views::list_saved_views(&self.vault);
+        self.saved_views_rev = Some(self.revision);
     }
 
     /// Rebuild the revision-keyed memos when (and only when) the revision
@@ -1441,6 +1471,9 @@ impl NativeApp {
         if self.memo_rev == Some(self.revision) && self.tree_cache.is_some() {
             return;
         }
+        // C6: drop multi-selected ids whose pages disappeared (reload/delete/
+        // vault switch) whenever the vault revision changed.
+        self.multi_selected.prune(&self.vault.capsules);
         let tree = PageTree::build(&self.vault.capsules);
         self.tree_builds += 1;
         let id_map: HashMap<String, usize> = self
@@ -1693,37 +1726,65 @@ impl NativeApp {
     /// Clone the current page into a new one: same blocks, tags and body,
     /// fresh identity and file.
     fn duplicate_selected(&mut self) {
-        if !self.save_selected() {
-            return;
-        }
         let Some(index) = self.selected else {
             return;
         };
-        let source = match self.vault.capsules.get(index) {
-            Some(capsule) => capsule.clone(),
-            None => return,
-        };
-        match self.vault.create_page(None) {
-            Ok(new_index) => {
-                if let Some(capsule) = self.vault.capsules.get_mut(new_index) {
-                    capsule.subject = format!("{} (copy)", source.subject);
-                    capsule.blocks = source.blocks.clone();
-                    capsule.tags = source.tags.clone();
-                    capsule.plain_body = source.plain_body.clone();
-                    capsule.html_body = source.html_body.clone();
-                    capsule.in_reply_to = None;
-                    capsule.parent_id = None;
+        self.duplicate_pages(&[index]);
+    }
+
+    /// C6 bulk duplicate: clone each target page (same blocks/tags/body, fresh
+    /// identity and file). The last copy becomes the open page.
+    fn duplicate_pages(&mut self, indices: &[usize]) {
+        if !self.save_selected() {
+            return;
+        }
+        let sources: Vec<Capsule> = indices
+            .iter()
+            .filter_map(|&index| self.vault.capsules.get(index).cloned())
+            .collect();
+        if sources.is_empty() {
+            return;
+        }
+        let mut created = 0usize;
+        let mut last_new = None;
+        for source in sources {
+            match self.vault.create_page(None) {
+                Ok(new_index) => {
+                    if let Some(capsule) = self.vault.capsules.get_mut(new_index) {
+                        capsule.subject = format!("{} (copy)", source.subject);
+                        capsule.blocks = source.blocks.clone();
+                        capsule.tags = source.tags.clone();
+                        capsule.plain_body = source.plain_body.clone();
+                        capsule.html_body = source.html_body.clone();
+                        capsule.in_reply_to = None;
+                        capsule.parent_id = None;
+                    }
+                    if self.vault.save(new_index).is_ok() {
+                        created += 1;
+                        last_new = Some(new_index);
+                    }
                 }
-                if self.vault.save(new_index).is_ok() {
-                    self.selected = Some(new_index);
-                    self.dirty = false;
-                    self.refresh_links();
-                    self.toast(t(self.locale, Key::Duplicated));
+                Err(err) => {
+                    self.status = err;
+                    self.status_error = true;
+                    break;
                 }
             }
-            Err(err) => {
-                self.status = err;
-                self.status_error = true;
+        }
+        if created > 0 {
+            if let Some(new_index) = last_new {
+                self.selected = Some(new_index);
+                self.dirty = false;
+            }
+            self.refresh_links();
+            if created == 1 {
+                self.toast(t(self.locale, Key::Duplicated));
+            } else {
+                self.toast(format!(
+                    "{} · {}",
+                    t(self.locale, Key::DuplicatedMany),
+                    created
+                ));
             }
         }
     }
@@ -2956,9 +3017,12 @@ impl NativeApp {
     }
 
     fn export_page(&mut self) {
-        let Some(index) = self.selected else {
-            return;
-        };
+        if let Some(index) = self.selected {
+            self.export_page_at(index);
+        }
+    }
+
+    fn export_page_at(&mut self, index: usize) {
         let Some(capsule) = self.vault.capsules.get(index) else {
             return;
         };
@@ -2977,6 +3041,31 @@ impl NativeApp {
                 self.status_error = true;
             }
         }
+    }
+
+    /// C6 bulk export: write every selected page's `.eml` into one folder.
+    fn export_pages_to_folder(&mut self, indices: &[usize]) {
+        let Some(dir) = crate::util::dialog::FileDialog::new()
+            .set_title(t(self.locale, Key::ContextExport))
+            .set_directory(&self.vault.dir)
+            .pick_folder()
+        else {
+            return;
+        };
+        let mut written = 0usize;
+        for &index in indices {
+            let Some(capsule) = self.vault.capsules.get(index) else {
+                continue;
+            };
+            if std::fs::write(dir.join(&capsule.file_name), capsule.export_eml()).is_ok() {
+                written += 1;
+            }
+        }
+        self.toast(format!(
+            "{} · {} .eml",
+            t(self.locale, Key::PagesExported),
+            written
+        ));
     }
 
     /// Export the selected page as Markdown — for pasting into a README, a
@@ -3470,39 +3559,44 @@ impl NativeApp {
         }
     }
 
-    fn delete_selected_page(&mut self) {
-        let Some(index) = self.selected else {
-            return;
-        };
-        let Some(capsule) = self.vault.capsules.get(index) else {
-            return;
-        };
-        let path = self.vault.dir.join(&capsule.file_name);
-        // Straight rm is a one-way door: send the page file to the OS trash
-        // first (recoverable), and only fall back to a hard delete when the
-        // trash is unavailable (e.g. network mounts).
-        let trashed = {
-            #[cfg(target_os = "android")]
-            {
-                // No trash service on Android yet — straight delete
-                // (recoverable deletion returns with the SAF work).
-                std::fs::remove_file(&path).is_ok()
-            }
-            #[cfg(not(target_os = "android"))]
-            {
-                match trash::delete(&path) {
-                    Ok(()) => true,
-                    Err(err) => {
-                        eprintln!("trash::delete failed, falling back to rm: {err}");
-                        std::fs::remove_file(&path).is_ok()
-                    }
+    /// Send one page file to the OS trash (hard delete only when the trash is
+    /// unavailable). One-way rm stays the fallback, never the default.
+    fn trash_page_file(path: &Path) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            std::fs::remove_file(path).is_ok()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            match trash::delete(path) {
+                Ok(()) => true,
+                Err(err) => {
+                    eprintln!("trash::delete failed, falling back to rm: {err}");
+                    std::fs::remove_file(path).is_ok()
                 }
             }
-        };
-        if !trashed {
+        }
+    }
+
+    /// C6: delete every page in `ids`, reload the vault once and prune stale
+    /// selection state. Returns how many files were removed.
+    fn delete_pages_by_ids(&mut self, ids: &[String]) -> usize {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for id in ids {
+            if let Some(capsule) = self.vault.capsules.iter().find(|c| &c.message_id == id) {
+                paths.push(self.vault.dir.join(&capsule.file_name));
+            }
+        }
+        let mut removed = 0usize;
+        for path in &paths {
+            if Self::trash_page_file(path) {
+                removed += 1;
+            }
+        }
+        if removed == 0 {
             self.status = "delete failed".to_string();
             self.status_error = true;
-            return;
+            return 0;
         }
         self.dirty = false;
         self.snapshot = None;
@@ -3511,11 +3605,375 @@ impl NativeApp {
         self.selected = self.vault.selected_root();
         self.confirm_delete = false;
         self.last_write = Instant::now();
+        self.multi_selected.clear();
         self.refresh_links();
-        if trashed {
+        self.refresh_saved_views();
+        if removed == 1 {
             self.toast(t(self.locale, Key::PageTrashed));
         } else {
-            self.toast(t(self.locale, Key::PageDeleted));
+            self.toast(format!("{} · {}", t(self.locale, Key::PagesTrashed), removed));
+        }
+        removed
+    }
+
+    fn delete_selected_page(&mut self) {
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(id) = self
+            .vault
+            .capsules
+            .get(index)
+            .map(|capsule| capsule.message_id.clone())
+        else {
+            return;
+        };
+        self.delete_pages_by_ids(&[id]);
+    }
+
+    /// C6: bulk delete of the multi-selection (confirm modal already asked).
+    fn delete_selected_pages(&mut self) {
+        let ids = self.multi_selected.ids().to_vec();
+        if ids.is_empty() {
+            return;
+        }
+        self.delete_pages_by_ids(&ids);
+    }
+
+    /// Localized title/body for the confirm-delete modal: block delete, bulk
+    /// multi-selection delete (with page count), or the single open page.
+    fn delete_confirmation_texts(&self) -> (String, String) {
+        if self.confirm_block.is_some() {
+            (
+                t(self.locale, Key::DeleteBlock).to_string(),
+                t(self.locale, Key::DeleteBlockConfirm).to_string(),
+            )
+        } else if !self.multi_selected.is_empty() {
+            let count = self.multi_selected.len();
+            (
+                format!("{} ({})", t(self.locale, Key::DeleteSelectedTitle), count),
+                i18n::bulk_delete_body(self.locale, count),
+            )
+        } else {
+            (
+                t(self.locale, Key::DeletePage).to_string(),
+                t(self.locale, Key::DeletePageConfirm).to_string(),
+            )
+        }
+    }
+
+    /// Confirmed delete: block, every multi-selected page, or the open page.
+    fn confirm_delete_now(&mut self) {
+        if let Some(block_index) = self.confirm_block.take() {
+            self.delete_block_now(block_index);
+        } else if !self.multi_selected.is_empty() {
+            self.delete_selected_pages();
+        } else {
+            self.delete_selected_page();
+        }
+        self.confirm_delete = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // B3: saved planning views (sidebar Views section)
+    // -----------------------------------------------------------------------
+
+    fn open_save_view_prompt(&mut self, ctx: &egui::Context) {
+        self.save_view_prompt = Some(String::new());
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("focus-save-view-name"), true);
+        });
+    }
+
+    /// Confirm the "save view" prompt: trims the name, rejects empty with a
+    /// toast, otherwise persists the current planning mode+filters through
+    /// `saved_views::save_view` and refreshes the sidebar list.
+    fn confirm_save_view_prompt(&mut self) {
+        let Some(raw) = self.save_view_prompt.clone() else {
+            return;
+        };
+        let name = raw.trim().to_string();
+        if name.is_empty() {
+            self.toast(t(self.locale, Key::ViewNameEmpty));
+            return;
+        }
+        match saved_views::save_view(&mut self.vault, &name, &self.planning) {
+            Ok(view) => {
+                self.save_view_prompt = None;
+                self.bump_revision();
+                self.refresh_links();
+                self.refresh_saved_views();
+                self.toast(format!("{}: {}", t(self.locale, Key::ViewSaved), view.name));
+            }
+            Err(_) => self.toast(t(self.locale, Key::ViewSaveFailed)),
+        }
+    }
+
+    fn draw_save_view_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut text) = self.save_view_prompt.take() else {
+            return;
+        };
+        let locale = self.locale;
+        let mut confirm = false;
+        let mut cancel = false;
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("save-planning-view"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, scrim) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_black_alpha(150));
+                if scrim.clicked() {
+                    cancel = true;
+                }
+                let panel = egui::Rect::from_center_size(
+                    rect.center(),
+                    egui::vec2((rect.width() - 24.0).clamp(260.0, 400.0), 178.0),
+                );
+                ui.painter().rect(
+                    panel,
+                    theme::RADIUS,
+                    theme::panel(),
+                    Stroke::new(1.0, theme::line_strong()),
+                    egui::StrokeKind::Inside,
+                );
+                let mut body = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(panel.shrink(20.0))
+                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                );
+                body.label(
+                    RichText::new(t(locale, Key::SaveViewTitle))
+                        .family(theme::medium())
+                        .size(14.0)
+                        .color(theme::ink()),
+                );
+                body.add_space(4.0);
+                body.label(
+                    RichText::new(t(locale, Key::SaveViewHint))
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                body.add_space(8.0);
+                body.label(
+                    RichText::new(t(locale, Key::SaveViewName))
+                        .size(11.0)
+                        .color(theme::muted()),
+                );
+                let response = body.add(
+                    egui::TextEdit::singleline(&mut text)
+                        .id(egui::Id::new("save_view_name_input"))
+                        .hint_text(t(locale, Key::SaveViewPlaceholder))
+                        .desired_width(f32::INFINITY),
+                );
+                if body
+                    .ctx()
+                    .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("focus-save-view-name")))
+                    == Some(true)
+                {
+                    response.request_focus();
+                }
+                if body.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    confirm = true;
+                }
+                if response.has_focus() && body.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    cancel = true;
+                }
+                body.add_space(12.0);
+                body.horizontal(|ui| {
+                    if primary_button(ui, t(locale, Key::SaveView), 28.0).clicked() {
+                        confirm = true;
+                    }
+                    if secondary_button(ui, None, t(locale, Key::Cancel), 28.0).clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if confirm {
+            self.save_view_prompt = Some(text);
+            self.confirm_save_view_prompt();
+        } else if cancel {
+            self.save_view_prompt = None;
+        } else {
+            self.save_view_prompt = Some(text);
+        }
+    }
+
+    /// Click on a saved-view row: apply its mode + filters to the live
+    /// planning state and switch to the Planning view.
+    fn apply_saved_view_page(&mut self, page_id: &str) -> bool {
+        self.ensure_saved_views();
+        let Some(view) = self
+            .saved_views
+            .iter()
+            .find(|view| view.page_id == page_id)
+            .cloned()
+        else {
+            return false;
+        };
+        saved_views::apply_saved_view(&mut self.planning, &view);
+        self.planning.mark_filters_restored();
+        self.view = View::Planning;
+        self.toast(format!("{}: {}", t(self.locale, Key::ViewApplied), view.name));
+        true
+    }
+
+    /// Delete a saved view page and keep the open page valid by Message-ID.
+    fn delete_saved_view_page(&mut self, page_id: &str) {
+        let selected_id = self
+            .selected
+            .and_then(|index| self.vault.capsules.get(index))
+            .map(|capsule| capsule.message_id.clone());
+        match saved_views::delete_saved_view(&mut self.vault, page_id) {
+            Ok(()) => {
+                if selected_id.as_deref() == Some(page_id) {
+                    self.dirty = false;
+                    self.snapshot = None;
+                }
+                self.selected = selected_id
+                    .filter(|id| id != page_id)
+                    .and_then(|id| {
+                        self.vault
+                            .capsules
+                            .iter()
+                            .position(|capsule| capsule.message_id == id)
+                    })
+                    .or_else(|| self.vault.selected_root());
+                self.bump_revision();
+                self.multi_selected.prune(&self.vault.capsules);
+                self.refresh_links();
+                self.refresh_saved_views();
+                self.toast(t(self.locale, Key::ViewDeleted));
+            }
+            Err(_) => self.toast(t(self.locale, Key::ViewDeleteFailed)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // C6: page-tree context menu actions (single or whole multi-selection)
+    // -----------------------------------------------------------------------
+
+    /// Resolve a context-menu row to the pages the action applies to: the
+    /// whole multi-selection when the row belongs to it, else just the row.
+    fn menu_target_indices(&self, row: usize) -> Vec<usize> {
+        let Some(capsule) = self.vault.capsules.get(row) else {
+            return Vec::new();
+        };
+        if !self.multi_selected.is_empty() && self.multi_selected.contains(&capsule.message_id) {
+            let mut indices: Vec<usize> = self
+                .multi_selected
+                .ids()
+                .iter()
+                .filter_map(|id| self.capsule_index_by_id(id))
+                .collect();
+            indices.sort_unstable();
+            indices.dedup();
+            indices
+        } else {
+            vec![row]
+        }
+    }
+
+    fn rename_page_at(&mut self, ctx: &egui::Context, index: usize) {
+        if index >= self.vault.capsules.len() {
+            return;
+        }
+        self.select_page(index);
+        self.view = View::Page;
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("focus-page-subject"), true);
+        });
+    }
+
+    fn copy_wiki_links(&mut self, ctx: &egui::Context, indices: &[usize]) {
+        let links: Vec<String> = indices
+            .iter()
+            .filter_map(|&index| self.vault.capsules.get(index))
+            .map(|capsule| format!("[[{}]]", capsule.subject))
+            .collect();
+        if links.is_empty() {
+            return;
+        }
+        ctx.copy_text(links.join("\n"));
+        self.toast(t(self.locale, Key::CopiedToClipboard));
+    }
+
+    fn toggle_pin_ids(&mut self, indices: &[usize]) {
+        let ids: Vec<String> = indices
+            .iter()
+            .filter_map(|&index| self.vault.capsules.get(index))
+            .map(|capsule| capsule.message_id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let all_pinned = ids
+            .iter()
+            .all(|id| self.ui_state.pinned_ids.iter().any(|pinned| pinned == id));
+        if all_pinned {
+            self.ui_state
+                .pinned_ids
+                .retain(|pinned| !ids.iter().any(|id| id == pinned));
+        } else {
+            for id in &ids {
+                if !self.ui_state.pinned_ids.iter().any(|pinned| pinned == id) {
+                    self.ui_state.pinned_ids.push(id.clone());
+                }
+            }
+        }
+        self.ui_state.save();
+        self.toast(if all_pinned {
+            t(self.locale, Key::UnpinnedToast)
+        } else {
+            t(self.locale, Key::PinnedToast)
+        });
+    }
+
+    fn handle_page_context_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: views::sidebar::PageContextAction,
+        row: usize,
+    ) {
+        use views::sidebar::PageContextAction;
+        match action {
+            PageContextAction::Rename => self.rename_page_at(ctx, row),
+            PageContextAction::Duplicate => {
+                let targets = self.menu_target_indices(row);
+                self.duplicate_pages(&targets);
+            }
+            PageContextAction::TogglePin => {
+                let targets = self.menu_target_indices(row);
+                self.toggle_pin_ids(&targets);
+            }
+            PageContextAction::CopyLink => {
+                let targets = self.menu_target_indices(row);
+                self.copy_wiki_links(ctx, &targets);
+            }
+            PageContextAction::Export => {
+                let targets = self.menu_target_indices(row);
+                if targets.len() == 1 {
+                    self.export_page_at(targets[0]);
+                } else if !targets.is_empty() {
+                    self.export_pages_to_folder(&targets);
+                }
+            }
+            PageContextAction::Delete => {
+                let in_multi = self
+                    .vault
+                    .capsules
+                    .get(row)
+                    .map(|capsule| self.multi_selected.contains(&capsule.message_id))
+                    .unwrap_or(false);
+                if in_multi && !self.multi_selected.is_empty() {
+                    self.confirm_delete = true;
+                } else {
+                    self.multi_selected.clear();
+                    self.select_page(row);
+                    self.confirm_delete = true;
+                }
+            }
         }
     }
 
@@ -3721,6 +4179,17 @@ pub(crate) struct ShellAction {
     pub(crate) appearance: bool,
     /// Sidebar sort mode chosen in the sort popup (persisted in ui_state).
     pub(crate) set_sort: Option<crate::ui_state::PageSort>,
+    /// B3: apply the saved view with this page id (sidebar Views list).
+    pub(crate) apply_saved_view: Option<String>,
+    /// B3: delete the saved view with this page id.
+    pub(crate) delete_saved_view: Option<String>,
+    /// B3: open the "save current planning view" name prompt.
+    pub(crate) save_view: bool,
+    /// C6: page-tree context menu choice (row index at click time).
+    pub(crate) context_action: Option<(views::sidebar::PageContextAction, usize)>,
+    /// C6: a sidebar row/menu interaction handled the primary click this
+    /// frame — clicking anywhere else clears the multi-selection.
+    pub(crate) row_click: bool,
 }
 
 impl ShellAction {
@@ -3759,6 +4228,11 @@ impl ShellAction {
         self.switch_vault = other.switch_vault.or_else(|| self.switch_vault.take());
         self.sync_folder |= other.sync_folder;
         self.set_sort = other.set_sort.or(self.set_sort.take());
+        self.apply_saved_view = other.apply_saved_view.or(self.apply_saved_view.take());
+        self.delete_saved_view = other.delete_saved_view.or(self.delete_saved_view.take());
+        self.save_view |= other.save_view;
+        self.context_action = other.context_action.or(self.context_action.take());
+        self.row_click |= other.row_click;
     }
 }
 
@@ -3845,6 +4319,7 @@ impl NativeApp {
         let modals_open = self.palette.open
             || self.confirm_delete
             || self.confirm_block.is_some()
+            || self.save_view_prompt.is_some()
             || self.show_appearance
             || self.show_onboarding
             || self.show_mcp_modal
@@ -3862,7 +4337,9 @@ impl NativeApp {
             && ctx.memory(|m| m.focused().is_none())
             && ctx.input(|i| i.key_pressed(egui::Key::Escape))
         {
-            if self.confirm_delete {
+            if self.save_view_prompt.is_some() {
+                self.save_view_prompt = None;
+            } else if self.confirm_delete {
                 self.confirm_delete = false;
             } else if self.show_shortcuts_modal {
                 self.show_shortcuts_modal = false;
@@ -4141,6 +4618,7 @@ impl NativeApp {
         // Track page navigation for Alt+Left and keep the OS window title in
         // sync with what the user is looking at.
         self.ensure_memos();
+        self.ensure_saved_views();
         let id_index = Rc::clone(
             self.id_index_cache
                 .as_ref()
@@ -4338,12 +4816,14 @@ impl NativeApp {
                         &self.vault,
                         &tree,
                         self.selected,
+                        &mut self.multi_selected,
                         &mut self.dragged_page,
                         &mut self.search,
                         &mut self.collapsed,
                         &self.search_index,
                         &self.page_texts,
                         &id_index,
+                        &self.saved_views,
                         self.watcher.is_some(),
                         &self.ui_state,
                         vault_words,
@@ -4379,12 +4859,14 @@ impl NativeApp {
                         &self.vault,
                         &tree,
                         self.selected,
+                        &mut self.multi_selected,
                         &mut self.dragged_page,
                         &mut self.search,
                         &mut self.collapsed,
                         &self.search_index,
                         &self.page_texts,
                         &id_index,
+                        &self.saved_views,
                         self.watcher.is_some(),
                         &self.ui_state,
                         vault_words,
@@ -4596,6 +5078,25 @@ impl NativeApp {
         if let Some(view) = view_action.view.or(shell.view) {
             self.view = view;
         }
+        // B3: saved planning views from the sidebar section.
+        if let Some(page_id) = shell.apply_saved_view.take() {
+            self.apply_saved_view_page(&page_id);
+        }
+        if let Some(page_id) = shell.delete_saved_view.take() {
+            self.delete_saved_view_page(&page_id);
+        }
+        if shell.save_view {
+            self.open_save_view_prompt(&ctx);
+        }
+        // C6: page-tree context menu actions (right-click / Menu key).
+        if let Some((page_action, row)) = shell.context_action.take() {
+            self.handle_page_context_action(&ctx, page_action, row);
+        }
+        if !modals_open && ctx.input(|i| i.pointer.primary_clicked()) && !shell.row_click {
+            // Clicking elsewhere (main content, sidebar chrome, search field)
+            // clears the multi-selection; row and menu clicks keep it.
+            self.multi_selected.clear();
+        }
         if view_action.request_palette || shell.palette {
             self.palette.open = true;
             self.palette.just_opened = true;
@@ -4773,17 +5274,7 @@ impl NativeApp {
             self.run_command(&ctx, command);
         }
 
-        let (del_title, del_body) = if self.confirm_block.is_some() {
-            (
-                t(self.locale, Key::DeleteBlock).to_string(),
-                t(self.locale, Key::DeleteBlockConfirm).to_string(),
-            )
-        } else {
-            (
-                t(self.locale, Key::DeletePage).to_string(),
-                t(self.locale, Key::DeletePageConfirm).to_string(),
-            )
-        };
+        let (del_title, del_body) = self.delete_confirmation_texts();
         match modals::draw_confirm_delete(
             self.confirm_delete || self.confirm_block.is_some(),
             del_title,
@@ -4792,12 +5283,7 @@ impl NativeApp {
             &ctx,
         ) {
             modals::ConfirmDeleteAction::Confirm => {
-                if let Some(block_index) = self.confirm_block.take() {
-                    self.delete_block_now(block_index);
-                } else {
-                    self.delete_selected_page();
-                }
-                self.confirm_delete = false;
+                self.confirm_delete_now();
             }
             modals::ConfirmDeleteAction::Cancel => {
                 self.confirm_delete = false;
@@ -4805,6 +5291,8 @@ impl NativeApp {
             }
             modals::ConfirmDeleteAction::None => {}
         }
+
+        self.draw_save_view_modal(&ctx);
 
         match modals::draw_appearance(self.show_appearance, self.locale, &ctx) {
             modals::AppearanceAction::Close => self.show_appearance = false,
@@ -5269,6 +5757,7 @@ impl NativeApp {
                 self.view = View::Page;
             }
             PaletteCommand::DeletePage => self.confirm_delete = true,
+            PaletteCommand::SavePlanningView => self.open_save_view_prompt(ctx),
             PaletteCommand::ConnectMcp => self.show_mcp_modal = true,
             PaletteCommand::Integrations => self.show_integrations = true,
             PaletteCommand::SpeakPage => self.speak_selected_page(),
@@ -6259,6 +6748,216 @@ mod app_tests {
         let dashboard = plain_state.dashboard(&plain, 0, false);
         assert!(!dashboard.is_project);
         let _ = std::fs::remove_dir_all(plain_root);
+    }
+
+    /// C6: bulk delete goes through the existing confirm-delete flow, shows
+    /// the selection count in localized text, and Confirm removes every
+    /// selected page (not just the open one) and clears the selection.
+    #[test]
+    fn bulk_delete_confirm_deletes_every_selected_page() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        for _ in 0..3 {
+            app.new_page(None);
+        }
+        assert_eq!(app.vault.capsules.len(), 3);
+        let ids: Vec<String> = app
+            .vault
+            .capsules
+            .iter()
+            .map(|capsule| capsule.message_id.clone())
+            .collect();
+        let files: Vec<std::path::PathBuf> = app
+            .vault
+            .capsules
+            .iter()
+            .map(|capsule| dir.join(&capsule.file_name))
+            .collect();
+
+        // No multi-selection: the modal keeps the single-page wording.
+        app.multi_selected.clear();
+        assert_eq!(
+            app.delete_confirmation_texts().0,
+            t(Locale::En, Key::DeletePage)
+        );
+
+        app.multi_selected.toggle(&ids[0]);
+        app.multi_selected.toggle(&ids[2]);
+        let ctx = egui::Context::default();
+        app.run_command(&ctx, PaletteCommand::DeletePage);
+        assert!(app.confirm_delete, "palette delete opens confirm modal");
+        let (title, body) = app.delete_confirmation_texts();
+        assert_eq!(title, "Delete selected pages (2)");
+        assert_eq!(body, "2 pages. Files will be moved to the trash.");
+        assert!(!title.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c)));
+
+        app.confirm_delete_now();
+        assert!(!app.confirm_delete);
+        assert_eq!(app.vault.capsules.len(), 1, "only the unselected page stays");
+        assert_eq!(app.vault.capsules[0].message_id, ids[1]);
+        assert!(app.multi_selected.is_empty(), "selection cleared after delete");
+        assert!(!files[0].exists(), "selected file 1 removed");
+        assert!(!files[2].exists(), "selected file 2 removed");
+        assert!(files[1].exists(), "unselected file untouched");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C6: a reload drops ids of pages that vanished from the vault.
+    #[test]
+    fn multi_selection_is_pruned_after_reload() {
+        let (mut app, dir) = test_app();
+        app.new_page(None);
+        app.new_page(None);
+        let ids: Vec<String> = app
+            .vault
+            .capsules
+            .iter()
+            .map(|capsule| capsule.message_id.clone())
+            .collect();
+        app.multi_selected.toggle(&ids[0]);
+        app.multi_selected.toggle(&ids[1]);
+        let file = dir.join(&app.vault.capsules[0].file_name);
+        std::fs::remove_file(file).unwrap();
+        app.reload();
+        app.ensure_memos();
+        assert_eq!(
+            app.multi_selected.ids(),
+            &[ids[1].clone()],
+            "vanished pages are pruned after reload"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// C6: context menu bulk actions apply to the whole multi-selection when
+    /// the clicked row belongs to it.
+    #[test]
+    fn context_menu_bulk_duplicate_and_pin_apply_to_whole_selection() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        app.new_page(None);
+        app.new_page(None);
+        let ids: Vec<String> = app
+            .vault
+            .capsules
+            .iter()
+            .map(|capsule| capsule.message_id.clone())
+            .collect();
+        app.multi_selected.toggle(&ids[0]);
+        app.multi_selected.toggle(&ids[1]);
+        assert_eq!(app.menu_target_indices(0), vec![0, 1]);
+        assert_eq!(app.menu_target_indices(1), vec![0, 1]);
+
+        // TogglePin pins both; a second toggle unpins both.
+        app.handle_page_context_action(&egui::Context::default(), views::sidebar::PageContextAction::TogglePin, 0);
+        assert!(app.ui_state.pinned_ids.contains(&ids[0]));
+        assert!(app.ui_state.pinned_ids.contains(&ids[1]));
+        app.handle_page_context_action(&egui::Context::default(), views::sidebar::PageContextAction::TogglePin, 1);
+        assert!(!app.ui_state.pinned_ids.contains(&ids[0]));
+        assert!(!app.ui_state.pinned_ids.contains(&ids[1]));
+
+        // Duplicate copies both selected pages and selects the last copy.
+        app.handle_page_context_action(&egui::Context::default(), views::sidebar::PageContextAction::Duplicate, 0);
+        assert_eq!(app.vault.capsules.len(), 4);
+        assert!(app
+            .vault
+            .capsules
+            .iter()
+            .filter(|capsule| capsule.subject.ends_with("(copy)"))
+            .count()
+            == 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// B3 pipeline: save the current planning view from the palette prompt
+    /// (empty names rejected with a toast) → sidebar list shows it → clicking
+    /// the row applies mode+filters and opens Planning → trash deletes it.
+    #[test]
+    fn saved_view_save_list_apply_delete_pipeline() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        app.ui_state.sidebar_collapsed = false;
+        app.view = View::Page;
+        let ctx = egui::Context::default();
+
+        app.planning.mode = views::planning_view::Mode::Gantt;
+        app.planning.filters.status = "open".into();
+        app.planning.filters.text = "roadmap".into();
+
+        app.run_command(&ctx, PaletteCommand::SavePlanningView);
+        assert!(app.save_view_prompt.is_some(), "palette opens name prompt");
+
+        // Whitespace name is rejected with a toast and creates no page.
+        app.save_view_prompt = Some("   ".into());
+        app.confirm_save_view_prompt();
+        assert!(app.save_view_prompt.is_some(), "prompt stays open on empty");
+        assert!(app.saved_views.is_empty());
+        assert!(app.vault.capsules.is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(t(Locale::En, Key::ViewNameEmpty))
+        );
+
+        // A trimmed name saves a view page and refreshes the sidebar list.
+        app.save_view_prompt = Some("  Roadmap now  ".into());
+        app.confirm_save_view_prompt();
+        assert!(app.save_view_prompt.is_none());
+        assert_eq!(app.saved_views.len(), 1);
+        let saved = app.saved_views[0].clone();
+        assert_eq!(saved.name, "Roadmap now");
+        assert_eq!(saved.mode, views::planning_view::Mode::Gantt);
+        assert_eq!(saved.filters.status, "open");
+        assert_eq!(saved.filters.text, "roadmap");
+        assert_eq!(saved_views::list_saved_views(&app.vault).len(), 1);
+
+        // Draw the real sidebar; the Views section lists the saved view.
+        let raw = frame_input();
+        for _ in 0..4 {
+            run_frame(&ctx, &mut app, raw.clone());
+        }
+        let row = ctx
+            .read_response(egui::Id::new(("saved-view-row", saved.page_id.clone())))
+            .expect("saved view row drawn in the sidebar")
+            .rect;
+
+        // Mutate the live state, then click the view row to apply the view.
+        app.planning.mode = views::planning_view::Mode::Agenda;
+        app.planning.filters = crate::planning::TaskFilters {
+            text: String::new(),
+            status: "all".into(),
+            priority: "all".into(),
+            due: "all".into(),
+            capsule_id: None,
+            tag: None,
+        };
+        app.view = View::Page;
+        let mut raw = frame_input();
+        click(&ctx, &mut app, &mut raw, row.center());
+        assert_eq!(app.view, View::Planning, "view click opens Planning");
+        assert_eq!(app.planning.mode, views::planning_view::Mode::Gantt);
+        assert_eq!(app.planning.filters.status, "open");
+        assert_eq!(app.planning.filters.text, "roadmap");
+
+        // Click the trash icon on the view row: the view and page are gone.
+        let trash = ctx
+            .read_response(egui::Id::new(("saved-view-delete", saved.page_id.clone())))
+            .expect("saved view delete button drawn")
+            .rect;
+        let mut raw = frame_input();
+        click(&ctx, &mut app, &mut raw, trash.center());
+        assert!(app.saved_views.is_empty(), "sidebar list refreshes after delete");
+        assert!(saved_views::list_saved_views(&app.vault).is_empty());
+        assert!(
+            !app.vault
+                .capsules
+                .iter()
+                .any(|capsule| capsule.message_id == saved.page_id),
+            "view page removed from the vault"
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|(text, _)| text.as_str()),
+            Some(t(Locale::En, Key::ViewDeleted))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

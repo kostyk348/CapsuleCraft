@@ -11,8 +11,139 @@ use crate::search;
 use crate::theme;
 use crate::truncate_chars;
 use crate::vault::PageTree;
+use crate::{menu_header, menu_row, menu_separator, popover_frame, ShellAction};
 
 use super::dnd::draw_drag_preview;
+
+/// What the sidebar page-tree context menu was asked to do (C6). The shell
+/// resolves the row to the current multi-selection (when the row belongs to
+/// it) or to the row itself, then runs the corresponding page action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageContextAction {
+    Rename,
+    Duplicate,
+    TogglePin,
+    CopyLink,
+    Export,
+    Delete,
+}
+
+/// Multi-selection of sidebar page-tree rows (C6). Message-IDs are stored so
+/// the selection survives index shuffles; `prune` drops deleted pages after a
+/// reload.
+#[derive(Default, Clone, Debug)]
+pub struct MultiSelect {
+    ids: Vec<String>,
+    anchor: Option<String>,
+}
+
+impl MultiSelect {
+    pub fn ids(&self) -> &[String] {
+        &self.ids
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.ids.iter().any(|existing| existing == id)
+    }
+
+    pub fn clear(&mut self) {
+        self.ids.clear();
+        self.anchor = None;
+    }
+
+    /// Ctrl-click: add/remove one page and make it the shift-range anchor.
+    pub fn toggle(&mut self, id: &str) {
+        if let Some(position) = self.ids.iter().position(|existing| existing == id) {
+            self.ids.remove(position);
+        } else {
+            self.ids.push(id.to_string());
+        }
+        self.anchor = Some(id.to_string());
+    }
+
+    /// Shift-click: select the inclusive range from the anchor to `target_id`
+    /// in `order` (the visible tree order). No anchor or a vanished anchor
+    /// degrades to a plain toggle.
+    pub fn shift_extend(&mut self, target_id: &str, order: &[String]) {
+        if let Some(anchor) = self.anchor.clone() {
+            if order.iter().any(|id| id == &anchor) {
+                self.ids = shift_range(&anchor, target_id, order);
+                return;
+            }
+        }
+        // No usable anchor (first shift-click, or the anchor page vanished):
+        // start a fresh selection at the target.
+        self.ids.clear();
+        self.ids.push(target_id.to_string());
+        self.anchor = Some(target_id.to_string());
+    }
+
+    /// Drop ids whose pages no longer exist (delete/reload/switch vault).
+    pub fn prune(&mut self, capsules: &[Capsule]) {
+        self.ids
+            .retain(|id| capsules.iter().any(|capsule| &capsule.message_id == id));
+        if let Some(anchor) = &self.anchor {
+            if !capsules.iter().any(|capsule| &capsule.message_id == anchor) {
+                self.anchor = None;
+            }
+        }
+    }
+}
+
+/// Inclusive range of ids between `anchor` and `target` in display order.
+/// Falls back to just `target` when either end is not in the order.
+pub fn shift_range(anchor: &str, target: &str, order: &[String]) -> Vec<String> {
+    let Some(a) = order.iter().position(|id| id == anchor) else {
+        return vec![target.to_string()];
+    };
+    let Some(b) = order.iter().position(|id| id == target) else {
+        return vec![target.to_string()];
+    };
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    order[lo..=hi].to_vec()
+}
+
+/// Message-IDs of the rows the tree is currently showing, in render order
+/// (respecting collapsed folders). Used for shift-click ranges.
+pub fn visible_page_order(
+    tree: &PageTree,
+    capsules: &[Capsule],
+    collapsed: &HashSet<String>,
+) -> Vec<String> {
+    fn walk(
+        tree: &PageTree,
+        capsules: &[Capsule],
+        collapsed: &HashSet<String>,
+        parent: Option<usize>,
+        out: &mut Vec<String>,
+        depth: usize,
+    ) {
+        // Bounded recursion: a malformed tree cannot spin forever.
+        if depth > 256 {
+            return;
+        }
+        for &index in tree.children_of(parent) {
+            let Some(capsule) = capsules.get(index) else {
+                continue;
+            };
+            out.push(capsule.message_id.clone());
+            if !collapsed.contains(&capsule.message_id) {
+                walk(tree, capsules, collapsed, Some(index), out, depth + 1);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(tree, capsules, collapsed, None, &mut out, 0);
+    out
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn draw_page_nodes(
@@ -25,6 +156,11 @@ pub fn draw_page_nodes(
     collapsed: &mut HashSet<String>,
     dragged_page: &mut Option<usize>,
     drop_target: &mut Option<Option<String>>,
+    multi: &mut MultiSelect,
+    visible_order: &[String],
+    pinned_ids: &[String],
+    keyboard_menu: bool,
+    action: &mut ShellAction,
     locale: Locale,
 ) -> Option<usize> {
     let mut clicked = None;
@@ -51,7 +187,9 @@ pub fn draw_page_nodes(
             *dragged_page = Some(index);
         }
 
+
         let is_selected = selected == Some(index);
+        let is_multi = multi.contains(&key);
         let is_dragged = *dragged_page == Some(index);
 
         let mut is_valid_drop_target = false;
@@ -92,14 +230,26 @@ pub fn draw_page_nodes(
             );
             ui.painter()
                 .rect_filled(rect, theme::RADIUS, theme::fade(theme::bad(), 0.15));
-        } else if is_selected {
+        } else if is_selected || is_multi {
             ui.painter()
                 .rect_filled(rect, theme::RADIUS, theme::wash_selected());
-            ui.painter().rect_filled(
-                Rect::from_min_size(pos2(rect.left() - 7.0, rect.top() + 7.0), vec2(2.0, 16.0)),
-                0.0,
-                Color32::WHITE,
-            );
+            if is_selected {
+                ui.painter().rect_filled(
+                    Rect::from_min_size(
+                        pos2(rect.left() - 7.0, rect.top() + 7.0),
+                        vec2(2.0, 16.0),
+                    ),
+                    0.0,
+                    Color32::WHITE,
+                );
+            } else {
+                ui.painter().rect_stroke(
+                    rect,
+                    theme::RADIUS,
+                    Stroke::new(1.0, theme::accent()),
+                    egui::StrokeKind::Inside,
+                );
+            }
             let should_scroll = ui.ctx().data(|data| {
                 data.get_temp::<bool>(egui::Id::unique("sidebar-should-scroll"))
                     .unwrap_or(false)
@@ -137,7 +287,7 @@ pub fn draw_page_nodes(
             toggle = chev.clicked();
         }
 
-        let ink = if is_selected || response.hovered() || is_valid_drop_target {
+        let ink = if is_selected || is_multi || response.hovered() || is_valid_drop_target {
             Color32::WHITE
         } else if is_dragged {
             theme::faint()
@@ -162,7 +312,7 @@ pub fn draw_page_nodes(
         };
         let font = FontId::new(
             12.5,
-            if is_selected {
+            if is_selected || is_multi {
                 theme::medium()
             } else {
                 FontFamily::Proportional
@@ -192,6 +342,137 @@ pub fn draw_page_nodes(
             );
         }
 
+        // C6: right-click (or the Menu / Shift+F10 key on the selected row)
+        // opens the same context menu. The open state lives in egui's popup
+        // memory so a keyboard-opened menu stays anchored where it appeared.
+        let mods = ui.input(|i| i.modifiers);
+        let ctrl_click = mods.command || mods.ctrl;
+        let shift_click = mods.shift;
+        let secondary = response.secondary_clicked();
+        if secondary && !is_multi {
+            multi.clear();
+        }
+        let menu_trigger = secondary || (keyboard_menu && is_selected);
+        let open_cmd = if menu_trigger {
+            Some(egui::SetOpenCommand::Bool(true))
+        } else if response.clicked() {
+            Some(egui::SetOpenCommand::Bool(false))
+        } else {
+            None
+        };
+        let anchor_id = egui::Id::new(("page-menu-anchor", key.clone()));
+        if menu_trigger {
+            let pos = if secondary {
+                ui.input(|i| i.pointer.interact_pos())
+                    .unwrap_or_else(|| pos2(rect.left() + 12.0, rect.bottom()))
+            } else {
+                pos2(rect.left() + 12.0, rect.bottom())
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(anchor_id, pos));
+        }
+        let anchor_pos = ui
+            .ctx()
+            .data(|d| d.get_temp::<egui::Pos2>(anchor_id))
+            .unwrap_or_else(|| pos2(rect.left() + 12.0, rect.bottom()));
+        let all_pinned = if is_multi && !multi.is_empty() {
+            multi
+                .ids()
+                .iter()
+                .all(|id| pinned_ids.iter().any(|pinned| pinned == id))
+        } else {
+            pinned_ids.iter().any(|pinned| pinned == &key)
+        };
+        let mut menu_action = None;
+        egui::Popup::menu(&response)
+            .frame(popover_frame())
+            .open_memory(open_cmd)
+            .anchor(egui::PopupAnchor::Position(anchor_pos))
+            .show(|ui| {
+                ui.set_min_width(220.0);
+                menu_header(ui, &truncate_chars(&title, 30));
+                if menu_row(
+                    ui,
+                    Some(Icon::Pen),
+                    t(locale, Key::ContextRename),
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    menu_action = Some(PageContextAction::Rename);
+                }
+                if menu_row(
+                    ui,
+                    Some(Icon::Copy),
+                    t(locale, Key::ContextDuplicate),
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    menu_action = Some(PageContextAction::Duplicate);
+                }
+                let (pin_icon, pin_label) = if all_pinned {
+                    (Icon::ArrowDown, t(locale, Key::ContextUnpin))
+                } else {
+                    (Icon::ArrowUp, t(locale, Key::ContextPin))
+                };
+                if menu_row(ui, Some(pin_icon), pin_label, None, false, true, false).clicked() {
+                    menu_action = Some(PageContextAction::TogglePin);
+                }
+                if menu_row(
+                    ui,
+                    Some(Icon::Copy),
+                    t(locale, Key::ContextCopyLink),
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    menu_action = Some(PageContextAction::CopyLink);
+                }
+                if menu_row(
+                    ui,
+                    Some(Icon::Download),
+                    t(locale, Key::ContextExport),
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    menu_action = Some(PageContextAction::Export);
+                }
+                menu_separator(ui);
+                if menu_row(
+                    ui,
+                    Some(Icon::Trash),
+                    t(locale, Key::Delete),
+                    None,
+                    false,
+                    true,
+                    true,
+                )
+                .clicked()
+                {
+                    menu_action = Some(PageContextAction::Delete);
+                }
+            });
+        if let Some(chosen) = menu_action {
+            action.context_action = Some((chosen, index));
+            action.row_click = true;
+        }
+        if capsule.subject == "Beta" && menu_trigger {
+            eprintln!("DEBUG beta after popup open={} id={:?}", ui.ctx().any_popup_open(), ui.ctx().data(|d| d.get_temp::<egui::Pos2>(egui::Id::new(("page-menu-anchor", key.clone())))));
+        }
+
         if toggle {
             if is_collapsed {
                 collapsed.remove(&key);
@@ -199,7 +480,15 @@ pub fn draw_page_nodes(
                 collapsed.insert(key.clone());
             }
         } else if response.clicked() && dragged_page.is_none() {
-            clicked = Some(index);
+            action.row_click = true;
+            if shift_click {
+                multi.shift_extend(&key, visible_order);
+            } else if ctrl_click {
+                multi.toggle(&key);
+            } else {
+                multi.clear();
+                clicked = Some(index);
+            }
         }
 
         if is_dragged {
@@ -232,6 +521,11 @@ pub fn draw_page_nodes(
                 collapsed,
                 dragged_page,
                 drop_target,
+                multi,
+                visible_order,
+                pinned_ids,
+                keyboard_menu,
+                action,
                 locale,
             ) {
                 clicked = Some(child);
@@ -408,6 +702,92 @@ mod tests {
         assert!(
             collapsed.contains("other@test"),
             "unrelated folder remains collapsed"
+        );
+    }
+
+    #[test]
+    fn multi_select_ctrl_toggle_shift_range_and_prune() {
+        let order: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let mut multi = MultiSelect::default();
+
+        // Ctrl-click adds and removes; the last toggled id is the anchor.
+        multi.toggle("b");
+        multi.toggle("d");
+        assert_eq!(multi.ids(), ["b".to_string(), "d".to_string()]);
+        multi.toggle("b");
+        assert_eq!(multi.ids(), ["d".to_string()]);
+        multi.clear();
+        assert!(multi.is_empty());
+
+        // Shift-click selects the inclusive range in visible order.
+        multi.toggle("b");
+        multi.shift_extend("d", &order);
+        assert_eq!(
+            multi.ids(),
+            ["b".to_string(), "c".to_string(), "d".to_string()]
+        );
+        multi.shift_extend("a", &order);
+        assert_eq!(
+            multi.ids(),
+            ["a".to_string(), "b".to_string()],
+            "range works backwards from the anchor too"
+        );
+
+        // No anchor (or vanished anchor): shift-click degrades to toggle.
+        let mut fresh = MultiSelect::default();
+        fresh.shift_extend("c", &order);
+        assert_eq!(fresh.ids(), ["c".to_string()]);
+        let mut stale = MultiSelect::default();
+        stale.toggle("missing");
+        stale.shift_extend("b", &order);
+        assert_eq!(stale.ids(), ["b".to_string()]);
+    }
+
+    #[test]
+    fn multi_select_prune_drops_deleted_pages_and_stale_anchor() {
+        let mut a = Capsule::blank("a@test".into(), "a.eml".into(), "A".into());
+        a.message_id = "a".into();
+        let mut b = Capsule::blank("b@test".into(), "b.eml".into(), "B".into());
+        b.message_id = "b".into();
+        let mut c = Capsule::blank("c@test".into(), "c.eml".into(), "C".into());
+        c.message_id = "c".into();
+
+        let mut multi = MultiSelect::default();
+        multi.toggle("a");
+        multi.toggle("b");
+        multi.toggle("c");
+        // "b" is deleted; selection shrinks to a and c.
+        multi.prune(&[a.clone(), c.clone()]);
+        assert_eq!(multi.ids(), ["a".to_string(), "c".to_string()]);
+        assert!(!multi.contains("b"));
+
+        // Anchor was "c" (still present), so a shift-click still extends.
+        let order: Vec<String> = ["a", "c"].iter().map(|s| s.to_string()).collect();
+        multi.shift_extend("a", &order);
+        assert_eq!(multi.ids(), ["a".to_string(), "c".to_string()]);
+
+        // All pages gone: empty selection and anchor cleared (shift toggles).
+        multi.prune(&[]);
+        assert!(multi.is_empty());
+        multi.shift_extend("a", &order);
+        assert_eq!(multi.ids(), ["a".to_string()]);
+
+        // Visible order skips collapsed children.
+        let mut capsule_a = a;
+        let mut capsule_b = b;
+        capsule_b.message_id = "b".into();
+        capsule_b.parent_id = Some(capsule_a.message_id.clone());
+        let capsules = vec![capsule_a, capsule_b, c];
+        let tree = PageTree::build(&capsules);
+        let mut collapsed = HashSet::new();
+        assert_eq!(
+            visible_page_order(&tree, &capsules, &collapsed),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
+        collapsed.insert("a".to_string());
+        assert_eq!(
+            visible_page_order(&tree, &capsules, &collapsed),
+            vec!["a".to_string(), "c".to_string()]
         );
     }
 }

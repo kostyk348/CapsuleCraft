@@ -107,6 +107,7 @@ pub enum Command {
     VoiceNoteToday,
     LockPage,
     UnlockPage,
+    SavePlanningView,
 }
 
 impl Command {
@@ -191,6 +192,7 @@ impl Command {
             Command::VoiceNoteToday => "voice_note_today",
             Command::LockPage => "lock_page",
             Command::UnlockPage => "unlock_page",
+            Command::SavePlanningView => "save_planning_view",
         }
     }
 }
@@ -954,6 +956,20 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (Command::VoiceNoteToday, PaletteCommand { id: "voice_note_today", title: t(locale, Key::CmdVoiceNote).into(), hint: t(locale, Key::CmdVoiceHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["voice","record","mic","audio","dictate","whisper"], &["голос","запись","микрофон","аудио","диктовка"]), shortcut: Some("Ctrl+Shift+V".into()) }),
         (Command::LockPage, PaletteCommand { id: "lock_page", title: t(locale, Key::CmdLockPage).into(), hint: t(locale, Key::CmdLockHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["lock","encrypt","password","pgp","secret","private"], &["запереть","шифрование","пароль","секрет","приватно"]), shortcut: None }),
         (Command::UnlockPage, PaletteCommand { id: "unlock_page", title: t(locale, Key::CmdUnlockPage).into(), hint: t(locale, Key::EncryptHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["unlock","decrypt","password","pgp","asc"], &["отпереть","расшифровать","пароль"]), shortcut: None }),
+        (
+            Command::SavePlanningView,
+            PaletteCommand {
+                id: "save_planning_view",
+                title: t(locale, Key::CommandSavePlanningView).into(),
+                hint: t(locale, Key::CommandSavePlanningViewHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["save", "planning", "view", "filters", "mode"],
+                    &["сохранить", "планирование", "представление", "фильтры"],
+                ),
+                shortcut: None,
+            },
+        ),
         (
             Command::CopyVaultPath,
             PaletteCommand {

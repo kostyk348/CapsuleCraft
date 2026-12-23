@@ -26,7 +26,10 @@ use crate::{menu_header, menu_row, menu_separator, popover_frame, ShellAction};
 
 #[allow(unused_imports)]
 pub use dnd::{draw_drag_preview, draw_root_drop_zone, handle_drag_release};
-pub use tree::{draw_page_nodes, draw_search_row, expand_ancestors};
+pub use tree::{
+    draw_page_nodes, draw_search_row, expand_ancestors, shift_range, visible_page_order,
+    MultiSelect, PageContextAction,
+};
 
 pub fn render_vault_menu_contents(
     ui: &mut Ui,
@@ -187,12 +190,14 @@ pub fn draw_sidebar(
     vault: &Vault,
     tree: &PageTree,
     selected: Option<usize>,
+    multi: &mut MultiSelect,
     dragged_page: &mut Option<usize>,
     search: &mut String,
     collapsed: &mut HashSet<String>,
     index: &search::Bm25Index,
     page_texts: &[String],
     id_index: &HashMap<String, usize>,
+    saved_views: &[crate::saved_views::SavedView],
     watching: bool,
     ui_state: &UiState,
     words: usize,
@@ -268,10 +273,20 @@ pub fn draw_sidebar(
             label.clone(),
             theme::sidebar_ink(),
         );
+        let count_text = if multi.is_empty() {
+            vault.capsules.len().to_string()
+        } else {
+            format!(
+                "{} · {} {}",
+                vault.capsules.len(),
+                multi.len(),
+                t(locale, Key::SelectedCount)
+            )
+        };
         header.painter().text(
             pos2(rect.left() + 2.0 + label.size().x + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
-            vault.capsules.len().to_string(),
+            count_text,
             FontId::new(9.0, theme::mono()),
             theme::faint(),
         );
@@ -450,6 +465,17 @@ pub fn draw_sidebar(
         });
     }
 
+    // C6 keyboard-only path: the Menu key (or Shift+F10) on the selected row
+    // opens the same context menu as a right-click. Typing fields keep it.
+    let keyboard_menu = !search_was_focused
+        && ui.memory(|m| m.focused()).is_none()
+        && ui.ctx().input(|i| {
+            i.key_pressed(egui::Key::Menu) || (i.modifiers.shift && i.key_pressed(egui::Key::F10))
+        });
+    if ui.ctx().input(|i| i.key_pressed(egui::Key::F10)) {
+        eprintln!("DEBUG keyboard_menu={} focused={:?} mods={:?}", keyboard_menu, ui.memory(|m| m.focused()), ui.ctx().input(|i| i.modifiers));
+    }
+
     let mut list = ui.new_child(
         UiBuilder::new()
             .max_rect(list_rect)
@@ -460,6 +486,10 @@ pub fn draw_sidebar(
         .auto_shrink([false, false])
         .show(&mut list, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
+            // B3: saved planning views live above the page list; the list is
+            // cached per vault revision by the shell (no per-frame scan).
+            saved_views_section(ui, saved_views, locale, &mut action);
+            ui.add_space(8.0);
             let query = search.trim().to_lowercase();
             if query.is_empty() {
                 // Pinned pages: first, in pin order, so one click reaches the
@@ -533,6 +563,8 @@ pub fn draw_sidebar(
                     empty_pages(ui, &mut action, vault.capsules.is_empty(), locale);
                 } else {
                     let mut drop_target = None;
+                    let visible_order =
+                        visible_page_order(tree, &vault.capsules, collapsed);
                     if let Some(index) = draw_page_nodes(
                         ui,
                         &vault.capsules,
@@ -543,6 +575,11 @@ pub fn draw_sidebar(
                         collapsed,
                         dragged_page,
                         &mut drop_target,
+                        multi,
+                        &visible_order,
+                        &ui_state.pinned_ids,
+                        keyboard_menu,
+                        &mut action,
                         locale,
                     ) {
                         action.select = Some(index);
@@ -787,7 +824,7 @@ pub fn draw_sidebar(
             ui,
             Icon::Trash,
             t(locale, Key::DeletePage),
-            selected.is_some(),
+            selected.is_some() || !multi.is_empty(),
             false,
         )
         .clicked()
@@ -813,6 +850,146 @@ pub fn draw_sidebar(
     });
 
     action
+}
+
+/// B3: sidebar "Views" section — saved planning views (cached by the shell
+/// per vault revision) plus the "save current view" action.
+fn saved_views_section(
+    ui: &mut Ui,
+    views: &[crate::saved_views::SavedView],
+    locale: Locale,
+    action: &mut ShellAction,
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let _ = hud(
+            ui,
+            t(locale, Key::ViewsSection),
+            theme::fade(theme::ink(), 0.5),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if text_button(ui, None, t(locale, Key::SaveView), false)
+                .on_hover_text(t(locale, Key::SaveViewHint))
+                .clicked()
+            {
+                action.save_view = true;
+            }
+        });
+    });
+    if views.is_empty() {
+        ui.label(
+            RichText::new(t(locale, Key::NoSavedViews))
+                .size(10.5)
+                .color(theme::faint()),
+        );
+        return;
+    }
+    for view in views {
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let response = ui.interact(
+            rect,
+            egui::Id::new(("saved-view-row", view.page_id.clone())),
+            Sense::click(),
+        );
+        if response.hovered() {
+            ui.painter().rect_filled(rect, theme::RADIUS, theme::wash());
+        }
+        let ink = if response.hovered() {
+            theme::ink()
+        } else {
+            theme::sidebar_ink()
+        };
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(
+                pos2(rect.left() + 13.0, rect.center().y),
+                vec2(12.0, 12.0),
+            ),
+            Icon::Check,
+            ink,
+        );
+        let label_x = rect.left() + 26.0;
+        let clip = Rect::from_min_max(
+            pos2(label_x, rect.top()),
+            pos2(rect.right() - 24.0, rect.bottom()),
+        );
+        ui.painter().with_clip_rect(clip).text(
+            pos2(label_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            &view.name,
+            FontId::new(12.0, theme::medium()),
+            ink,
+        );
+        let trash_rect = Rect::from_center_size(
+            pos2(rect.right() - 12.0, rect.center().y),
+            vec2(20.0, 20.0),
+        );
+        let trash = ui
+            .interact(
+                trash_rect,
+                egui::Id::new(("saved-view-delete", view.page_id.clone())),
+                Sense::click(),
+            )
+            .on_hover_text(t(locale, Key::DeleteView))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if trash.hovered() || response.hovered() {
+            icons::paint(
+                ui.painter(),
+                Rect::from_center_size(trash_rect.center(), vec2(12.0, 12.0)),
+                Icon::Trash,
+                if trash.hovered() {
+                    theme::bad()
+                } else {
+                    theme::faint()
+                },
+            );
+        }
+        let clicked_trash = trash.clicked();
+        if clicked_trash {
+            action.delete_saved_view = Some(view.page_id.clone());
+        } else if response.clicked() {
+            action.apply_saved_view = Some(view.page_id.clone());
+        }
+        // Right-click on a view row offers the same delete as the trash icon.
+        egui::Popup::menu(&response)
+            .frame(popover_frame())
+            .open_memory(if response.secondary_clicked() {
+                Some(egui::SetOpenCommand::Bool(true))
+            } else if response.clicked() {
+                Some(egui::SetOpenCommand::Bool(false))
+            } else {
+                None
+            })
+            .at_pointer_fixed()
+            .show(|ui| {
+                ui.set_min_width(170.0);
+                if menu_row(
+                    ui,
+                    Some(Icon::Trash),
+                    t(locale, Key::DeleteView),
+                    None,
+                    false,
+                    true,
+                    true,
+                )
+                .clicked()
+                {
+                    action.delete_saved_view = Some(view.page_id.clone());
+                }
+            });
+        response.on_hover_text(format!("{} · {}", view.name, mode_label(view.mode, locale)));
+    }
+}
+
+fn mode_label(mode: crate::views::planning_view::Mode, locale: Locale) -> &'static str {
+    use crate::views::planning_view::Mode;
+    match mode {
+        Mode::Agenda => t(locale, Key::Agenda),
+        Mode::Kanban => t(locale, Key::Kanban),
+        Mode::Gantt => t(locale, Key::Gantt),
+        Mode::Calendar => t(locale, Key::Calendar),
+    }
 }
 
 fn vault_card(ui: &mut Ui, vault: &Vault) -> Response {
@@ -1085,12 +1262,14 @@ mod tests {
                                 &vault,
                                 &tree,
                                 None,
+                                &mut MultiSelect::default(),
                                 &mut dragged.borrow_mut(),
                                 &mut search,
                                 &mut collapsed,
                                 &crate::search::Bm25Index::default(),
                                 &["".to_string(), "".to_string()],
                                 &id_index,
+                                &[],
                                 false,
                                 &crate::ui_state::UiState::default(),
                                 0,
@@ -1198,12 +1377,14 @@ mod tests {
                                 &vault,
                                 &tree,
                                 None,
+                                &mut MultiSelect::default(),
                                 &mut dragged.borrow_mut(),
                                 &mut search,
                                 &mut collapsed,
                                 &crate::search::Bm25Index::default(),
                                 &["".to_string(), "".to_string()],
                                 &id_index,
+                                &[],
                                 false,
                                 &crate::ui_state::UiState::default(),
                                 0,
@@ -1302,12 +1483,14 @@ mod tests {
                                 &vault,
                                 &tree,
                                 None,
+                                &mut MultiSelect::default(),
                                 &mut dragged.borrow_mut(),
                                 &mut search,
                                 &mut collapsed,
                                 &crate::search::Bm25Index::default(),
                                 &["".to_string(), "".to_string()],
                                 &id_index,
+                                &[],
                                 false,
                                 &crate::ui_state::UiState::default(),
                                 0,
@@ -1369,12 +1552,14 @@ mod tests {
                         vault,
                         tree,
                         None,
+                        &mut MultiSelect::default(),
                         &mut None,
                         &mut search.borrow_mut(),
                         &mut collapsed,
                         &crate::search::Bm25Index::default(),
                         &["".to_string(), "".to_string()],
                         &id_index,
+                        &[],
                         false,
                         &crate::ui_state::UiState::default(),
                         0,
@@ -1467,5 +1652,306 @@ mod tests {
         let action = action.borrow_mut().take().expect("action");
         assert!(action.create_page_named.is_none());
         assert_eq!(search.borrow().as_str(), "", "Esc must clear the query");
+    }
+
+    fn sample_saved_view() -> crate::saved_views::SavedView {
+        crate::saved_views::SavedView {
+            page_id: "view-1".into(),
+            name: "Week".into(),
+            mode: crate::views::planning_view::Mode::Kanban,
+            filters: crate::planning::TaskFilters {
+                text: String::new(),
+                status: "open".into(),
+                priority: "all".into(),
+                due: "all".into(),
+                capsule_id: None,
+                tag: None,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_multi_frame(
+        ctx: &egui::Context,
+        vault: &Vault,
+        tree: &PageTree,
+        id_index: &HashMap<String, usize>,
+        selected: Option<usize>,
+        multi: &mut MultiSelect,
+        saved_views: &[crate::saved_views::SavedView],
+        events: Vec<egui::Event>,
+    ) -> ShellAction {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(260.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut collapsed: HashSet<String> = HashSet::new();
+        let mut search = String::new();
+        let mut dragged: Option<usize> = None;
+        let mut action = ShellAction::default();
+        ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::unique("sidebar-harness-multi"))
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(ctx, |ui| {
+                    // Pin the harness to a real panel-sized sidebar so rows
+                    // far down the list are not clipped by Area auto-shrink.
+                    ui.set_min_size(egui::vec2(260.0, 900.0));
+                    action = draw_sidebar(
+                        ui,
+                        vault,
+                        tree,
+                        selected,
+                        multi,
+                        &mut dragged,
+                        &mut search,
+                        &mut collapsed,
+                        &crate::search::Bm25Index::default(),
+                        &["".to_string(), "".to_string()],
+                        id_index,
+                        saved_views,
+                        false,
+                        &crate::ui_state::UiState::default(),
+                        0,
+                        0,
+                        Locale::En,
+                    );
+                });
+        })
+        .textures_delta
+        .clear();
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mod_click(
+        ctx: &egui::Context,
+        vault: &Vault,
+        tree: &PageTree,
+        id_index: &HashMap<String, usize>,
+        selected: Option<usize>,
+        multi: &mut MultiSelect,
+        saved_views: &[crate::saved_views::SavedView],
+        pos: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> ShellAction {
+        let mut last = ShellAction::default();
+        for (index, events) in [
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(pos),
+            ],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers,
+            }],
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers,
+            }],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let _ = index;
+            last = run_multi_frame(
+                ctx,
+                vault,
+                tree,
+                id_index,
+                selected,
+                multi,
+                saved_views,
+                events,
+            );
+        }
+        last
+    }
+
+    /// C6: Ctrl-click toggles a row into the multi-selection, Shift-click
+    /// extends the range in visible order, and the Menu key opens the row's
+    /// context menu on the selected row.
+    #[test]
+    fn ctrl_shift_clicks_and_menu_key_drive_the_tree() {
+        let ctx = egui::Context::default();
+        let vault = Vault {
+            dir: std::path::PathBuf::new(),
+            capsules: vec![
+                capsule("msg-a", "Alpha"),
+                capsule("msg-b", "Beta"),
+                capsule("msg-c", "Gamma"),
+            ],
+            load_errors: Vec::new(),
+        };
+        let tree = PageTree::build(&vault.capsules);
+        let id_index: HashMap<String, usize> = vault
+            .capsules
+            .iter()
+            .enumerate()
+            .map(|(index, capsule)| (capsule.message_id.clone(), index))
+            .collect();
+        let mut multi = MultiSelect::default();
+        run_multi_frame(&ctx, &vault, &tree, &id_index, None, &mut multi, &[], vec![]);
+        run_multi_frame(&ctx, &vault, &tree, &id_index, None, &mut multi, &[], vec![]);
+        let center = |id: &str| {
+            ctx.read_response(egui::Id::unique(("page-row", id.to_string())))
+                .expect("page row")
+                .rect
+                .center()
+        };
+        let a = center("msg-a");
+        let c = center("msg-c");
+
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        mod_click(
+            &ctx,
+            &vault,
+            &tree,
+            &id_index,
+            None,
+            &mut multi,
+            &[],
+            a,
+            ctrl,
+        );
+        assert_eq!(multi.ids(), ["msg-a".to_string()]);
+
+        let shift = egui::Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        mod_click(
+            &ctx,
+            &vault,
+            &tree,
+            &id_index,
+            None,
+            &mut multi,
+            &[],
+            c,
+            shift,
+        );
+        assert_eq!(
+            multi.ids(),
+            vec![
+                "msg-a".to_string(),
+                "msg-b".to_string(),
+                "msg-c".to_string()
+            ],
+            "Shift-click extends from the anchor in visible tree order"
+        );
+        // Plain click clears the multi-selection.
+        mod_click(
+            &ctx,
+            &vault,
+            &tree,
+            &id_index,
+            None,
+            &mut multi,
+            &[],
+            a,
+            Default::default(),
+        );
+        assert!(multi.is_empty(), "plain click clears multi-select");
+
+        // Keyboard-only path: Shift+F10 on the selected row opens the menu.
+        let mut raw_frame = |events: Vec<egui::Event>| {
+            run_multi_frame(
+                &ctx,
+                &vault,
+                &tree,
+                &id_index,
+                Some(1),
+                &mut multi,
+                &[],
+                events,
+            );
+        };
+        raw_frame(vec![]);
+        raw_frame(vec![]);
+        raw_frame(vec![
+            egui::Event::ModifiersChanged(shift),
+            egui::Event::Key {
+                key: egui::Key::F10,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: shift,
+            },
+        ]);
+        assert!(
+            ctx.any_popup_open(),
+            "Shift+F10 on the selected row must open its context menu"
+        );
+    }
+
+    /// B3: the sidebar Views section emits apply on row click and delete on
+    /// the trash button.
+    #[test]
+    fn saved_view_row_click_and_delete_button_emit_actions() {
+        let ctx = egui::Context::default();
+        let vault = Vault {
+            dir: std::path::PathBuf::new(),
+            capsules: Vec::new(),
+            load_errors: Vec::new(),
+        };
+        let tree = PageTree::build(&vault.capsules);
+        let id_index: HashMap<String, usize> = HashMap::new();
+        let mut multi = MultiSelect::default();
+        let views = vec![sample_saved_view()];
+        run_multi_frame(
+            &ctx, &vault, &tree, &id_index, None, &mut multi, &views, vec![],
+        );
+        run_multi_frame(
+            &ctx, &vault, &tree, &id_index, None, &mut multi, &views, vec![],
+        );
+        let row = ctx
+            .read_response(egui::Id::new(("saved-view-row", "view-1".to_string())))
+            .expect("view row")
+            .rect;
+        let action = mod_click(
+            &ctx,
+            &vault,
+            &tree,
+            &id_index,
+            None,
+            &mut multi,
+            &views,
+            row.center(),
+            Default::default(),
+        );
+        assert_eq!(action.apply_saved_view.as_deref(), Some("view-1"));
+
+        let trash = ctx
+            .read_response(egui::Id::new(("saved-view-delete", "view-1".to_string())))
+            .expect("view delete button")
+            .rect;
+        let action = mod_click(
+            &ctx,
+            &vault,
+            &tree,
+            &id_index,
+            None,
+            &mut multi,
+            &views,
+            trash.center(),
+            Default::default(),
+        );
+        assert_eq!(action.delete_saved_view.as_deref(), Some("view-1"));
+        assert!(
+            action.apply_saved_view.is_none(),
+            "clicking the trash icon must not also apply the view"
+        );
     }
 }

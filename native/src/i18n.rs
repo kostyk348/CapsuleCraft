@@ -1034,6 +1034,35 @@ strings! {
     ProjectRemovedWord => ("удалено", "removed"),
     ProjectIndexError => ("Ошибка индексации проекта", "Error indexing project"),
     ProjectSyncError => ("Ошибка синхронизации проекта", "Error syncing project"),
+    // Wave 5 (C6 + B3): sidebar context menu, multi-select and saved views.
+    ViewsSection => ("Представления", "Views"),
+    SaveView => ("Сохранить", "Save"),
+    SaveViewHint => ("Сохранить текущий режим и фильтры планирования", "Save the current planning mode and filters"),
+    SaveViewTitle => ("Новое представление", "New view"),
+    SaveViewName => ("Название", "Name"),
+    SaveViewPlaceholder => ("Например, На этой неделе", "e.g. This week"),
+    ViewNameEmpty => ("Введите название представления", "Enter a view name"),
+    ViewSaved => ("Представление сохранено", "View saved"),
+    ViewSaveFailed => ("Не удалось сохранить представление", "Could not save view"),
+    ViewDeleted => ("Представление удалено", "View deleted"),
+    ViewDeleteFailed => ("Не удалось удалить представление", "Could not delete view"),
+    ViewApplied => ("Представление применено", "View applied"),
+    DeleteView => ("Удалить представление", "Delete view"),
+    NoSavedViews => ("Сохранённых представлений пока нет", "No saved views yet"),
+    CommandSavePlanningView => ("Сохранить представление планирования", "Save planning view"),
+    CommandSavePlanningViewHint => ("Запомнить текущий режим и фильтры как страницу-представление", "Remember the current mode and filters as a view page"),
+    ContextRename => ("Переименовать", "Rename"),
+    ContextDuplicate => ("Дублировать", "Duplicate"),
+    ContextPin => ("Закрепить", "Pin"),
+    ContextUnpin => ("Открепить", "Unpin"),
+    ContextCopyLink => ("Копировать [[ссылку]]", "Copy [[link]]"),
+    ContextExport => ("Экспорт", "Export"),
+    SelectedCount => ("выбрано", "selected"),
+    DeleteSelectedTitle => ("Удалить выбранные страницы", "Delete selected pages"),
+    DeleteSelectedHint => ("Файлы будут перемещены в корзину.", "Files will be moved to the trash."),
+    PagesTrashed => ("Страницы перемещены в корзину", "Pages moved to the trash"),
+    DuplicatedMany => ("Создано копий", "Duplicates created"),
+    PagesExported => ("Страницы экспортированы", "Pages exported"),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {
@@ -1059,6 +1088,16 @@ pub fn page_range(locale: Locale, current: Option<usize>, total: usize) -> Strin
             total
         ),
     }
+}
+
+/// Body line for the bulk-delete confirmation modal: the selected page count
+/// plus the trash hint, both localized.
+pub fn bulk_delete_body(locale: Locale, count: usize) -> String {
+    format!(
+        "{}. {}",
+        plural(locale, count, Key::PageOne, Key::PageFew, Key::PageMany),
+        t(locale, Key::DeleteSelectedHint)
+    )
 }
 
 /// "1 page / 3 pages" with the right plural form for the locale.
