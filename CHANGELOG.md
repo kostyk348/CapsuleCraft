@@ -3,6 +3,57 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.15.0] — 2026-12-23 — Studio workspace: project view, saved views, bundles, templates
+
+### Added
+- **Project workspace `View::Project`** — dashboard from `index.eml` +
+  `.index_state.json` + planning data: meta, module/subsystem tree (links open
+  pages), doc registry, tech-debt counts, task summary, last indexed; actions
+  re-index, verify integrity (shared report modal), reveal source folder,
+  «changed since last index» (mtime/size/hash); empty state with «Index a
+  project…» for non-project vaults; `--view project` and palette entry.
+- **Undo for attachments and page canvas** — `PageSnapshot` carries
+  `attachments` and `page_canvas`; Ctrl+Z restores both.
+- **Sidebar context menu + multi-select (C6)** — right-click / Menu key /
+  Shift+F10 opens Rename / Duplicate / Pin-Unpin / Copy `[[link]]` / Export /
+  Delete; Shift/Ctrl-click multi-selection with pruning; bulk actions on the
+  whole selection; bulk delete through `confirm_delete` with count.
+- **Saved planning views as `.eml` pages (B3)** — `view` block with mode +
+  filters, sidebar «Views» section cached per revision, save modal, apply on
+  click, delete via trash/context; malformed views ignored.
+- **Vault move/copy subtree + page bundle export/import (C8)** — children move
+  with the root, fresh ids/file names on collision, id/title links and
+  references rewritten, canvas preserved, zip bundles with manifest, zip-slip
+  and size guards; palette commands (Move/Copy page to vault…, Export/Import
+  bundle…).
+- **Optional local git awareness (B9)** — MIME viewer «Git history» (8 commits,
+  5 s cache) and palette «Commit vault (git)»; soft when git is missing or
+  the folder is not a repository.
+- **User templates as data (B5)** — `.eml` pages in the `Templates` folder;
+  «Save page as template», dynamic palette entries, instantiation reads the
+  live template page; deletes remove the palette command.
+- **Sidebar Views / multi-select and planning polish** — Gantt drag-reschedule
+  with undo, zoom 0.5–3×, planning filters persisted.
+- **PDF viewer text search** — Ctrl+F, case-folded (including Cyrillic),
+  match navigation and highlight rects via pdfium.
+
+### Changed
+- `PaletteCommand.id` is now `String` so user templates get unique dynamic
+  palette ids (`commands_with_templates`); `PlanningState::default()` is
+  UI-free, the app loads persisted filters through `from_persisted_ui()`.
+- Grid virtualization (`show_rows` >60 rows), conditional repaint, revision
+  memos, edited-hint mtime cache, incremental BM25 (`replace_doc`) and
+  debounced link/backlink rebuild.
+
+### Fixed
+- Deleting a block works again: `EditorAction::absorb()` now carries
+  `delete_block` and `toast`.
+- `PageSnapshot` restores attachments/canvas; page bundle helpers reload the
+  vault without saving a stale selection back (moved pages stay moved).
+- Planning tests are order-independent; sidebar drag harness pins the panel
+  height; keyboard menu test checks `egui::Popup::is_any_open`.
+- `Gui focus` / `ui_state` races in tests: `test_app()` pins `View::Page`.
+
 ## [2.14.0] — 2026-12-21 — Documents, diagrams, formulas
 
 ### Added

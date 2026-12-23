@@ -127,6 +127,7 @@ to a single `native-appearance.json`.
   picker: theme cards with live swatches, a personal accent colour layered over
   any preset, and an 80–140 % interface scale. Everything persists to
   `native-appearance.json` — copy one file to a new machine and the look follows.
+- **Studio workspace: project view, sidebar menu, saved views, bundles, templates (v2.15)** — `View::Project` dashboard for `.capsule` projects (meta, module tree, doc registry, tech debt, task summary, last indexed; re-index / verify / reveal / changed since index, empty state for plain vaults); undo now covers attachments and the page canvas; sidebar right-click / Menu-key context menu with Shift/Ctrl multi-select and bulk duplicate/pin/copy-link/export/delete (confirm with count); planning views stored as `view`-block `.eml` pages with a sidebar «Views» section; move/copy a page subtree between vaults and export/import zip bundles (unique ids, rewritten links, zip-slip guards); optional git history in the MIME viewer + «Commit vault» palette action (soft without git); user templates as pages in a `Templates` folder, listed and instantiated from the palette. Tests 429 → 535.
 - **Documents, diagrams and formulas (v2.14)** — LaTeX math blocks
   (`latex-rust`, click-to-edit source + live preview), embedded PDF pages via
   the pdfium component, draw.io diagrams rendered natively (mxGraphModel XML
@@ -362,6 +363,7 @@ cargo test          # 535 unit tests (+2 ignored)
 
 | Version | What | When |
 |---|---|---|
+| **v2.15.0** | **Studio workspace**: `View::Project` project dashboard (`.capsule` index + IndexState + planning, re-index/verify/reveal/changed-since-index, empty state); undo for attachments and page canvas; sidebar context menu (right-click / Menu key) + Shift/Ctrl multi-select + bulk duplicate/pin/copy-link/export/delete via confirm; saved planning views as `.eml` pages with sidebar Views section; vault move/copy subtree + page bundle zip export/import; optional git history in MIME view + commit-vault palette action; user templates in `Templates/` listed in the palette; PDF search, Gantt drag/zoom, grid virtualization and conditional repaint. Tests 535 | 2026-12-23 |
 | **v2.14.0** | **Documents, diagrams, formulas**: native LaTeX math blocks (vendored `latex-rust` 3.0.3, click-to-edit source + live preview); embedded PDF page blocks (`pdf_embed`, pdfium pager/zoom, opens the viewer at the same page); draw.io diagrams rendered natively (mxGraphModel XML, arrows, labels, zoom, raw-XML fallback); DOCX and XLSX/XLS/XLSB/ODS import into native blocks / editable data-table blocks (5000×128 cap, original kept as an attachment, re-import replaces); one «Import document…» palette command + drag-and-drop; onboarding step 13; `docs/ROADMAP.md` Studio audit. Tests 429 | 2026-12-21 |
 | **v2.13.0** | **Everyday planning**: due-date reminders (`remindDaysBefore` in the task's `.eml`, Planning banner, `VALARM` in ICS); Hobonichi-style templates (day / week / month / year); `Ctrl+Shift+T` today page + `Ctrl+Alt+←/→` diary days; inbox capture to today (`Ctrl+Shift+I`), on-this-day, evening review, future letter, person page, month mood strip, reading mode (`Ctrl+Shift+R`), week export as one `.eml`; recurring tasks + snooze; OCR / voice / lock in the daily flow | 2026-12-17 |
 | **v2.12.4** | Android app finally launches on every device: `libc++_shared.so` bundled into `jniLibs` + an APK gate (`scripts/check_apk_native_deps.py`: `DT_NEEDED`, 16 KB alignment, `ANativeActivity_onCreate`); `versionCode` follows the version | 2026-11-08 |
@@ -411,7 +413,7 @@ built-in cloud transport.
 
 ## Roadmap
 
-- ✅ v1.0 – v2.14 (current milestone): native-only shell, 8 themes + onboarding, planning (Agenda / Kanban / Gantt / calendar + ICS), graph at 200k pages, documents / LaTeX / PDF / draw.io / Office import (v2.14)
+- ✅ v1.0 – v2.15 (current milestone): native-only shell, 8 themes + onboarding, planning (Agenda / Kanban / Gantt / calendar + ICS), graph at 200k pages, documents / LaTeX / PDF / draw.io / Office import (v2.14), project view, sidebar menu, saved views, bundles and templates (v2.15)
 - ⬜ **Studio roadmap** — [`docs/ROADMAP.md`](docs/ROADMAP.md): project workspace view, project actions (verify, changed-since-index), saved views, split panes, HTML/PDF export, inline math in prose, diagram editing, hot-path performance (idle repaint, revision cache, incremental search)
 - ✅ Native code execution (REPL / JS table formulas) — done in v1.9.0 (boa)
 - ✅ Audio playback in the native shell — done in v1.9.0 (rodio)

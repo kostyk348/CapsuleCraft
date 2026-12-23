@@ -36,7 +36,7 @@
   },
   "projects": [
     {
-      "description": "Local-first, zero-database knowledge base and daily planner (Rust/egui + React, MIT) where every note is a plain RFC 5322 .eml file, so the data outlives the app and stays readable by any mail tool. Diary pages, tasks with reminders and recurrence, whole-vault Markdown export, Obsidian import, OCR and voice notes with local models, OpenPGP-encrypted pages. Current release v2.14.0. Funding would support maintainer time for releases (including signed Android builds), documentation, importers/exporters and long-term format stewardship.",
+      "description": "Local-first, zero-database knowledge base and daily planner (Rust/egui + React, MIT) where every note is a plain RFC 5322 .eml file, so the data outlives the app and stays readable by any mail tool. Diary pages, tasks with reminders and recurrence, whole-vault Markdown export, Obsidian import, OCR and voice notes with local models, OpenPGP-encrypted pages. Current release v2.15.0. Funding would support maintainer time for releases (including signed Android builds), documentation, importers/exporters and long-term format stewardship.",
       "guid": "capsulecraft",
       "licenses": [
         "spdx:MIT"
