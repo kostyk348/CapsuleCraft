@@ -1,7 +1,7 @@
 # ROADMAP → задачи для субагентов
 
 Источник: [`docs/ROADMAP.md`](ROADMAP.md) (аудит v2.14.0). Составлено после проверки фактического
-состояния репозитория: `v2.14.0` (`ba6c416`), нативный тестовый набор — 429 тестов на момент релиза; после волны 1 (S1–S4 + проводка) — 454 passed; после волны 2 — 465 passed; после волны 3 — 485 passed; после волны 4 — 517 passed; после волны 5 (S13+S11-UI, B5-core) — **534 passed, 2 ignored** (`cargo test --manifest-path native/Cargo.toml`).
+состояния репозитория: `v2.14.0` (`ba6c416`), нативный тестовый набор — 429 тестов на момент релиза; после волны 1 (S1–S4 + проводка) — 454 passed; после волны 2 — 465 passed; после волны 3 — 485 passed; после волны 4 — 517 passed; после волны 5 — 534 passed; после волны 6 (W6-wire) — **535 passed, 2 ignored** (`cargo test --manifest-path native/Cargo.toml`).
 
 Правила выдачи (обязательны для каждой карточки):
 
@@ -102,3 +102,5 @@
 |---|---|---|---|
 | **W6-wire** | C8 + B9 + B5 | `main.rs`, `views/sidebar/*`, `views/palette.rs`, `views/mime_view.rs`, `views/mod.rs`, `i18n.rs`, `templates.rs`/`page_bundle.rs`/`git_info.rs` (только фиксы) | Проводка ядер волны 4–5: (C8) команды палитры/меню «Переместить страницу в хранилище…», «Копировать в хранилище…», «Экспорт набора страниц (zip)…», «Импорт набора…» с диалогом папки/файла и тостами отчёта; (B9) секция «История git» в MIME-вьюере при `git_info::git_available()/is_repo` + команда «Закоммитить хранилище»; (B5) шаблоны из `templates::list_templates` в палитре/«Новая страница из шаблона» + сохранение текущей страницы как шаблона + удаление; RU/EN i18n; тесты пайплайнов и софт-деградации без git. |
 | **B4-panes** | B4 | `main.rs`, `views/mod.rs`, `ui_state.rs`, `views/sidebar/*` — запускать строго ПОСЛЕ W6 (или отдельной волной) | Вторичная панель справа (graph/planning/вторая страница), минимальная ширина 980×640 без перекрытий, состояние в `ui_state`, без per-frame регрессий. |
+
+> **W6-wire закрыт (2026-12-23):** палитра: `MovePageToVault`, `CopyPageToVault`, `ExportPageBundle`, `ImportPageBundle`, `SaveAsTemplate`, `CommitVault`, динамические `NewUserTemplate` (id `String`, `commands_with_templates`); помощники `NativeApp` с перезагрузкой без `save_selected` после внешних изменений, i18n RU/EN; MIME-вьюер показывает «Git history» (5-с кэш `page_history_cached`); `templates::save_template/instantiate_template` из палитры. Тест `wave6_bundle_copy_move_export_import_and_user_template` (копирование/экспорт/перенос/импорт между соседними хранилищами + сохранение страницы-шаблона и создание из неё). Открыт только S14-B4 (split panes).

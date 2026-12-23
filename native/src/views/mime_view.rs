@@ -4,6 +4,8 @@
 //! the browser's text selection; here the body is a selectable monospace label
 //! inside a two-axis scroll area, and copying uses egui's clipboard.
 
+use std::path::Path;
+
 use egui::{vec2, Align, FontId, Frame, Layout, RichText, ScrollArea, Ui};
 
 use crate::i18n::{t, Key, Locale};
@@ -14,7 +16,7 @@ use crate::{ghost, hud};
 
 use super::{empty_state, header, ViewAction};
 
-pub fn draw(ui: &mut Ui, capsule: &Capsule, locale: Locale) -> ViewAction {
+pub fn draw(ui: &mut Ui, capsule: &Capsule, locale: Locale, vault_dir: &Path) -> ViewAction {
     let mut action = ViewAction::default();
     let raw = capsule.export_eml();
     let (headers, body) = split_message(&raw);
@@ -149,6 +151,61 @@ pub fn draw(ui: &mut Ui, capsule: &Capsule, locale: Locale) -> ViewAction {
                                 .selectable(true),
                             );
                         });
+                    if crate::git_info::git_available() && crate::git_info::is_repo(vault_dir) {
+                        let rel = Path::new(&capsule.file_name);
+                        if let Some(commits) = crate::git_info::page_history_cached(vault_dir, rel, 8) {
+                            ui.add_space(14.0);
+                            ui.label(
+                                RichText::new(t(locale, Key::GitHistory))
+                                    .family(theme::semibold())
+                                    .size(11.5)
+                                    .color(theme::muted()),
+                            );
+                            ui.add_space(6.0);
+                            if commits.is_empty() {
+                                ui.label(
+                                    RichText::new(t(locale, Key::GitNoHistory))
+                                        .family(theme::mono())
+                                        .size(10.5)
+                                        .color(theme::faint()),
+                                );
+                            } else {
+                                for commit in &commits {
+                                    ui.horizontal_top(|ui| {
+                                        let short = &commit.hash[..commit.hash.len().min(8)];
+                                        ui.add_sized(
+                                            vec2(72.0, 16.0),
+                                            egui::Label::new(
+                                                RichText::new(short)
+                                                    .family(theme::mono_bold())
+                                                    .size(9.5)
+                                                    .color(theme::accent_ink()),
+                                            ),
+                                        );
+                                        let date = commit.date.get(..10).unwrap_or(&commit.date);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("{} · {}", commit.author, date))
+                                                    .family(theme::mono())
+                                                    .size(9.5)
+                                                    .color(theme::muted()),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&commit.subject)
+                                                    .family(theme::mono())
+                                                    .size(10.0)
+                                                    .color(theme::ink()),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                    }
                     ui.add_space(40.0);
                 });
             });

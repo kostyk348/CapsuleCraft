@@ -260,7 +260,7 @@ impl Bm25Index {
 
 #[derive(Clone)]
 pub struct PaletteCommand {
-    pub id: &'static str,
+    pub id: String,
     pub title: String,
     pub hint: String,
     pub group: String,
@@ -572,7 +572,7 @@ mod tests {
     #[test]
     fn command_scores_by_title_and_acronym() {
         let command = PaletteCommand {
-            id: "planning",
+            id: "planning".into(),
             title: "Planning".into(),
             hint: "Agenda, Kanban, Gantt".into(),
             group: "Navigation".into(),

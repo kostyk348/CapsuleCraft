@@ -11,9 +11,10 @@
 //! Used by wave 5 wiring (MIME view page history, "commit vault" palette
 //! action, sidebar "changed since last commit" badge).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Hard ceiling for the patch text returned by [`page_diff`] (bytes, before the
 /// truncation marker). Keeps the MIME view responsive on huge diffs.
@@ -766,4 +767,33 @@ mod tests {
         assert!(is_repo(&sub));
         assert!(!is_repo(&sub.join("nope")));
     }
+}
+
+
+/// Five-second memo of [`page_history`] for the MIME view: a frame loop must
+/// not spawn `git log` on every repaint, but a fresh commit should show up
+/// almost immediately. Keyed by (vault dir, vault-relative path, limit).
+pub fn page_history_cached(dir: &Path, rel_path: &Path, limit: usize) -> Option<Vec<GitCommit>> {
+    const TTL: Duration = Duration::from_secs(5);
+    static CACHE: OnceLock<Mutex<Vec<(PathBuf, PathBuf, usize, Instant, Vec<GitCommit>)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let now = Instant::now();
+    if let Ok(mut guard) = cache.lock() {
+        if let Some((_, _, _, at, commits)) = guard.iter().find(|(d, p, l, at, _)| {
+            d == dir && p == rel_path && *l == limit && now.saturating_duration_since(*at) < TTL
+        }) {
+            return Some(commits.clone());
+        }
+        guard.retain(|(_, _, _, at, _)| now.saturating_duration_since(*at) < TTL);
+    }
+    let commits = page_history(dir, rel_path, limit)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.retain(|(d, p, l, _, _)| !(d == dir && p == rel_path && *l == limit));
+        guard.push((dir.to_path_buf(), rel_path.to_path_buf(), limit, now, commits.clone()));
+        if guard.len() > 32 {
+            guard.remove(0);
+        }
+    }
+    Some(commits)
 }

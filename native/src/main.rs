@@ -3068,6 +3068,251 @@ impl NativeApp {
         ));
     }
 
+    /// Wave 6 (C8): selected page id, if any.
+    fn selected_page_message_id(&self) -> Option<String> {
+        self.selected
+            .and_then(|index| self.vault.capsules.get(index))
+            .map(|capsule| capsule.message_id.clone())
+    }
+
+    /// Reload the current vault after an external mutation (bundle import,
+    /// cross-vault move/copy). Crucially this never calls `save_selected`:
+    /// the in-memory selection may name a page that was just moved out, and
+    /// saving it would recreate the file in the source vault.
+    fn reload_after_external_change(&mut self, keep_id: Option<String>) {
+        self.dirty = false;
+        self.vault.reload();
+        self.bump_revision();
+        self.edited_cache = None;
+        self.selected = keep_id
+            .and_then(|id| self.capsule_index_by_id(&id))
+            .or_else(|| self.vault.selected_root());
+        self.multi_selected.prune(&self.vault.capsules);
+        self.refresh_links();
+    }
+
+    fn move_or_copy_selected_to_vault_dialog(&mut self, copy: bool) {
+        if self.selected_page_message_id().is_none() {
+            self.toast(t(self.locale, Key::NoPageSelected));
+            return;
+        }
+        let title_key = if copy {
+            Key::CommandCopyPageToVault
+        } else {
+            Key::CommandMovePageToVault
+        };
+        let Some(dest) = crate::util::dialog::FileDialog::new()
+            .set_title(t(self.locale, title_key))
+            .set_directory(&self.vault.dir)
+            .pick_folder()
+        else {
+            return;
+        };
+        let result = if copy {
+            self.copy_selected_page_to_dir(&dest)
+        } else {
+            self.move_selected_page_to_dir(&dest)
+        };
+        match result {
+            Ok(pages) => {
+                let done = if copy { Key::BundleCopied } else { Key::BundleMoved };
+                let msg = format!("{}: {}", t(self.locale, done), pages);
+                self.toast(msg);
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::BundleFailed));
+                self.toast(msg);
+            }
+        }
+    }
+
+    fn copy_selected_page_to_dir(&mut self, dest: &std::path::Path) -> Result<usize, String> {
+        if !self.save_selected() {
+            return Err("could not save the open page".to_string());
+        }
+        let id = self
+            .selected_page_message_id()
+            .ok_or_else(|| "no page selected".to_string())?;
+        let report = crate::page_bundle::copy_subtree(&self.vault.dir, &id, dest)?;
+        let pages = report.pages.len();
+        self.reload_after_external_change(Some(id));
+        Ok(pages)
+    }
+
+    fn move_selected_page_to_dir(&mut self, dest: &std::path::Path) -> Result<usize, String> {
+        if !self.save_selected() {
+            return Err("could not save the open page".to_string());
+        }
+        let id = self
+            .selected_page_message_id()
+            .ok_or_else(|| "no page selected".to_string())?;
+        let report = crate::page_bundle::move_subtree(&self.vault.dir, &id, dest)?;
+        let pages = report.pages.len();
+        self.reload_after_external_change(None);
+        Ok(pages)
+    }
+
+    fn export_selected_bundle_to(&mut self, zip: &std::path::Path) -> Result<usize, String> {
+        if !self.save_selected() {
+            return Err("could not save the open page".to_string());
+        }
+        let id = self
+            .selected_page_message_id()
+            .ok_or_else(|| "no page selected".to_string())?;
+        let report = crate::page_bundle::export_bundle(&self.vault.dir, &id, zip)?;
+        Ok(report.pages)
+    }
+
+    fn import_bundle_from_path(&mut self, zip: &std::path::Path) -> Result<usize, String> {
+        if !self.save_selected() {
+            return Err("could not save the open page".to_string());
+        }
+        let keep = self.selected_page_message_id();
+        let report = crate::page_bundle::import_bundle(zip, &self.vault.dir)?;
+        self.reload_after_external_change(keep);
+        Ok(report.pages_imported)
+    }
+
+    fn export_selected_bundle_dialog(&mut self) {
+        let Some(index) = self.selected else {
+            self.toast(t(self.locale, Key::NoPageSelected));
+            return;
+        };
+        let stem = self
+            .vault
+            .capsules
+            .get(index)
+            .map(|capsule| capsule.subject.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "capsule-bundle".to_string());
+        let safe: String = stem
+            .chars()
+            .map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' })
+            .collect();
+        let default_name = format!("{}.zip", safe.trim().replace(' ', "_"));
+        let Some(zip) = crate::util::dialog::FileDialog::new()
+            .set_title(t(self.locale, Key::CommandExportPageBundle))
+            .set_directory(&self.vault.dir)
+            .set_file_name(&default_name)
+            .add_filter("zip", &["zip"])
+            .save_file()
+        else {
+            return;
+        };
+        match self.export_selected_bundle_to(&zip) {
+            Ok(pages) => {
+                let msg = format!("{}: {}", t(self.locale, Key::BundleExported), pages);
+                self.toast(msg);
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::BundleFailed));
+                self.toast(msg);
+            }
+        }
+    }
+
+    fn import_bundle_dialog(&mut self) {
+        let Some(zip) = crate::util::dialog::FileDialog::new()
+            .set_title(t(self.locale, Key::CommandImportPageBundle))
+            .set_directory(&self.vault.dir)
+            .add_filter("zip", &["zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        match self.import_bundle_from_path(&zip) {
+            Ok(pages) => {
+                let msg = format!("{}: {}", t(self.locale, Key::BundleImported), pages);
+                self.toast(msg);
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::BundleFailed));
+                self.toast(msg);
+            }
+        }
+    }
+
+    /// Wave 6 (B5): turn the open page into a Templates-folder page.
+    fn save_selected_page_as_template(&mut self) -> Result<String, String> {
+        if !self.save_selected() {
+            return Err("could not save the open page".to_string());
+        }
+        let index = self
+            .selected
+            .ok_or_else(|| "no page selected".to_string())?;
+        let (name, blocks) = {
+            let capsule = self
+                .vault
+                .capsules
+                .get(index)
+                .ok_or_else(|| "no page selected".to_string())?;
+            (capsule.subject.trim().to_string(), capsule.blocks.clone())
+        };
+        let template = crate::templates::save_template(&mut self.vault, &name, &blocks)?;
+        self.bump_revision();
+        self.refresh_saved_views();
+        Ok(template.name)
+    }
+
+    fn save_selected_as_template_action(&mut self) {
+        match self.save_selected_page_as_template() {
+            Ok(name) => {
+                let msg = format!("{}: {}", t(self.locale, Key::TemplateSaved), name);
+                self.toast(msg);
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::TemplateSaveFailed));
+                self.toast(msg);
+            }
+        }
+    }
+
+    fn new_page_from_user_template(&mut self, index: usize) {
+        if !self.save_selected() {
+            return;
+        }
+        let templates = crate::templates::list_templates(&self.vault);
+        let Some(template) = templates.get(index).cloned() else {
+            return;
+        };
+        match crate::templates::instantiate_template(&mut self.vault, &template, None) {
+            Ok(page_index) => {
+                self.bump_revision();
+                self.selected = Some(page_index);
+                self.dirty = false;
+                self.view = View::Page;
+                self.multi_selected.clear();
+                self.edited_cache = None;
+                self.refresh_links();
+                self.toast(t(self.locale, Key::TemplatePageCreated));
+            }
+            Err(err) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::TemplateCreateFailed));
+                self.toast(msg);
+            }
+        }
+    }
+
+    /// Wave 6 (B9): optional `git add -A && git commit` of the vault; soft
+    /// failure when git is missing or the folder is not a repository.
+    fn commit_vault_action(&mut self) {
+        if !self.save_selected() {
+            return;
+        }
+        match crate::git_info::commit_vault(&self.vault.dir, "CapsuleCraft: vault snapshot") {
+            Ok(result) if result.committed => {
+                let hash = result.hash.unwrap_or_default();
+                let msg = format!("{} · {}", t(self.locale, Key::CommitDone), hash);
+                self.toast(msg);
+            }
+            Ok(_) => self.toast(t(self.locale, Key::CommitNoChanges)),
+            Err(err) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::CommitFailed));
+                self.toast(msg);
+            }
+        }
+    }
+
     /// Export the selected page as Markdown — for pasting into a README, a
     /// ticket or a chat without dragging the block model along.
     fn export_markdown(&mut self) {
@@ -4979,6 +5224,7 @@ impl NativeApp {
                                     ui,
                                     capsule,
                                     self.locale,
+                                    &self.vault.dir,
                                 )),
                                 None => views::empty_state(
                                     ui,
@@ -5264,12 +5510,15 @@ impl NativeApp {
         }
 
         // Command palette: a pure overlay; the shell performs whatever it picks.
+        // User templates (Templates-folder pages) are listed dynamically.
+        let user_templates = crate::templates::list_templates(&self.vault);
         if let Some(command) = views::palette::draw(
             &ctx,
             &self.vault.capsules,
             self.locale,
             &mut self.palette,
             &self.ui_state.palette_recents,
+            &user_templates,
         ) {
             self.run_command(&ctx, command);
         }
@@ -5758,6 +6007,13 @@ impl NativeApp {
             }
             PaletteCommand::DeletePage => self.confirm_delete = true,
             PaletteCommand::SavePlanningView => self.open_save_view_prompt(ctx),
+            PaletteCommand::MovePageToVault => self.move_or_copy_selected_to_vault_dialog(false),
+            PaletteCommand::CopyPageToVault => self.move_or_copy_selected_to_vault_dialog(true),
+            PaletteCommand::ExportPageBundle => self.export_selected_bundle_dialog(),
+            PaletteCommand::ImportPageBundle => self.import_bundle_dialog(),
+            PaletteCommand::SaveAsTemplate => self.save_selected_as_template_action(),
+            PaletteCommand::NewUserTemplate(index) => self.new_page_from_user_template(index),
+            PaletteCommand::CommitVault => self.commit_vault_action(),
             PaletteCommand::ConnectMcp => self.show_mcp_modal = true,
             PaletteCommand::Integrations => self.show_integrations = true,
             PaletteCommand::SpeakPage => self.speak_selected_page(),
@@ -6962,6 +7218,94 @@ mod app_tests {
             Some(t(Locale::En, Key::ViewDeleted))
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Wave 6: C8 move/copy/export/import through the app helpers + B5 user
+    /// template save/list/instantiate.
+    #[test]
+    fn wave6_bundle_copy_move_export_import_and_user_template() {
+        let (mut app, dir) = test_app();
+        app.create_page_titled("Bundle Root");
+        let root_id = app.selected_page_message_id().expect("root selected");
+        let child_index = app
+            .vault
+            .create_page(Some(root_id.clone()))
+            .expect("child page");
+        app.vault.capsules[child_index].subject = "Bundle Child".into();
+        app.vault.capsules[child_index]
+            .blocks
+            .push(json!({"id": "blk-child", "type": "paragraph", "data": {"text": "child body"}}));
+        app.vault.save(child_index).expect("save child");
+        app.selected = app.capsule_index_by_id(&root_id);
+        app.bump_revision();
+
+        // Vaults are siblings, never nested inside the source vault scanner.
+        let outer = std::env::temp_dir().join(format!(
+            "cc_wave6_bundle_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let other = outer.join("other-vault");
+        std::fs::create_dir_all(&other).unwrap();
+        let copied = app.copy_selected_page_to_dir(&other).expect("copy subtree");
+        assert_eq!(copied, 2, "root + child copied");
+        let copied_eml = std::fs::read_dir(&other)
+            .unwrap()
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map(|e| e.file_name().to_string_lossy().ends_with(".eml"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(copied_eml, 2, "two .eml files landed in the other vault");
+        assert!(app.vault.capsules.iter().any(|c| c.subject == "Bundle Root"));
+
+        let zip = outer.join("bundle.zip");
+        let exported = app.export_selected_bundle_to(&zip).expect("export bundle");
+        assert_eq!(exported, 2);
+        assert!(zip.is_file());
+
+        let fourth = outer.join("fourth-vault");
+        std::fs::create_dir_all(&fourth).unwrap();
+        let moved = app.move_selected_page_to_dir(&fourth).expect("move subtree");
+        assert_eq!(moved, 2);
+        assert!(
+            !app.vault.capsules.iter().any(|c| c.subject == "Bundle Root"),
+            "root and child left the source vault"
+        );
+
+        let imported = app.import_bundle_from_path(&zip).expect("import bundle");
+        assert_eq!(imported, 2);
+        assert!(app.vault.capsules.iter().any(|c| c.subject == "Bundle Root"));
+        assert!(app.vault.capsules.iter().any(|c| c.subject == "Bundle Child"));
+
+        app.create_page_titled("Recipe");
+        let recipe_index = app.selected.expect("recipe selected");
+        app.vault.capsules[recipe_index].blocks =
+            vec![json!({"id": "blk-step", "type": "paragraph", "data": {"text": "Step 1"}})];
+        app.dirty = true;
+        assert!(app.save_selected());
+        let name = app
+            .save_selected_page_as_template()
+            .expect("template saved");
+        assert_eq!(name, "Recipe");
+        let templates = crate::templates::list_templates(&app.vault);
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].name, "Recipe");
+        let recipe_blocks = app.vault.capsules[recipe_index].blocks.clone();
+        let before = app.vault.capsules.len();
+        app.new_page_from_user_template(0);
+        assert_eq!(app.vault.capsules.len(), before + 1);
+        let created = app.selected.expect("created page selected");
+        assert_eq!(app.vault.capsules[created].subject, "Recipe");
+        assert_eq!(app.vault.capsules[created].blocks, recipe_blocks);
+        assert_eq!(app.view, View::Page);
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outer);
     }
 }
 

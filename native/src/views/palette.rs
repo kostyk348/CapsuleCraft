@@ -108,6 +108,52 @@ pub enum Command {
     LockPage,
     UnlockPage,
     SavePlanningView,
+    // ---- wave 6: C8 vault move/copy/bundle, B9 git commit, B5 user templates ----
+    MovePageToVault,
+    CopyPageToVault,
+    ExportPageBundle,
+    ImportPageBundle,
+    SaveAsTemplate,
+    NewUserTemplate(usize),
+    CommitVault,
+}
+
+/// Static palette commands plus one dynamic entry per user template from the
+/// vault (`Templates` folder pages). The dynamic ids carry the template index
+/// so ranking maps the chosen row back to the exact `Command::NewUserTemplate`.
+pub fn commands_with_templates(
+    locale: Locale,
+    templates: &[crate::templates::Template],
+) -> Vec<(Command, PaletteCommand)> {
+    let mut all = commands(locale);
+    let kw = |en: &[&str], ru: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = en.iter().map(|s| s.to_string()).collect();
+        if locale == Locale::Ru {
+            v.extend(ru.iter().map(|s| s.to_string()));
+        }
+        v
+    };
+    for (index, template) in templates.iter().enumerate() {
+        all.push((
+            Command::NewUserTemplate(index),
+            PaletteCommand {
+                id: format!("new_user_template_{index}"),
+                title: format!("{} · {}", t(locale, Key::CommandNewUserTemplate), template.name),
+                hint: if template.description.is_empty() {
+                    t(locale, Key::CommandNewUserTemplateHint).into()
+                } else {
+                    template.description.clone()
+                },
+                group: t(locale, Key::PalettePages).into(),
+                keywords: kw(
+                    &["template", "new", "page"],
+                    &["шаблон", "новая", "страница"],
+                ),
+                shortcut: None,
+            },
+        ));
+    }
+    all
 }
 
 impl Command {
@@ -193,6 +239,13 @@ impl Command {
             Command::LockPage => "lock_page",
             Command::UnlockPage => "unlock_page",
             Command::SavePlanningView => "save_planning_view",
+            Command::MovePageToVault => "move_page_to_vault",
+            Command::CopyPageToVault => "copy_page_to_vault",
+            Command::ExportPageBundle => "export_page_bundle",
+            Command::ImportPageBundle => "import_page_bundle",
+            Command::SaveAsTemplate => "save_as_template",
+            Command::NewUserTemplate(_) => "new_user_template",
+            Command::CommitVault => "commit_vault",
         }
     }
 }
@@ -219,7 +272,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewPage,
             PaletteCommand {
-                id: "new_page",
+                id: "new_page".into(),
                 title: t(locale, Key::CommandNewPage).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -230,7 +283,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SavePage,
             PaletteCommand {
-                id: "save_page",
+                id: "save_page".into(),
                 title: t(locale, Key::SaveNow).into(),
                 hint: t(locale, Key::MimeHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -241,7 +294,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::Undo,
             PaletteCommand {
-                id: "undo",
+                id: "undo".into(),
                 title: t(locale, Key::CommandUndo).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -252,7 +305,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::Redo,
             PaletteCommand {
-                id: "redo",
+                id: "redo".into(),
                 title: t(locale, Key::CommandRedo).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -263,7 +316,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ImportEml,
             PaletteCommand {
-                id: "import",
+                id: "import".into(),
                 title: t(locale, Key::CommandImport).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -274,7 +327,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ImportObsidian,
             PaletteCommand {
-                id: "import_obsidian",
+                id: "import_obsidian".into(),
                 title: t(locale, Key::CommandImportObsidian).into(),
                 hint: "vault".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -291,7 +344,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ImportDocument,
             PaletteCommand {
-                id: "import_document",
+                id: "import_document".into(),
                 title: t(locale, Key::CommandImportDocument).into(),
                 hint: t(locale, Key::CommandImportDocHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -315,7 +368,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ExportPage,
             PaletteCommand {
-                id: "export_page",
+                id: "export_page".into(),
                 title: t(locale, Key::CommandExportPage).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -326,7 +379,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ExportMarkdown,
             PaletteCommand {
-                id: "export_markdown",
+                id: "export_markdown".into(),
                 title: t(locale, Key::CommandExportMarkdown).into(),
                 hint: "md".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -342,7 +395,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ExportVault,
             PaletteCommand {
-                id: "export_vault",
+                id: "export_vault".into(),
                 title: t(locale, Key::CommandExportVault).into(),
                 hint: t(locale, Key::ZeroDb).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -353,7 +406,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::DeletePage,
             PaletteCommand {
-                id: "delete_page",
+                id: "delete_page".into(),
                 title: t(locale, Key::DeletePage).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -364,7 +417,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::Onboarding,
             PaletteCommand {
-                id: "onboarding",
+                id: "onboarding".into(),
                 title: t(locale, Key::CommandOnboarding).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -390,7 +443,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::Appearance,
             PaletteCommand {
-                id: "appearance",
+                id: "appearance".into(),
                 title: t(locale, Key::CommandAppearance).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -416,7 +469,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ToggleTheme,
             PaletteCommand {
-                id: "theme",
+                id: "theme".into(),
                 title: t(locale, Key::CommandTheme).into(),
                 hint: if theme::mode() == theme::Mode::Light {
                     t(locale, Key::ThemeDark).into()
@@ -446,7 +499,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ToggleLocale,
             PaletteCommand {
-                id: "locale",
+                id: "locale".into(),
                 title: t(locale, Key::CommandLocale).into(),
                 hint: format!("{} → {}", locale.label(), locale.other().label()),
                 group: t(locale, Key::PaletteActions).into(),
@@ -457,7 +510,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ConnectMcp,
             PaletteCommand {
-                id: "connect_mcp",
+                id: "connect_mcp".into(),
                 title: t(locale, Key::ConnectMcp).into(),
                 hint: "Model Context Protocol (Claude, Antigravity, Cursor)".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -476,7 +529,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::Integrations,
             PaletteCommand {
-                id: "integrations",
+                id: "integrations".into(),
                 title: t(locale, Key::IntegrationsOpen).into(),
                 hint: t(locale, Key::IntegrationsSubtitle).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -498,7 +551,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SpeakPage,
             PaletteCommand {
-                id: "speak_page",
+                id: "speak_page".into(),
                 title: t(locale, Key::SpeakPage).into(),
                 hint: t(locale, Key::CompGroupTts).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -512,7 +565,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SyncImapNow,
             PaletteCommand {
-                id: "sync_imap_now",
+                id: "sync_imap_now".into(),
                 title: t(locale, Key::ImapSyncNow).into(),
                 hint: "IMAP".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -526,7 +579,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SyncFolderNow,
             PaletteCommand {
-                id: "sync_folder_now",
+                id: "sync_folder_now".into(),
                 title: t(locale, Key::SyncFolderMenu).into(),
                 hint: "Folder".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -540,7 +593,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ReloadVault,
             PaletteCommand {
-                id: "reload_vault",
+                id: "reload_vault".into(),
                 title: t(locale, Key::ReloadVault).into(),
                 hint: "F5".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -554,7 +607,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::DuplicatePage,
             PaletteCommand {
-                id: "duplicate_page",
+                id: "duplicate_page".into(),
                 title: t(locale, Key::DuplicatePage).into(),
                 hint: "Ctrl D".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -568,7 +621,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CopyPageLink,
             PaletteCommand {
-                id: "copy_page_link",
+                id: "copy_page_link".into(),
                 title: t(locale, Key::CopyPageLink).into(),
                 hint: "Link".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -582,7 +635,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::Faq,
             PaletteCommand {
-                id: "faq",
+                id: "faq".into(),
                 title: t(locale, Key::Faq).into(),
                 hint: t(locale, Key::FaqSubtitle).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -593,7 +646,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ExportEncrypted,
             PaletteCommand {
-                id: "export_encrypted",
+                id: "export_encrypted".into(),
                 title: t(locale, Key::EncryptCapsuleCmd).into(),
                 hint: t(locale, Key::EncryptHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -607,7 +660,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ImportEncrypted,
             PaletteCommand {
-                id: "import_encrypted",
+                id: "import_encrypted".into(),
                 title: t(locale, Key::DecryptEmlCmd).into(),
                 hint: t(locale, Key::EncryptHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -621,7 +674,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ToggleZenMode,
             PaletteCommand {
-                id: "zen_mode",
+                id: "zen_mode".into(),
                 title: t(locale, Key::CommandZenMode).into(),
                 hint: "F11 / Esc".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -632,7 +685,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ToggleSidebar,
             PaletteCommand {
-                id: "toggle_sidebar",
+                id: "toggle_sidebar".into(),
                 title: t(locale, Key::CommandToggleSidebar).into(),
                 hint: "Ctrl \\".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -643,7 +696,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ZoomIn,
             PaletteCommand {
-                id: "zoom_in",
+                id: "zoom_in".into(),
                 title: t(locale, Key::CommandZoomIn).into(),
                 hint: "+10%".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -654,7 +707,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ZoomOut,
             PaletteCommand {
-                id: "zoom_out",
+                id: "zoom_out".into(),
                 title: t(locale, Key::CommandZoomOut).into(),
                 hint: "-10%".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -665,7 +718,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ResetZoom,
             PaletteCommand {
-                id: "reset_zoom",
+                id: "reset_zoom".into(),
                 title: t(locale, Key::CommandResetZoom).into(),
                 hint: "110%".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -676,7 +729,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ToggleWideCanvas,
             PaletteCommand {
-                id: "wide_canvas",
+                id: "wide_canvas".into(),
                 title: t(locale, Key::CommandWideCanvas).into(),
                 hint: "Wide / Standard".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -687,7 +740,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::IconNova,
             PaletteCommand {
-                id: "icon_nova",
+                id: "icon_nova".into(),
                 title: t(locale, Key::CommandIconNova).into(),
                 hint: "Nova".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -698,7 +751,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::IconDocument,
             PaletteCommand {
-                id: "icon_document",
+                id: "icon_document".into(),
                 title: t(locale, Key::CommandIconDocument).into(),
                 hint: "Document".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -712,7 +765,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::IconCapsule,
             PaletteCommand {
-                id: "icon_capsule",
+                id: "icon_capsule".into(),
                 title: t(locale, Key::CommandIconCapsule).into(),
                 hint: "Capsule".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -726,7 +779,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::IconCustom,
             PaletteCommand {
-                id: "icon_custom",
+                id: "icon_custom".into(),
                 title: t(locale, Key::CommandIconCustom).into(),
                 hint: "PNG".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -740,7 +793,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::IndexProject,
             PaletteCommand {
-                id: "index_project",
+                id: "index_project".into(),
                 title: t(locale, Key::IndexProject).into(),
                 hint: if locale == Locale::Ru {
                     "Парсинг кодовой базы и создание капсул проекта".into()
@@ -758,7 +811,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::VerifyVault,
             PaletteCommand {
-                id: "verify_vault",
+                id: "verify_vault".into(),
                 title: t(locale, Key::CommandVerifyVault).into(),
                 hint: t(locale, Key::CommandVerifyHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -781,7 +834,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CopyPageMarkdown,
             PaletteCommand {
-                id: "copy_markdown",
+                id: "copy_markdown".into(),
                 title: t(locale, Key::CommandCopyMarkdown).into(),
                 hint: "Markdown".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -795,7 +848,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CopyPageBody,
             PaletteCommand {
-                id: "copy_body",
+                id: "copy_body".into(),
                 title: t(locale, Key::CommandCopyBody).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -809,7 +862,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ToggleWrapBody,
             PaletteCommand {
-                id: "wrap_body",
+                id: "wrap_body".into(),
                 title: t(locale, Key::CommandWrapBody).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -823,7 +876,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewMeetingNote,
             PaletteCommand {
-                id: "tpl_meeting",
+                id: "tpl_meeting".into(),
                 title: t(locale, Key::TemplateMeeting).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -837,7 +890,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewTodoList,
             PaletteCommand {
-                id: "tpl_todo",
+                id: "tpl_todo".into(),
                 title: t(locale, Key::TemplateTodo).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -851,7 +904,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewJournalPage,
             PaletteCommand {
-                id: "tpl_journal",
+                id: "tpl_journal".into(),
                 title: t(locale, Key::TemplateJournal).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -865,7 +918,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewHobonichiDay,
             PaletteCommand {
-                id: "tpl_hobonichi_day",
+                id: "tpl_hobonichi_day".into(),
                 title: t(locale, Key::TemplateHobonichiDay).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -876,7 +929,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewHobonichiWeek,
             PaletteCommand {
-                id: "tpl_hobonichi_week",
+                id: "tpl_hobonichi_week".into(),
                 title: t(locale, Key::TemplateHobonichiWeek).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -887,7 +940,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewHobonichiMonth,
             PaletteCommand {
-                id: "tpl_hobonichi_month",
+                id: "tpl_hobonichi_month".into(),
                 title: t(locale, Key::TemplateHobonichiMonth).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -898,7 +951,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::NewHobonichiYear,
             PaletteCommand {
-                id: "tpl_hobonichi_year",
+                id: "tpl_hobonichi_year".into(),
                 title: t(locale, Key::TemplateHobonichiYear).into(),
                 hint: t(locale, Key::CommandNewPageHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -910,7 +963,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::OpenToday,
             PaletteCommand {
-                id: "open_today",
+                id: "open_today".into(),
                 title: t(locale, Key::CmdOpenToday).into(),
                 hint: t(locale, Key::CmdDayHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -921,7 +974,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::OpenYesterday,
             PaletteCommand {
-                id: "open_yesterday",
+                id: "open_yesterday".into(),
                 title: t(locale, Key::CmdOpenYesterday).into(),
                 hint: t(locale, Key::CmdDayHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -932,7 +985,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::OpenTomorrow,
             PaletteCommand {
-                id: "open_tomorrow",
+                id: "open_tomorrow".into(),
                 title: t(locale, Key::CmdOpenTomorrow).into(),
                 hint: t(locale, Key::CmdDayHint).into(),
                 group: t(locale, Key::PalettePages).into(),
@@ -940,26 +993,26 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 shortcut: None,
             },
         ),
-        (Command::Inbox, PaletteCommand { id: "inbox", title: t(locale, Key::CmdInbox).into(), hint: t(locale, Key::InboxHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["inbox","capture","quick","note"], &["инбокс","быстрая","запись","захват"]), shortcut: Some("Ctrl+Shift+I".into()) }),
-        (Command::OnThisDay, PaletteCommand { id: "on_this_day", title: t(locale, Key::CmdOnThisDay).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["memory","past","years","diary"], &["память","прошлые","годы","дневник"]), shortcut: None }),
-        (Command::NewEveningReview, PaletteCommand { id: "tpl_evening", title: t(locale, Key::TemplateEvening).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["evening","review","diary"], &["вечерний","обзор","дневник"]), shortcut: None }),
-        (Command::NewFutureLetter, PaletteCommand { id: "tpl_future_letter", title: t(locale, Key::TemplateFutureLetter).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["future","letter","year"], &["письмо","себе","год"]), shortcut: None }),
-        (Command::CheckFutureLetters, PaletteCommand { id: "future_letters", title: t(locale, Key::CmdFutureLetters).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["future","letter","due"], &["письма","наступило"]), shortcut: None }),
-        (Command::NewPersonPage, PaletteCommand { id: "tpl_person", title: t(locale, Key::TemplatePerson).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["person","birthday","dates"], &["человек","день","рождения","даты"]), shortcut: None }),
-        (Command::MoodMonth, PaletteCommand { id: "mood_month", title: t(locale, Key::CmdMoodMonth).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["mood","month","strip"], &["настроение","месяц","полоска"]), shortcut: None }),
-        (Command::SaveSearch, PaletteCommand { id: "save_search", title: t(locale, Key::CmdSaveSearch).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["save","search"], &["сохранить","поиск"]), shortcut: None }),
-        (Command::CycleSavedSearch, PaletteCommand { id: "saved_searches", title: t(locale, Key::CmdCycleSearch).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["saved","search"], &["сохранённые","поиски"]), shortcut: None }),
-        (Command::ToggleLargeFont, PaletteCommand { id: "large_font", title: t(locale, Key::CmdLargeFont).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["large","font","accessibility"], &["крупный","шрифт"]), shortcut: None }),
-        (Command::ReadingMode, PaletteCommand { id: "reading_mode", title: t(locale, Key::CmdReading).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["reading","zen","large"], &["чтение","крупный"]), shortcut: Some("Ctrl+Shift+R".into()) }),
-        (Command::ExportWeekEml, PaletteCommand { id: "export_week", title: t(locale, Key::CmdExportWeek).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["export","week","email","eml"], &["экспорт","неделя","письмо"]), shortcut: None }),
-        (Command::OcrImageFile, PaletteCommand { id: "ocr_image", title: t(locale, Key::CmdOcrImage).into(), hint: t(locale, Key::CmdOcrHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["ocr","image","screenshot","scan","recognize","text"], &["ocr","картинка","скриншот","скан","распознать","текст"]), shortcut: Some("Ctrl+Shift+O".into()) }),
-        (Command::VoiceNoteToday, PaletteCommand { id: "voice_note_today", title: t(locale, Key::CmdVoiceNote).into(), hint: t(locale, Key::CmdVoiceHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["voice","record","mic","audio","dictate","whisper"], &["голос","запись","микрофон","аудио","диктовка"]), shortcut: Some("Ctrl+Shift+V".into()) }),
-        (Command::LockPage, PaletteCommand { id: "lock_page", title: t(locale, Key::CmdLockPage).into(), hint: t(locale, Key::CmdLockHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["lock","encrypt","password","pgp","secret","private"], &["запереть","шифрование","пароль","секрет","приватно"]), shortcut: None }),
-        (Command::UnlockPage, PaletteCommand { id: "unlock_page", title: t(locale, Key::CmdUnlockPage).into(), hint: t(locale, Key::EncryptHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["unlock","decrypt","password","pgp","asc"], &["отпереть","расшифровать","пароль"]), shortcut: None }),
+        (Command::Inbox, PaletteCommand { id: "inbox".into(), title: t(locale, Key::CmdInbox).into(), hint: t(locale, Key::InboxHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["inbox","capture","quick","note"], &["инбокс","быстрая","запись","захват"]), shortcut: Some("Ctrl+Shift+I".into()) }),
+        (Command::OnThisDay, PaletteCommand { id: "on_this_day".into(), title: t(locale, Key::CmdOnThisDay).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["memory","past","years","diary"], &["память","прошлые","годы","дневник"]), shortcut: None }),
+        (Command::NewEveningReview, PaletteCommand { id: "tpl_evening".into(), title: t(locale, Key::TemplateEvening).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["evening","review","diary"], &["вечерний","обзор","дневник"]), shortcut: None }),
+        (Command::NewFutureLetter, PaletteCommand { id: "tpl_future_letter".into(), title: t(locale, Key::TemplateFutureLetter).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["future","letter","year"], &["письмо","себе","год"]), shortcut: None }),
+        (Command::CheckFutureLetters, PaletteCommand { id: "future_letters".into(), title: t(locale, Key::CmdFutureLetters).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["future","letter","due"], &["письма","наступило"]), shortcut: None }),
+        (Command::NewPersonPage, PaletteCommand { id: "tpl_person".into(), title: t(locale, Key::TemplatePerson).into(), hint: t(locale, Key::CommandNewPageHint).into(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["person","birthday","dates"], &["человек","день","рождения","даты"]), shortcut: None }),
+        (Command::MoodMonth, PaletteCommand { id: "mood_month".into(), title: t(locale, Key::CmdMoodMonth).into(), hint: String::new(), group: t(locale, Key::PalettePages).into(), keywords: kw(&["mood","month","strip"], &["настроение","месяц","полоска"]), shortcut: None }),
+        (Command::SaveSearch, PaletteCommand { id: "save_search".into(), title: t(locale, Key::CmdSaveSearch).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["save","search"], &["сохранить","поиск"]), shortcut: None }),
+        (Command::CycleSavedSearch, PaletteCommand { id: "saved_searches".into(), title: t(locale, Key::CmdCycleSearch).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["saved","search"], &["сохранённые","поиски"]), shortcut: None }),
+        (Command::ToggleLargeFont, PaletteCommand { id: "large_font".into(), title: t(locale, Key::CmdLargeFont).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["large","font","accessibility"], &["крупный","шрифт"]), shortcut: None }),
+        (Command::ReadingMode, PaletteCommand { id: "reading_mode".into(), title: t(locale, Key::CmdReading).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["reading","zen","large"], &["чтение","крупный"]), shortcut: Some("Ctrl+Shift+R".into()) }),
+        (Command::ExportWeekEml, PaletteCommand { id: "export_week".into(), title: t(locale, Key::CmdExportWeek).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["export","week","email","eml"], &["экспорт","неделя","письмо"]), shortcut: None }),
+        (Command::OcrImageFile, PaletteCommand { id: "ocr_image".into(), title: t(locale, Key::CmdOcrImage).into(), hint: t(locale, Key::CmdOcrHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["ocr","image","screenshot","scan","recognize","text"], &["ocr","картинка","скриншот","скан","распознать","текст"]), shortcut: Some("Ctrl+Shift+O".into()) }),
+        (Command::VoiceNoteToday, PaletteCommand { id: "voice_note_today".into(), title: t(locale, Key::CmdVoiceNote).into(), hint: t(locale, Key::CmdVoiceHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["voice","record","mic","audio","dictate","whisper"], &["голос","запись","микрофон","аудио","диктовка"]), shortcut: Some("Ctrl+Shift+V".into()) }),
+        (Command::LockPage, PaletteCommand { id: "lock_page".into(), title: t(locale, Key::CmdLockPage).into(), hint: t(locale, Key::CmdLockHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["lock","encrypt","password","pgp","secret","private"], &["запереть","шифрование","пароль","секрет","приватно"]), shortcut: None }),
+        (Command::UnlockPage, PaletteCommand { id: "unlock_page".into(), title: t(locale, Key::CmdUnlockPage).into(), hint: t(locale, Key::EncryptHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["unlock","decrypt","password","pgp","asc"], &["отпереть","расшифровать","пароль"]), shortcut: None }),
         (
             Command::SavePlanningView,
             PaletteCommand {
-                id: "save_planning_view",
+                id: "save_planning_view".into(),
                 title: t(locale, Key::CommandSavePlanningView).into(),
                 hint: t(locale, Key::CommandSavePlanningViewHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -973,7 +1026,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CopyVaultPath,
             PaletteCommand {
-                id: "copy_vault_path",
+                id: "copy_vault_path".into(),
                 title: t(locale, Key::CommandCopyVaultPath).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -987,7 +1040,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::RevealVaultFolder,
             PaletteCommand {
-                id: "reveal_vault",
+                id: "reveal_vault".into(),
                 title: t(locale, Key::CommandRevealVault).into(),
                 hint: "Finder / Explorer / Files".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -1001,7 +1054,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::TogglePin,
             PaletteCommand {
-                id: "toggle_pin",
+                id: "toggle_pin".into(),
                 title: t(locale, Key::CommandTogglePin).into(),
                 hint: String::new(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -1015,7 +1068,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::ShowShortcuts,
             PaletteCommand {
-                id: "shortcuts",
+                id: "shortcuts".into(),
                 title: t(locale, Key::CommandShowShortcuts).into(),
                 hint: "Shift + /".into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -1029,7 +1082,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SortPages(crate::ui_state::PageSort::Manual),
             PaletteCommand {
-                id: "sort_manual",
+                id: "sort_manual".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::PageSort),
@@ -1044,7 +1097,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SortPages(crate::ui_state::PageSort::TitleAsc),
             PaletteCommand {
-                id: "sort_title_asc",
+                id: "sort_title_asc".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::PageSort),
@@ -1062,7 +1115,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SortPages(crate::ui_state::PageSort::TitleDesc),
             PaletteCommand {
-                id: "sort_title_desc",
+                id: "sort_title_desc".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::PageSort),
@@ -1078,9 +1131,93 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
             },
         ),
         (
+            Command::MovePageToVault,
+            PaletteCommand {
+                id: "move_page_to_vault".into(),
+                title: t(locale, Key::CommandMovePageToVault).into(),
+                hint: t(locale, Key::CommandMovePageToVaultHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["move", "vault", "page", "subtree", "transfer"],
+                    &["переместить", "хранилище", "страница", "поддерево"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::CopyPageToVault,
+            PaletteCommand {
+                id: "copy_page_to_vault".into(),
+                title: t(locale, Key::CommandCopyPageToVault).into(),
+                hint: t(locale, Key::CommandCopyPageToVaultHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["copy", "vault", "page", "subtree", "transfer"],
+                    &["копировать", "хранилище", "страница", "поддерево"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::ExportPageBundle,
+            PaletteCommand {
+                id: "export_page_bundle".into(),
+                title: t(locale, Key::CommandExportPageBundle).into(),
+                hint: t(locale, Key::CommandExportPageBundleHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["export", "bundle", "zip", "page", "subtree"],
+                    &["экспорт", "набор", "архив", "zip", "страница"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::ImportPageBundle,
+            PaletteCommand {
+                id: "import_page_bundle".into(),
+                title: t(locale, Key::CommandImportPageBundle).into(),
+                hint: t(locale, Key::CommandImportPageBundleHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["import", "bundle", "zip", "page", "subtree"],
+                    &["импорт", "набор", "архив", "zip", "страница"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::SaveAsTemplate,
+            PaletteCommand {
+                id: "save_as_template".into(),
+                title: t(locale, Key::CommandSaveAsTemplate).into(),
+                hint: t(locale, Key::CommandSaveAsTemplateHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["template", "save", "page", "reuse"],
+                    &["шаблон", "сохранить", "страница"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::CommitVault,
+            PaletteCommand {
+                id: "commit_vault".into(),
+                title: t(locale, Key::CommandCommitVault).into(),
+                hint: t(locale, Key::CommandCommitVaultHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["git", "commit", "vault", "history", "snapshot"],
+                    &["git", "коммит", "хранилище", "история"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
             Command::SortPages(crate::ui_state::PageSort::Newest),
             PaletteCommand {
-                id: "sort_newest",
+                id: "sort_newest".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::PageSort),
@@ -1098,7 +1235,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SortPages(crate::ui_state::PageSort::Oldest),
             PaletteCommand {
-                id: "sort_oldest",
+                id: "sort_oldest".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::PageSort),
@@ -1113,7 +1250,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::OpenImapSync,
             PaletteCommand {
-                id: "open_imap_sync",
+                id: "open_imap_sync".into(),
                 title: t(locale, Key::ImapSyncTitle).into(),
                 hint: t(locale, Key::ImapSyncDesc).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -1127,7 +1264,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CoThink,
             PaletteCommand {
-                id: "cothink",
+                id: "cothink".into(),
                 title: t(locale, Key::CoThinkTitle).into(),
                 hint: t(locale, Key::CoThinkSubtitle).into(),
                 group: t(locale, Key::PaletteActions).into(),
@@ -1141,7 +1278,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CoThinkMode(crate::cothinker::CoThinkMode::Critique),
             PaletteCommand {
-                id: "cothink_critique",
+                id: "cothink_critique".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::CoThinkTitle),
@@ -1156,7 +1293,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CoThinkMode(crate::cothinker::CoThinkMode::Synthesis),
             PaletteCommand {
-                id: "cothink_synthesis",
+                id: "cothink_synthesis".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::CoThinkTitle),
@@ -1171,7 +1308,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CoThinkMode(crate::cothinker::CoThinkMode::CounterArg),
             PaletteCommand {
-                id: "cothink_counterarg",
+                id: "cothink_counterarg".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::CoThinkTitle),
@@ -1189,7 +1326,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::CoThinkMode(crate::cothinker::CoThinkMode::DataInsight),
             PaletteCommand {
-                id: "cothink_data",
+                id: "cothink_data".into(),
                 title: format!(
                     "{}: {}",
                     t(locale, Key::CoThinkTitle),
@@ -1204,7 +1341,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Page),
             PaletteCommand {
-                id: "view_page",
+                id: "view_page".into(),
                 title: View::Page.title(locale).into(),
                 hint: t(locale, Key::NavPage).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1215,7 +1352,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Planning),
             PaletteCommand {
-                id: "view_planning",
+                id: "view_planning".into(),
                 title: View::Planning.title(locale).into(),
                 hint: t(locale, Key::PlanningTitle).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1226,7 +1363,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Graph),
             PaletteCommand {
-                id: "view_graph",
+                id: "view_graph".into(),
                 title: View::Graph.title(locale).into(),
                 hint: t(locale, Key::GraphTitle).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1237,7 +1374,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Threads),
             PaletteCommand {
-                id: "view_threads",
+                id: "view_threads".into(),
                 title: View::Threads.title(locale).into(),
                 hint: t(locale, Key::ThreadsTitle).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1248,7 +1385,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Mime),
             PaletteCommand {
-                id: "view_mime",
+                id: "view_mime".into(),
                 title: View::Mime.title(locale).into(),
                 hint: t(locale, Key::MimeTitle).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1259,7 +1396,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Mail),
             PaletteCommand {
-                id: "view_mail",
+                id: "view_mail".into(),
                 title: View::Mail.title(locale).into(),
                 hint: t(locale, Key::ExternalPreview).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1270,7 +1407,7 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (
             Command::SetView(View::Project),
             PaletteCommand {
-                id: "view_project",
+                id: "view_project".into(),
                 title: View::Project.title(locale).into(),
                 hint: t(locale, Key::ProjectTitle).into(),
                 group: t(locale, Key::PaletteNavigation).into(),
@@ -1297,6 +1434,7 @@ pub fn draw(
     locale: Locale,
     state: &mut PaletteState,
     recent_keys: &[String],
+    templates: &[crate::templates::Template],
 ) -> Option<Command> {
     if !state.open {
         return None;
@@ -1381,7 +1519,7 @@ pub fn draw(
                     });
 
                     // Rank commands and pages.
-                    let all_commands = commands(locale);
+                    let all_commands = commands_with_templates(locale, templates);
                     let command_list: Vec<PaletteCommand> =
                         all_commands.iter().map(|(_, c)| c.clone()).collect();
                     let ranked = search::rank_commands(&state.query, &command_list);
