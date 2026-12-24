@@ -37,12 +37,71 @@ const VIRTUAL_TABLE_MAX_HEIGHT: f32 = 420.0;
 /// plus the vertical item spacing (see `VIRTUAL_ROW_GAP`).
 const VIRTUAL_ROW_CONTENT_HEIGHT: f32 = 22.0;
 const VIRTUAL_ROW_GAP: f32 = 2.0;
+/// Horizontal allowance taken from the grid's available width for padding /
+/// scrollbar before splitting the rest among columns.
+const GRID_ROW_PADDING: f32 = 24.0;
+/// Below this column count columns use the roomy 6 px gap; imported Excel
+/// sheets (typically 8-30 columns) switch to the tighter 4 px gap so more
+/// columns fit on the page.
+const GRID_TIGHT_GAP_COLUMNS: usize = 10;
+const GRID_WIDE_CELL_GAP: f32 = 6.0;
+const GRID_TIGHT_CELL_GAP: f32 = 4.0;
+/// Smallest cell width. 40 px fits 20 columns on a 960 px page
+/// (gap 4: (936 - 76) / 20 = 43 px) without forcing horizontal scroll; the
+/// `ScrollArea::horizontal` wrapper still handles tables wider than that
+/// (e.g. 30+ columns).
+pub(crate) const GRID_MIN_CELL_WIDTH: f32 = 40.0;
+
+/// Column gap for `columns` cells; matches the horizontal layout spacing used
+/// while drawing rows so the computed total width equals the laid-out width.
+pub(crate) fn grid_column_gap(columns: usize) -> f32 {
+    if columns >= GRID_TIGHT_GAP_COLUMNS {
+        GRID_TIGHT_CELL_GAP
+    } else {
+        GRID_WIDE_CELL_GAP
+    }
+}
+
+/// Adaptive cell width: split the available page width (minus row padding and
+/// inter-column gaps) evenly across all columns, clamped to
+/// `GRID_MIN_CELL_WIDTH`. Never depends on a fixed 70 px floor, so imported
+/// tables with 10-20 columns shrink to fit instead of overflowing.
+pub(crate) fn grid_cell_width(available: f32, columns: usize) -> f32 {
+    let columns = columns.max(1);
+    let gap = grid_column_gap(columns);
+    let available_for_cells = (available - GRID_ROW_PADDING).max(0.0);
+    let width = (available_for_cells - gap * columns.saturating_sub(1) as f32) / columns as f32;
+    width.max(GRID_MIN_CELL_WIDTH)
+}
+
+/// Full laid-out table width: `columns` cells plus the gaps between them.
+/// Used by the draw path for the underline and the min-width declaration so
+/// header and body rows share exactly the same geometry.
+pub(crate) fn grid_total_width(available: f32, columns: usize) -> f32 {
+    let columns = columns.max(1);
+    grid_cell_width(available, columns) * columns as f32
+        + grid_column_gap(columns) * columns.saturating_sub(1) as f32
+}
 
 #[cfg(test)]
 thread_local! {
     static RENDERED_ROWS: std::cell::Cell<usize> = std::cell::Cell::new(0);
     static RENDERED_MIN_ROW: std::cell::Cell<usize> = std::cell::Cell::new(usize::MAX);
     static RENDERED_MAX_ROW: std::cell::Cell<usize> = std::cell::Cell::new(0);
+    static RENDERED_CELL_WIDTHS: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Test-only probe: records the actual width of every rendered cell so tests
+/// can verify header/body cells share the adaptive width.
+fn note_rendered_cell_width(width: f32) {
+    #[cfg(test)]
+    {
+        RENDERED_CELL_WIDTHS.with(|cell| cell.borrow_mut().push(width));
+    }
+    #[cfg(not(test))]
+    {
+        let _ = width;
+    }
 }
 
 /// Test-only probe: counts every table row the renderer actually builds this
@@ -554,7 +613,11 @@ pub fn draw_grid_block(
                     .rows,
             };
             let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
-            let cell_width = ((ui.available_width() - 24.0) / columns as f32 - 8.0).max(70.0);
+            // Computed outside the horizontal scroll area so `available_width`
+            // is the page width, not the (possibly widened) content width.
+            let available_width = ui.available_width();
+            let cell_width = grid_cell_width(available_width, columns);
+            let column_gap = grid_column_gap(columns);
             let mut table_changed = false;
             let mut pending_edits: Vec<(usize, usize, String)> = Vec::new();
             let block_id = block
@@ -569,8 +632,8 @@ pub fn draw_grid_block(
             // it doubles as the immutable formula snapshot.
             let use_cached_formulas = owned_table.is_none();
 
-            let total_width =
-                cell_width * columns as f32 + 6.0 * columns.saturating_sub(1) as f32;
+            // Must match `grid_column_gap`: total width = cells + gaps.
+            let total_width = grid_total_width(available_width, columns);
             // One row's cells, independent of row index source: virtualized
             // `show_rows` ranges pass real table indices, so edits/formulas
             // keep addressing `rows[row_index]` (and `pending_edits` rows are
@@ -579,7 +642,7 @@ pub fn draw_grid_block(
                 note_rendered_row(row_index);
                 let mut scratch = String::new();
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = column_gap;
                     for column in 0..columns {
                         let raw = row.get(column).map(String::as_str).unwrap_or("");
                         let is_formula_cell =
@@ -618,6 +681,7 @@ pub fn draw_grid_block(
                                     .fill(theme::wash())
                                     .corner_radius(theme::RADIUS),
                             );
+                            note_rendered_cell_width(response.rect.width());
                             let response = if failed {
                                 response.on_hover_text(t(locale, Key::FormulaHint))
                             } else {
@@ -654,6 +718,7 @@ pub fn draw_grid_block(
                                 .margin(Margin::symmetric(4, 2))
                                 .desired_width(cell_width),
                         );
+                        note_rendered_cell_width(response.rect.width());
                         if editing {
                             let mut edit = editing_cell().expect("checked above");
                             if edit.just_entered {
@@ -729,7 +794,7 @@ pub fn draw_grid_block(
                             let line_y = ui.cursor().min.y;
                             let line_x = ui.cursor().min.x;
                             ui.painter().hline(
-                                egui::Rangef::new(line_x, line_x + cell_width * columns as f32),
+                                egui::Rangef::new(line_x, line_x + total_width),
                                 line_y,
                                 Stroke::new(1.0, theme::fade(theme::line(), 0.55)),
                             );
@@ -1193,6 +1258,111 @@ mod tests {
             Some(&Some("3".to_string())),
             "formula in the last row resolves even though it is not drawn"
         );
+    }
+
+    /// Adaptive width: 5- and 12-column tables fit 600/804/960 px pages,
+    /// 20 columns fit a 960 px page with the 40 px floor, and 30 columns keep
+    /// their 40 px minimum and stay horizontally scrollable.
+    #[test]
+    fn grid_cell_width_adapts_to_page_width() {
+        for &available in &[600.0_f32, 804.0, 960.0] {
+            // A single column stretches to the full content width (no gap).
+            let single = grid_cell_width(available, 1);
+            assert!(
+                (single - (available - 24.0)).abs() < 0.01,
+                "1 col at {available}: got {single}"
+            );
+            assert!((grid_total_width(available, 1) - (available - 24.0)).abs() < 0.01);
+            // Wider tables get narrower cells.
+            assert!(single > grid_cell_width(available, 5));
+            assert!(grid_cell_width(available, 5) > grid_cell_width(available, 12));
+
+            for &(columns, fits) in &[
+                (1usize, true),
+                (5, true),
+                (12, true),
+                (20, available >= 960.0),
+                (30, false),
+            ] {
+                let width = grid_cell_width(available, columns);
+                let total = grid_total_width(available, columns);
+                assert!(
+                    width >= GRID_MIN_CELL_WIDTH,
+                    "{columns} cols at {available}: width {width} below floor"
+                );
+                if fits {
+                    assert!(
+                        total <= available + 0.01,
+                        "{columns} cols at {available}: total {total} must fit"
+                    );
+                } else {
+                    assert!(
+                        total > available,
+                        "{columns} cols at {available}: total {total} should scroll"
+                    );
+                }
+            }
+
+            // 30 columns hit the 40 px floor: 40*30 + 4*29 = 1316 px.
+            assert_eq!(grid_cell_width(available, 30), GRID_MIN_CELL_WIDTH);
+            let total30 = grid_total_width(available, 30);
+            assert!((total30 - (40.0 * 30.0 + 4.0 * 29.0)).abs() < 0.01);
+            assert!(total30 > available, "30 columns remain horizontally scrollable");
+        }
+
+        // 20 columns on a 960 px page: (936 - 76) / 20 = 43 px, fits.
+        assert!((grid_cell_width(960.0, 20) - 43.0).abs() < 0.01);
+        assert!((grid_total_width(960.0, 20) - 936.0).abs() < 0.01);
+        // 12 columns use the tight 4 px gap, 5 columns the roomy 6 px gap.
+        assert_eq!(grid_column_gap(5), 6.0);
+        assert_eq!(grid_column_gap(9), 6.0);
+        assert_eq!(grid_column_gap(10), 4.0);
+        assert_eq!(grid_column_gap(12), 4.0);
+        // Zero/one column never divides by zero and behaves as one column.
+        assert_eq!(grid_cell_width(600.0, 0), grid_cell_width(600.0, 1));
+        // Degenerate width still clamps to the floor.
+        assert_eq!(grid_cell_width(0.0, 5), GRID_MIN_CELL_WIDTH);
+    }
+
+    /// Header, body and formula cells all render at the same adaptive width
+    /// (the draw path uses one `cell_width`/gap pair for every row).
+    #[test]
+    fn grid_header_and_body_cells_share_adaptive_width() {
+        let header: Vec<String> = (0..12).map(|i| format!("H{i}")).collect();
+        let body: Vec<String> = (0..12).map(|i| format!("v{i}")).collect();
+        let mut formula = vec![String::new(); 12];
+        formula[0] = "=1+2".to_string();
+        let mut block = grid_block(json!({
+            "rows": [header, body.clone(), body, formula],
+            "sheet": "Wide"
+        }));
+        block["id"] = json!("grid-adaptive-width-headless");
+        let mut attachments: Vec<Attachment> = Vec::new();
+
+        reset_rendered_cell_widths();
+        assert!(!draw_headless(&mut block, &mut attachments));
+        let widths = rendered_cell_widths();
+        assert_eq!(widths.len(), 4 * 12, "all header/body/formula cells drawn");
+        assert!(widths.iter().all(|width| *width > 0.0));
+        let first = widths[0];
+        for width in &widths {
+            assert!(
+                (width - first).abs() < 0.01,
+                "header/body cell widths must match: {first} vs {width}"
+            );
+        }
+        assert!(
+            first >= GRID_MIN_CELL_WIDTH,
+            "adaptive width respects the 40 px floor (got {first})"
+        );
+    }
+
+    fn reset_rendered_cell_widths() {
+        RENDERED_CELL_WIDTHS.with(|cell| cell.borrow_mut().clear());
+    }
+
+    fn rendered_cell_widths() -> Vec<f32> {
+        RENDERED_CELL_WIDTHS.with(|cell| cell.borrow().clone())
     }
 
     /// Below the virtualization threshold every row is drawn exactly as before.
