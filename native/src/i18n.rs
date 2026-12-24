@@ -696,6 +696,7 @@ strings! {
     AddTaskShort => ("Задача", "Task"),
     TaskStatus => ("Статус задачи", "Task status"),
     DeleteTask => ("Удалить задачу", "Delete task"),
+    AddSubtask => ("Добавить подзадачу", "Add subtask"),
     BlockPreserved => ("Сохранён", "Preserved"),
     BlockPreservedHint => ("Этот тип блока не редактируется в нативном редакторе: он сохраняется в .eml как есть (raw). Исходник .eml можно править вручную; веб-версии нет.", "This block type is not editable in the native editor yet: it is kept in the .eml as-is (raw). The .eml source can be edited by hand; there is no web version."),
     CodeOutput => ("Вывод", "Output"),

@@ -37,6 +37,10 @@ pub struct TodoItem {
     pub repeat: Option<String>,
     /// Reminder snoozed until this day (inclusive suppression before it).
     pub snooze_until: Option<String>,
+    /// Parent task id inside the same todo block; `None` for top-level tasks.
+    pub parent: Option<String>,
+    /// Provenance marker for tasks created by importers/agents; free-form.
+    pub source: Option<String>,
 }
 
 impl TodoItem {
@@ -55,6 +59,16 @@ impl TodoItem {
 
     pub fn is_done(&self) -> bool {
         self.status() == "done"
+    }
+
+    /// Parent id when this item is nested under another task in its block.
+    pub fn parent_id(&self) -> Option<&str> {
+        self.parent.as_deref().filter(|parent| !parent.is_empty())
+    }
+
+    /// True when the item is a subtask (has a non-empty parent id).
+    pub fn is_subtask(&self) -> bool {
+        self.parent_id().is_some()
     }
 
     pub fn priority(&self) -> &str {
@@ -158,6 +172,12 @@ impl TodoItem {
         if let Some(until) = &self.snooze_until {
             value["snoozeUntil"] = json!(until);
         }
+        if let Some(parent) = self.parent_id() {
+            value["parent"] = json!(parent);
+        }
+        if let Some(source) = self.source.as_deref().filter(|s| !s.is_empty()) {
+            value["source"] = json!(source);
+        }
         value
     }
 
@@ -212,6 +232,16 @@ impl TodoItem {
                 .map(str::to_string),
             snooze_until: value.get("snoozeUntil").and_then(Value::as_str)
                 .filter(|v| is_date_key(v)).map(str::to_string),
+            parent: value
+                .get("parent")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+            source: value
+                .get("source")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
         })
     }
 }
@@ -1189,6 +1219,9 @@ pub fn patch_item(block: &mut Value, item_id: &str, patch: &TodoItem) -> bool {
             if let (Some(existing), Some(patch_map)) =
                 (item.as_object_mut(), patch_json.as_object())
             {
+                // `parent`/`source` are intentionally absent from this list:
+                // a patch built without them must not strip nesting or
+                // provenance from the stored item.
                 for key in [
                     "status",
                     "start",
@@ -1238,6 +1271,8 @@ mod tests {
                 remind_days_before: None,
                 repeat: None,
                 snooze_until: None,
+                parent: None,
+                source: None,
             },
         }
     }
@@ -1544,5 +1579,107 @@ mod tests {
         assert_eq!(item.reminder_day().as_deref(), Some("2026-12-24"));
         let mut once = TodoItem::from_json(&json!({"id":"b","text":"x","done":false})).unwrap();
         assert!(!once.complete_recurring("2026-12-17"));
+    }
+
+    #[test]
+    fn subtask_parent_and_source_round_trip_through_json() {
+        let mut item = task("child", "subtask", None, None);
+        assert!(!item.item.is_subtask());
+        assert_eq!(item.item.parent_id(), None);
+        let plain = item.item.to_json();
+        assert!(plain.get("parent").is_none());
+        assert!(plain.get("source").is_none());
+
+        item.item.parent = Some("parent".into());
+        item.item.source = Some("agent:planner".into());
+        assert!(item.item.is_subtask());
+        assert_eq!(item.item.parent_id(), Some("parent"));
+        let json = item.item.to_json();
+        assert_eq!(json["parent"], json!("parent"));
+        assert_eq!(json["source"], json!("agent:planner"));
+        let restored = TodoItem::from_json(&json).unwrap();
+        assert_eq!(restored, item.item);
+        assert_eq!(restored.parent.as_deref(), Some("parent"));
+        assert_eq!(restored.source.as_deref(), Some("agent:planner"));
+
+        // Empty strings mean "absent" in both directions.
+        let mut blank = item.item.clone();
+        blank.parent = Some(String::new());
+        blank.source = Some(String::new());
+        assert!(!blank.is_subtask());
+        let blank_json = blank.to_json();
+        assert!(blank_json.get("parent").is_none());
+        assert!(blank_json.get("source").is_none());
+        let from_blank = TodoItem::from_json(&json!({
+            "id": "c", "text": "x", "done": false, "parent": "", "source": ""
+        }))
+        .unwrap();
+        assert_eq!(from_blank.parent, None);
+        assert_eq!(from_blank.source, None);
+    }
+
+    #[test]
+    fn collection_preserves_subtask_parent_and_source() {
+        let blocks = vec![json!({
+            "id": "blk-1",
+            "type": "todo_list",
+            "data": {
+                "title": "План",
+                "items": [
+                    { "id": "a", "text": "parent", "done": false, "status": "todo" },
+                    { "id": "b", "text": "child", "done": false, "status": "todo", "parent": "a", "source": "planner" },
+                    { "id": "c", "text": "orphan", "done": false, "status": "todo", "parent": "missing" }
+                ]
+            }
+        })];
+        let tasks = tasks_in_capsule("msg-1", "Spec", &["#plan".to_string()], &blocks);
+        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks[0].item.parent, None);
+        assert_eq!(tasks[0].item.source, None);
+        assert!(!tasks[0].item.is_subtask());
+        assert_eq!(tasks[1].item.parent.as_deref(), Some("a"));
+        assert_eq!(tasks[1].item.source.as_deref(), Some("planner"));
+        assert!(tasks[1].item.is_subtask());
+        assert_eq!(tasks[2].item.parent.as_deref(), Some("missing"));
+
+        // Filtering keeps the fields on the surviving tasks.
+        let filters = TaskFilters {
+            text: "child".into(),
+            ..TaskFilters::default()
+        };
+        let hits = filter_tasks(&tasks, &filters, "2026-10-23");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.parent.as_deref(), Some("a"));
+        assert_eq!(hits[0].item.source.as_deref(), Some("planner"));
+    }
+
+    #[test]
+    fn patching_an_item_without_parent_keeps_nesting() {
+        let mut block = json!({
+            "id": "blk-1",
+            "type": "todo_list",
+            "data": {
+                "items": [{
+                    "id": "b", "text": "old", "done": false,
+                    "parent": "a", "source": "planner"
+                }]
+            }
+        });
+        let mut item = TodoItem::from_json(&block["data"]["items"][0]).unwrap();
+        item.text = "new".into();
+        item.parent = None;
+        item.source = None;
+        assert!(patch_item(&mut block, "b", &item));
+        assert_eq!(block["data"]["items"][0]["text"], "new");
+        assert_eq!(block["data"]["items"][0]["parent"], "a");
+        assert_eq!(block["data"]["items"][0]["source"], "planner");
+
+        // A patch that carries parent/source writes them through.
+        let mut moved = TodoItem::from_json(&block["data"]["items"][0]).unwrap();
+        moved.parent = Some("root".into());
+        moved.source = Some("agent".into());
+        assert!(patch_item(&mut block, "b", &moved));
+        assert_eq!(block["data"]["items"][0]["parent"], "root");
+        assert_eq!(block["data"]["items"][0]["source"], "agent");
     }
 }
