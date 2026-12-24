@@ -36,6 +36,37 @@ sha256sum -c --ignore-missing SHA256SUMS.txt   # должен совпасть �
 
 Всё это одной командой: `scripts/verify-release.sh v2.12.5 CapsuleCraft_2.12.5_amd64.AppImage`
 
+### Windows (PowerShell 5.1 / PowerShell 7)
+
+Тот же набор проверок на PowerShell — без bash и `sha256sum`:
+
+```powershell
+# 1) скачать суммы и подпись
+$TAG = "v2.12.5"
+$BASE = "https://github.com/kostyk348/CapsuleCraft/releases/download/$TAG"
+Invoke-WebRequest -UseBasicParsing -Uri "$BASE/SHA256SUMS.txt"        -OutFile SHA256SUMS.txt
+Invoke-WebRequest -UseBasicParsing -Uri "$BASE/SHA256SUMS.txt.bundle" -OutFile SHA256SUMS.txt.bundle
+
+# 2) проверить подпись (нужен cosign в PATH: https://docs.sigstore.dev/cosign/installation/)
+cosign verify-blob `
+  --bundle SHA256SUMS.txt.bundle `
+  --certificate-identity-regexp "https://github.com/kostyk348/CapsuleCraft/.github/workflows/release.yml@.*" `
+  --certificate-oidc-issuer "https://token.actions.githubusercontent.com" `
+  SHA256SUMS.txt
+
+# 3) проверить сам установщик (хеш сверить со строкой в SHA256SUMS.txt)
+(Get-FileHash -Algorithm SHA256 .\CapsuleCraft_2.12.5_x64-setup.exe).Hash.ToLower()
+```
+
+Всё одной командой: `.\scripts\verify-release.ps1 v2.12.5 CapsuleCraft_2.12.5_x64-setup.exe`
+
+Скрипт `scripts/verify-release.ps1` — PowerShell-близнец `verify-release.sh`: работает в Windows
+PowerShell 5.1 и PowerShell 7, сам скачивает `SHA256SUMS.txt` и `.bundle` во временный каталог,
+вызывает `cosign verify-blob` с той же identity/issuer и при указании артефакта сверяет его
+SHA-256 с `SHA256SUMS.txt`. Требует `cosign` в PATH (иначе завершается с понятной ошибкой).
+Если релиз содержит `SHA256SUMS.txt.asc` и в PATH есть `gpg`, проверяется и GPG-подпись;
+без `gpg` этот необязательный шаг пропускается с предупреждением.
+
 ## Установщики по платформам
 
 | Платформа | Артефакт | Что даёт |
