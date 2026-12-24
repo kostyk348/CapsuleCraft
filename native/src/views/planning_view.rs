@@ -3254,6 +3254,8 @@ mod tests {
             remind_days_before: None,
             repeat: None,
             snooze_until: None,
+            parent: None,
+            source: None,
         }
     }
 
