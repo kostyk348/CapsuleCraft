@@ -78,4 +78,9 @@ PR #20 (`feat(launcher): add PicoRunner web launch manifest`) — **не issue**
 4. `task/81-task-subtasks-core` — `native/src/planning.rs`, `native/src/blocks/todo.rs`, `native/src/i18n.rs`.
 5. read-only дизайн-мемо по #80 phase 2 (inline math / Mermaid / HTML / links).
 
-После слияния 7A: полный `cargo test`, обновить счётчики, затем волна 7B (N1-wire + T2-email) и проверка #79.
+**Итог 7A (2026-12-24):** все ветки влиты в `main`; `cargo test --manifest-path native/Cargo.toml` — **566 passed, 0 failed, 2 ignored** (lib и bin). #73 и #74 закрыты с комментариями и реальными прогонами; #79 закрыт (регрессия `confirming_block_delete_removes_the_block`). Открыты #80 и #81 до проводки 7B. Дизайн-мемо по фазе 2 #80 — `docs/ISSUES_80_DESIGN.md`.
+
+## Жалобы пользователя после волны 7A (2026-12-24)
+
+1. **Лаги в канвасе.** В `blocks/canvas.rs::draw_canvas_block` каждый кадр глубоко клонируется `Vec<Value>` элементов (`:529-534`), а в page-режиме `views/document_view.rs:378-396` дополнительно клонирует весь `page_canvas` (и ещё раз при изменении); для каждого элемента создаются `String`-клоны id; взаимодействия/отрисовка идут по всем элементам без culling; штрихи свободного пера перерисовываются целиком, `get_temp` клонирует растущий stroke каждый кадр. Задача `bug/canvas-lag` — убрать клоны (move/take), добавить culling и облегчить stroke-рендер, замерить/закрепить тестами.
+2. **Импортированная таблица/Excel не подстраивается под экран.** `blocks/grid.rs:556-557`: `cell_width = ((available_width - 24) / columns - 8).max(70.0)` — минимум 70 px на колонку. При 10+ колонках таблица шире страницы и уезжает в горизонтальный скролл. Задача `bug/grid-fit-width` — адаптивная ширина колонок (сжать под доступную ширину, разумный минимум/порог, для очень широких — горизонтальный скролл), тесты на 1/5/12/30 колонок.
