@@ -1,0 +1,1 @@
+Shopping list - not a capsule. The exporter must skip non-.eml files.

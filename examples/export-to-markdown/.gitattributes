@@ -1,0 +1,3 @@
+# CapsuleCraft writes .eml pages with CRLF line endings; keep the sample vault
+# fixtures CRLF on checkout so they stay byte-realistic.
+*.eml text eol=crlf
