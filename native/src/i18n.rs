@@ -1099,6 +1099,15 @@ strings! {
     CommandPasteAsBlocksHint => ("Превратить буфер обмена (Markdown, CSV/TSV, таблицы) в блоки открытой страницы", "Turn the clipboard (Markdown, CSV/TSV, tables) into blocks on the open page"),
     PastedBlocks => ("Вставлено блоков: {n}", "Pasted {n} blocks"),
     PasteBlocksNeedPage => ("Вставить как блоки можно только в открытую нативную страницу", "Paste as blocks needs an open native page"),
+
+    // ---- #81 create task from email -------------------------------------------
+    CommandCreateTaskFromMail => ("Создать задачу из письма", "Create task from email"),
+    CommandCreateTaskFromMailHint => ("Сделать страницу-задачу из открытого письма со сроком на сегодня", "Turn the open email into a task page due today"),
+    CreateTaskFromEmailButton => ("Создать задачу", "Create task"),
+    TaskFromEmailSubject => ("Задача: {subject}", "Task: {subject}"),
+    TaskFromEmailFallbackItem => ("Задача", "Task"),
+    TaskFromEmailCreated => ("Задача создана", "Task created"),
+    TaskFromEmailNeedMail => ("Откройте письмо или страницу, чтобы создать задачу", "Open an email or a page to create a task"),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {

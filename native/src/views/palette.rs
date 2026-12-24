@@ -77,6 +77,8 @@ pub enum Command {
     CopyPageBody,
     ToggleWrapBody,
     PasteAsBlocks,
+    /// #81: create a linked task page from the open email / page.
+    CreateTaskFromMail,
     NewMeetingNote,
     NewTodoList,
     NewJournalPage,
@@ -209,6 +211,7 @@ impl Command {
             Command::CopyPageBody => "copy_body",
             Command::ToggleWrapBody => "wrap_body",
             Command::PasteAsBlocks => "paste_as_blocks",
+            Command::CreateTaskFromMail => "create_task_from_mail",
             Command::NewMeetingNote => "tpl_meeting",
             Command::NewTodoList => "tpl_todo",
             Command::NewJournalPage => "tpl_journal",
@@ -885,6 +888,20 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 keywords: kw(
                     &["paste", "blocks", "markdown", "csv", "table", "clipboard"],
                     &["вставить", "блоки", "маркдаун", "таблица", "буфер"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::CreateTaskFromMail,
+            PaletteCommand {
+                id: "create_task_from_mail".into(),
+                title: t(locale, Key::CommandCreateTaskFromMail).into(),
+                hint: t(locale, Key::CommandCreateTaskFromMailHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["task", "todo", "email", "mail", "create"],
+                    &["задача", "письмо", "почта", "создать"],
                 ),
                 shortcut: None,
             },
@@ -1924,5 +1941,48 @@ mod tests {
             "Вставить как блоки"
         );
         assert_eq!(t(Locale::En, Key::CommandPasteAsBlocks), "Paste as blocks");
+    }
+
+    #[test]
+    fn create_task_from_mail_is_listed_with_localized_title() {
+        // #81: palette command + localized title/hint in both locales.
+        assert_eq!(Command::CreateTaskFromMail.key(), "create_task_from_mail");
+        for locale in [Locale::En, Locale::Ru] {
+            let (_, entry) = commands(locale)
+                .into_iter()
+                .find(|(command, _)| *command == Command::CreateTaskFromMail)
+                .expect("CreateTaskFromMail must be listed in the palette");
+            assert_eq!(entry.id, "create_task_from_mail");
+            assert_eq!(entry.title, t(locale, Key::CommandCreateTaskFromMail));
+            assert_eq!(entry.hint, t(locale, Key::CommandCreateTaskFromMailHint));
+            assert_eq!(entry.shortcut, None);
+            assert_eq!(entry.group, t(locale, Key::PaletteActions));
+        }
+        assert_eq!(
+            t(Locale::Ru, Key::CommandCreateTaskFromMail),
+            "Создать задачу из письма"
+        );
+        assert_eq!(
+            t(Locale::En, Key::CommandCreateTaskFromMail),
+            "Create task from email"
+        );
+        let en = commands(Locale::En)
+            .into_iter()
+            .find(|(command, _)| *command == Command::CreateTaskFromMail)
+            .unwrap()
+            .1;
+        for keyword in ["task", "email", "todo"] {
+            assert!(en.keywords.iter().any(|k| k == keyword), "EN keyword {keyword}");
+        }
+        let ru = commands(Locale::Ru)
+            .into_iter()
+            .find(|(command, _)| *command == Command::CreateTaskFromMail)
+            .unwrap()
+            .1;
+        for keyword in ["задача", "письмо", "todo"] {
+            assert!(ru.keywords.iter().any(|k| k == keyword), "RU keyword {keyword}");
+        }
+        assert_eq!(t(Locale::Ru, Key::CreateTaskFromEmailButton), "Создать задачу");
+        assert_eq!(t(Locale::En, Key::CreateTaskFromEmailButton), "Create task");
     }
 }
