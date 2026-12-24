@@ -7010,6 +7010,47 @@ mod app_tests {
         let _ = std::fs::remove_dir_all(plain_root);
     }
 
+    /// #79 regression: confirmed block deletion goes through
+    /// `confirm_block` -> `confirm_delete_now` -> `delete_block_now` and
+    /// really removes the block from the open page (the v2.14 bug was that
+    /// `EditorAction::absorb` dropped `delete_block` before this point).
+    #[test]
+    fn confirming_block_delete_removes_the_block() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        app.new_page(None);
+        let page_index = app.selected.expect("new page is selected");
+        app.vault.capsules[page_index].blocks.push(serde_json::json!({
+            "id": "blk_delete_regression",
+            "type": "paragraph",
+            "data": { "text": "second block" }
+        }));
+        let before = app.vault.capsules[page_index].blocks.len();
+        assert!(before >= 2);
+        let target = before - 1; // the block we just pushed (last)
+
+        // What the document view delivers after the trash button is clicked.
+        app.confirm_block = Some(target);
+        assert!(app.confirm_delete || app.confirm_block.is_some());
+        let (title, body) = app.delete_confirmation_texts();
+        assert!(!title.is_empty() && !body.is_empty(), "confirm modal has text");
+
+        app.confirm_delete_now();
+        assert!(!app.confirm_delete, "confirm flag cleared");
+        assert!(app.confirm_block.is_none(), "block confirm cleared");
+        let after = app.vault.capsules[page_index].blocks.len();
+        assert_eq!(after, before - 1, "block removed from the page");
+        assert!(app.dirty, "page marked dirty");
+        assert!(
+            !app.vault.capsules[page_index].blocks.iter().any(|b| b
+                .get("id")
+                .and_then(|v| v.as_str())
+                == Some("blk_delete_regression")),
+            "removed block is gone"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// C6: bulk delete goes through the existing confirm-delete flow, shows
     /// the selection count in localized text, and Confirm removes every
     /// selected page (not just the open one) and clears the selection.
