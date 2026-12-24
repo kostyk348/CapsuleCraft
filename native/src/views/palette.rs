@@ -76,6 +76,7 @@ pub enum Command {
     CopyPageMarkdown,
     CopyPageBody,
     ToggleWrapBody,
+    PasteAsBlocks,
     NewMeetingNote,
     NewTodoList,
     NewJournalPage,
@@ -207,6 +208,7 @@ impl Command {
             Command::CopyPageMarkdown => "copy_markdown",
             Command::CopyPageBody => "copy_body",
             Command::ToggleWrapBody => "wrap_body",
+            Command::PasteAsBlocks => "paste_as_blocks",
             Command::NewMeetingNote => "tpl_meeting",
             Command::NewTodoList => "tpl_todo",
             Command::NewJournalPage => "tpl_journal",
@@ -869,6 +871,20 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 keywords: kw(
                     &["wrap", "line", "width", "text"],
                     &["перенос", "строки", "ширина"],
+                ),
+                shortcut: None,
+            },
+        ),
+        (
+            Command::PasteAsBlocks,
+            PaletteCommand {
+                id: "paste_as_blocks".into(),
+                title: t(locale, Key::CommandPasteAsBlocks).into(),
+                hint: t(locale, Key::CommandPasteAsBlocksHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["paste", "blocks", "markdown", "csv", "table", "clipboard"],
+                    &["вставить", "блоки", "маркдаун", "таблица", "буфер"],
                 ),
                 shortcut: None,
             },
@@ -1888,5 +1904,25 @@ mod tests {
             .flat_map(|(_, p)| p.keywords.iter().cloned())
             .any(|k| has_cyrillic(&k));
         assert!(cyr, "RU locale should still carry Cyrillic aliases");
+    }
+
+    #[test]
+    fn paste_as_blocks_is_listed_with_localized_title() {
+        // #80: the palette command exists in both locales under its own key.
+        assert_eq!(Command::PasteAsBlocks.key(), "paste_as_blocks");
+        for locale in [Locale::En, Locale::Ru] {
+            let (_, entry) = commands(locale)
+                .into_iter()
+                .find(|(command, _)| *command == Command::PasteAsBlocks)
+                .expect("PasteAsBlocks must be listed in the palette");
+            assert_eq!(entry.id, "paste_as_blocks");
+            assert_eq!(entry.title, t(locale, Key::CommandPasteAsBlocks));
+            assert_eq!(entry.shortcut, None);
+        }
+        assert_eq!(
+            t(Locale::Ru, Key::CommandPasteAsBlocks),
+            "Вставить как блоки"
+        );
+        assert_eq!(t(Locale::En, Key::CommandPasteAsBlocks), "Paste as blocks");
     }
 }

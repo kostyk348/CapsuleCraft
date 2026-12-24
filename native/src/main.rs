@@ -423,6 +423,10 @@ struct NativeApp {
     confirm_delete: bool,
     /// Block index pending confirmation (None = no block delete in flight).
     confirm_block: Option<usize>,
+    /// #80: palette "Paste as blocks" asked the OS for a clipboard paste; the
+    /// next `Event::Paste` is forced through the block parser (plain text
+    /// becomes one paragraph) instead of falling back to raw text paste.
+    paste_as_blocks_pending: bool,
     /// B3: cached saved planning views keyed by `revision` (no per-frame scan).
     saved_views: Vec<saved_views::SavedView>,
     saved_views_rev: Option<u64>,
@@ -774,6 +778,7 @@ impl NativeApp {
             toast: None,
             confirm_delete: false,
             confirm_block: None,
+            paste_as_blocks_pending: false,
             saved_views: Vec::new(),
             saved_views_rev: None,
             save_view_prompt: None,
@@ -1927,6 +1932,108 @@ impl NativeApp {
             Key::WrapOff
         };
         self.toast(t(self.locale, key));
+    }
+
+    /// #80: palette "Paste as blocks" — arm the forced paste path and ask the
+    /// viewport (winit) to read the clipboard. The block insertion happens on
+    /// the frame that carries the resulting `Event::Paste`.
+    fn begin_paste_as_blocks(&mut self, ctx: &egui::Context) {
+        let has_native_page = self.view == View::Page
+            && self
+                .selected
+                .and_then(|index| self.vault.capsules.get(index))
+                .map(|capsule| capsule.native)
+                .unwrap_or(false);
+        if !has_native_page {
+            self.paste_as_blocks_pending = false;
+            self.toast(t(self.locale, Key::PasteBlocksNeedPage));
+            return;
+        }
+        self.paste_as_blocks_pending = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
+
+    /// #80: turn a top-level egui `Event::Paste` into Capsule blocks when the
+    /// open page is a native page in Page view.
+    ///
+    /// - Automatic path (no pending flag): only when no text edit / widget
+    ///   owns the keyboard and no overlay is open. Text without Markdown /
+    ///   CSV / TSV structure returns `None` from the parser and the event is
+    ///   left untouched, so normal egui paste keeps working.
+    /// - Forced path (palette command set the flag): any clipboard text is
+    ///   inserted, plain prose falling back to one paragraph block; the
+    ///   pending flag is consumed by the paste or cleared on navigation.
+    ///
+    /// Inserted blocks append after the existing ones in document order, and
+    /// the edit goes through `record_change` (undo snapshot + dirty state)
+    /// exactly like other block edits.
+    fn handle_paste_event(&mut self, ctx: &egui::Context) {
+        let forced = std::mem::replace(&mut self.paste_as_blocks_pending, false);
+        if self.view != View::Page {
+            return;
+        }
+        let Some(index) = self.selected else {
+            return;
+        };
+        let Some(capsule) = self.vault.capsules.get(index) else {
+            return;
+        };
+        if !capsule.native {
+            return;
+        }
+        if !forced
+            && (self.palette.open
+                || ctx.memory(|m| m.focused().is_some())
+                || ctx.egui_wants_keyboard_input())
+        {
+            // A widget owns the keyboard: its own paste handling must stay
+            // intact, so do not touch the event list.
+            return;
+        }
+        let text = ctx.input(|i| {
+            let mut parts: Vec<String> = i
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    egui::Event::Paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            parts.dedup();
+            parts.join("\n")
+        });
+        if text.is_empty() && !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) {
+            // `RequestPaste` is asynchronous: keep the forced mode armed until
+            // the clipboard text actually arrives on a later frame.
+            self.paste_as_blocks_pending = forced;
+            return;
+        }
+        let blocks = match crate::importers::paste::parse_pasted_blocks(&text) {
+            Some(blocks) if !blocks.is_empty() => blocks,
+            _ if forced && !text.trim().is_empty() => vec![json!({
+                "id": mime::new_block_id("paragraph"),
+                "type": "paragraph",
+                "data": { "text": text }
+            })],
+            // Plain text on the automatic path: leave the event alone so a
+            // normal text paste (e.g. into the next focused field) still works.
+            // An empty forced paste has nothing to insert.
+            _ => return,
+        };
+        // The event became blocks: consume every paste event this frame so it
+        // cannot be applied a second time as raw text.
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|event| !matches!(event, egui::Event::Paste(_)));
+        });
+        let count = blocks.len();
+        if let Some(capsule) = self.vault.capsules.get_mut(index) {
+            capsule.blocks.extend(blocks);
+        }
+        self.record_change();
+        self.toast(
+            t(self.locale, Key::PastedBlocks).replace("{n}", &count.to_string()),
+        );
     }
 
     /// The order the sidebar shows pages in (pinned first, then the active
@@ -4495,6 +4602,9 @@ impl NativeApp {
     fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         self.sync_snapshot();
+        // #80: claim structured pastes before widgets draw. Runs after the
+        // undo baseline is synced; a focused widget keeps its own paste.
+        self.handle_paste_event(&ctx);
         self.drive_snapshot(&ctx);
         self.poll_watcher();
         if !self.watcher_wake_attached {
@@ -5935,6 +6045,7 @@ impl NativeApp {
             PaletteCommand::CopyPageMarkdown => self.copy_page_markdown(ctx),
             PaletteCommand::CopyPageBody => self.copy_page_body(ctx),
             PaletteCommand::ToggleWrapBody => self.toggle_wrap_body(),
+            PaletteCommand::PasteAsBlocks => self.begin_paste_as_blocks(ctx),
             PaletteCommand::NewMeetingNote => self.new_page_from_template(PageTemplate::Meeting),
             PaletteCommand::NewTodoList => self.new_page_from_template(PageTemplate::Todo),
             PaletteCommand::NewJournalPage => self.new_page_from_template(PageTemplate::Journal),
@@ -7347,6 +7458,246 @@ mod app_tests {
         assert_eq!(app.view, View::Page);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    // ---- #80: paste -> blocks wiring ---------------------------------------
+
+    /// Run one frame whose only input is an egui clipboard paste event.
+    fn paste_frame(ctx: &egui::Context, app: &mut NativeApp, text: &str) {
+        let mut raw = frame_input();
+        raw.events.push(egui::Event::Paste(text.to_string()));
+        run_frame(ctx, app, raw);
+    }
+
+    fn toast_text(app: &NativeApp) -> String {
+        app.toast
+            .as_ref()
+            .map(|(text, _)| text.clone())
+            .unwrap_or_default()
+    }
+
+    /// Fresh native page in Page view, warmed up so the undo baseline, link
+    /// memo and keyboard focus state are settled like a real idle frame.
+    fn paste_ready_app(ctx: &egui::Context) -> (NativeApp, std::path::PathBuf, usize) {
+        let (mut app, dir) = test_app();
+        app.new_page(None);
+        app.view = View::Page;
+        app.dirty = false;
+        for _ in 0..2 {
+            run_frame(ctx, &mut app, frame_input());
+        }
+        let index = app.selected.expect("new page selected");
+        (app, dir, index)
+    }
+
+    #[test]
+    fn structured_markdown_paste_appends_blocks_and_marks_dirty() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, index) = paste_ready_app(&ctx);
+        let before_blocks = app.vault.capsules[index].blocks.clone();
+        let before_rev = app.revision;
+        assert!(!app.dirty);
+
+        let markdown = "# Title\n\n- [ ] one\n- [x] two\n\n```rust\nfn main() {}\n```";
+        paste_frame(&ctx, &mut app, markdown);
+
+        let blocks = &app.vault.capsules[index].blocks;
+        assert_eq!(blocks.len(), before_blocks.len() + 3, "heading + todo + code");
+        assert_eq!(blocks[..before_blocks.len()], before_blocks[..], "existing blocks stay");
+        let appended = &blocks[before_blocks.len()..];
+        assert_eq!(
+            appended.iter().map(|b| b["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            vec!["heading", "todo_list", "code_repl"]
+        );
+        assert_eq!(appended[0]["data"]["text"], "Title");
+        assert_eq!(appended[1]["data"]["items"].as_array().unwrap().len(), 2);
+        assert_eq!(appended[2]["data"]["language"], "rust");
+        for block in appended {
+            assert!(
+                block["id"].as_str().map(|id| !id.is_empty()).unwrap_or(false),
+                "pasted block must carry an id"
+            );
+        }
+
+        assert!(app.dirty, "paste marks the page dirty");
+        assert!(app.revision > before_rev, "paste bumps the vault revision");
+        assert!(app.selected == Some(index), "selection stays on the same page");
+        let expected_toast = t(app.locale, Key::PastedBlocks).replace("{n}", "3");
+        assert_eq!(toast_text(&app), expected_toast);
+        assert!(
+            !ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))),
+            "a consumed structured paste must not stay as raw text paste"
+        );
+
+        // Same undo path as every other block edit: one snapshot pushed.
+        app.undo();
+        assert_eq!(
+            app.vault.capsules[index].blocks, before_blocks,
+            "undo removes the pasted blocks"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn plain_text_paste_without_pending_is_left_alone() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, index) = paste_ready_app(&ctx);
+        let before_blocks = app.vault.capsules[index].blocks.clone();
+        let before_rev = app.revision;
+
+        paste_frame(&ctx, &mut app, "Just a plain sentence without any structure.");
+
+        assert_eq!(app.vault.capsules[index].blocks, before_blocks);
+        assert!(!app.dirty, "plain text paste is not a block edit");
+        assert_eq!(app.revision, before_rev);
+        assert!(app.toast.is_none(), "no blocks toast for untouched paste");
+        assert!(!app.paste_as_blocks_pending);
+        assert!(
+            ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))),
+            "the paste event must stay available to normal egui text handling"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn palette_paste_as_blocks_forces_plain_text_into_one_paragraph() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, index) = paste_ready_app(&ctx);
+        let before_blocks = app.vault.capsules[index].blocks.clone();
+
+        // The palette command itself arms the forced path.
+        app.run_command(&ctx, PaletteCommand::PasteAsBlocks);
+        assert!(app.paste_as_blocks_pending, "command arms the pending paste");
+
+        // RequestPaste is asynchronous: a frame without the clipboard event
+        // must keep the forced mode armed.
+        run_frame(&ctx, &mut app, frame_input());
+        assert!(app.paste_as_blocks_pending);
+        assert_eq!(app.vault.capsules[index].blocks, before_blocks);
+
+        let raw_text = "Просто абзац без разметки.";
+        paste_frame(&ctx, &mut app, raw_text);
+
+        assert!(!app.paste_as_blocks_pending, "pending flag clears after the paste");
+        let blocks = &app.vault.capsules[index].blocks;
+        assert_eq!(blocks.len(), before_blocks.len() + 1);
+        assert_eq!(blocks[..before_blocks.len()], before_blocks[..]);
+        let last = blocks.last().unwrap();
+        assert_eq!(last["type"], "paragraph");
+        assert_eq!(last["data"]["text"], raw_text);
+        assert!(last["id"].as_str().map(|id| !id.is_empty()).unwrap_or(false));
+        assert!(app.dirty);
+        assert!(app.revision > 0);
+        assert_eq!(
+            toast_text(&app),
+            t(app.locale, Key::PastedBlocks).replace("{n}", "1")
+        );
+        assert!(!ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))));
+
+        // An empty clipboard paste in forced mode clears the flag and adds
+        // nothing instead of inserting an empty paragraph.
+        app.run_command(&ctx, PaletteCommand::PasteAsBlocks);
+        assert!(app.paste_as_blocks_pending);
+        let before_empty = app.vault.capsules[index].blocks.clone();
+        paste_frame(&ctx, &mut app, "   ");
+        assert!(!app.paste_as_blocks_pending);
+        assert_eq!(app.vault.capsules[index].blocks, before_empty);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn forced_paste_uses_structured_parser_when_markers_exist() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, index) = paste_ready_app(&ctx);
+        let before = app.vault.capsules[index].blocks.len();
+
+        app.run_command(&ctx, PaletteCommand::PasteAsBlocks);
+        paste_frame(&ctx, &mut app, "| Name | Qty |\n| --- | --- |\n| Bolt | 12 |");
+
+        assert!(!app.paste_as_blocks_pending);
+        let blocks = &app.vault.capsules[index].blocks;
+        assert_eq!(blocks.len(), before + 1);
+        assert_eq!(blocks.last().unwrap()["type"], "data_grid_view");
+        assert_eq!(blocks.last().unwrap()["data"]["format"], "markdown");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn focused_palette_text_edit_keeps_its_paste() {
+        let ctx = egui::Context::default();
+        let (mut app, dir, index) = paste_ready_app(&ctx);
+        let before_blocks = app.vault.capsules[index].blocks.clone();
+
+        // Open the palette so its query TextEdit owns the keyboard focus.
+        app.palette.open = true;
+        app.palette.just_opened = true;
+        app.palette.query.clear();
+        run_frame(&ctx, &mut app, frame_input());
+
+        paste_frame(&ctx, &mut app, "# Heading\n\n- [ ] task");
+
+        assert_eq!(
+            app.vault.capsules[index].blocks, before_blocks,
+            "a focused TextEdit's paste must not become page blocks"
+        );
+        assert!(!app.dirty);
+        assert!(
+            app.palette.query.contains("Heading"),
+            "the paste landed in the palette query: {:?}",
+            app.palette.query
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paste_appends_only_to_the_selected_native_page_in_page_view() {
+        let ctx = egui::Context::default();
+        let (mut app, dir) = test_app();
+
+        app.new_page(None);
+        let first = app.selected.expect("first page");
+        app.vault.capsules[first].subject = "First".into();
+        app.new_page(None);
+        let second = app.selected.expect("second page");
+        assert_ne!(first, second);
+        app.view = View::Page;
+        for _ in 0..2 {
+            run_frame(&ctx, &mut app, frame_input());
+        }
+        let first_blocks = app.vault.capsules[first].blocks.clone();
+        let second_blocks = app.vault.capsules[second].blocks.clone();
+
+        paste_frame(&ctx, &mut app, "## Heading\n\nBody paragraph.");
+
+        assert_eq!(app.selected, Some(second), "selection is unaffected");
+        assert_eq!(app.vault.capsules[first].blocks, first_blocks, "other page untouched");
+        assert_eq!(app.vault.capsules[second].blocks.len(), second_blocks.len() + 2);
+        assert_eq!(app.vault.capsules[second].blocks[..second_blocks.len()], second_blocks[..]);
+
+        // Another view never consumes the paste, and a pending forced paste
+        // is dropped when the user leaves Page view.
+        app.view = View::Faq;
+        let second_after = app.vault.capsules[second].blocks.clone();
+        run_frame(&ctx, &mut app, frame_input());
+        app.paste_as_blocks_pending = true;
+        paste_frame(&ctx, &mut app, "# Ignored");
+        assert!(!app.paste_as_blocks_pending, "pending clears outside Page view");
+        assert_eq!(app.vault.capsules[second].blocks, second_after);
+
+        // Read-only imported pages never take blocks; the palette command
+        // refuses to arm instead of silently dropping the paste.
+        app.view = View::Page;
+        app.vault.capsules[second].native = false;
+        app.run_command(&ctx, PaletteCommand::PasteAsBlocks);
+        assert!(!app.paste_as_blocks_pending);
+        assert_eq!(toast_text(&app), t(app.locale, Key::PasteBlocksNeedPage));
+        paste_frame(&ctx, &mut app, "# Still ignored");
+        assert_eq!(app.vault.capsules[second].blocks, second_after);
+
+        // i18n spot checks for the new keys.
+        assert_eq!(t(Locale::Ru, Key::PastedBlocks), "Вставлено блоков: {n}");
+        assert_eq!(t(Locale::En, Key::PastedBlocks), "Pasted {n} blocks");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
