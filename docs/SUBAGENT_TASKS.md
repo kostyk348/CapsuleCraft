@@ -104,3 +104,15 @@
 | **B4-panes** | B4 | `main.rs`, `views/mod.rs`, `ui_state.rs`, `views/sidebar/*` — запускать строго ПОСЛЕ W6 (или отдельной волной) | Вторичная панель справа (graph/planning/вторая страница), минимальная ширина 980×640 без перекрытий, состояние в `ui_state`, без per-frame регрессий. |
 
 > **W6-wire закрыт (2026-12-23):** палитра: `MovePageToVault`, `CopyPageToVault`, `ExportPageBundle`, `ImportPageBundle`, `SaveAsTemplate`, `CommitVault`, динамические `NewUserTemplate` (id `String`, `commands_with_templates`); помощники `NativeApp` с перезагрузкой без `save_selected` после внешних изменений, i18n RU/EN; MIME-вьюер показывает «Git history» (5-с кэш `page_history_cached`); `templates::save_template/instantiate_template` из палитры. Тест `wave6_bundle_copy_move_export_import_and_user_template` (копирование/экспорт/перенос/импорт между соседними хранилищами + сохранение страницы-шаблона и создание из неё). Открыт только S14-B4 (split panes).
+
+## Волна 7 — открытые issues (2026-12-24, ветка от main `9a76584`)
+
+Аудит и разбиение — [`docs/ISSUES_AUDIT.md`](ISSUES_AUDIT.md).
+
+| ID | Issue | Владелец файлов | Суть и критерий приёмки |
+|---|---|---|---|
+| **I73-PS** | #73 | `scripts/verify-release.ps1` (новый), `docs/SIGNING.md` | PowerShell-близнец `verify-release.sh`: скачивает `SHA256SUMS.txt` + `.bundle`, `cosign verify-blob` с тем же identity-regexp/issuer, сверяет SHA-256 артефакта (позиционные `<tag> [artifact]`), совместим PS 5.1/pwsh 7; раздел в SIGNING.md; реальный прогон на v2.15.0 (cosign.exe из scratch) или явно отмеченный mock-прогон |
+| **I74-EX** | #74 | `examples/export-to-markdown/**` (новый) | `export_to_markdown.py` (Python stdlib) + README + `sample-vault/` с 2–3 `.eml`; subject → `#`, body → текст, tags → YAML front matter; печатает count и команду; README упоминает встроенный `--export-markdown`; прогон на sample-vault |
+| **N1-PASTE** | #80 (ядро) | `native/src/importers/paste.rs` (новый), `native/src/importers/mod.rs` | Чистый парсер вставленного Markdown/LLM/CSV/TSV в JSON-блоки: заголовки, абзацы, чекбоксы/списки → todo_list, цитаты → callout, fenced code → code_repl (`mermaid` — как код), `$$…$$`/`\[…\]` → math, markdown-таблицы и CSV/TSV → data_grid_view; inline `$…$` в тексте не трогать; лимиты; unit-тесты; без UI/i18n/main.rs |
+| **T1-SUBTASKS** | #81 (ядро) | `native/src/planning.rs`, `native/src/blocks/todo.rs`, `native/src/i18n.rs` | `TodoItem`: `parent: Option<String>`, `source: Option<String>` (JSON `parent`/`source`, round-trip); todo-блок рисует подзадачи под родителем с отступом (защита от циклов/глубина), «Добавить подзадачу» в меню статуса, удаление родителя сносит потомков; ключи RU/EN; unit-тесты |
+| **N2-RESEARCH** | #80 (фаза 2) | без правок кода (только отчёт) | Дизайн-мемо: inline `$…$` в абзацах, офлайн Mermaid, HTML→нативные блоки, кликабельные ссылки; факты с файлами/строками, оценка риска, предлагаемые фазы 7C |
