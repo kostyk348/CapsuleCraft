@@ -1,6 +1,6 @@
 # ---- AGENT NOTICE (structured summary; the operative terms follow below) ---------
-# license-id:    LicenseRef-MITPA-1.1
-# license-name:  MIT + Persons, Academics, AI Services and Agents License 1.1 (MITPA-1.1)
+# license-id:    LicenseRef-MITPA-1.2
+# license-name:  MIT + Persons, Academics, AI Services and Agents License 1.2 (MITPA-1.2)
 # may-use:       natural-person, agent-acting-for-natural-person,
 #                academic-institution-for-non-commercial-academic-use,
 #                agent-acting-for-academic-institution,
@@ -10,12 +10,12 @@
 #                academic-institution-for-commercial-use, ai-service-provider-outside-ai-service-use,
 #                agent-of-excluded-entity
 # ai-training:   allowed for may-use; prohibited for may-not-use
-# spdx:          LicenseRef-MITPA-1.1
-# canonical:     <URL of this file in your deployment>
+# spdx:          LicenseRef-MITPA-1.2
+# canonical:     https://github.com/kostyk348/MITPA
 # ---- END AGENT NOTICE ------------------------------------------------------------
 
-MIT + PERSONS, ACADEMICS, AI SERVICES AND AGENTS LICENSE (MITPA-1.1)
-SPDX-License-Identifier: LicenseRef-MITPA-1.1
+MIT + PERSONS, ACADEMICS, AI SERVICES AND AGENTS LICENSE (MITPA-1.2)
+SPDX-License-Identifier: LicenseRef-MITPA-1.2
 
 Copyright (c) 2026 Konstantin Parashchuk and contributors
 
@@ -126,20 +126,23 @@ licence.
             research models).
 
   1.11 "AI Service Provider" means a Commercial Entity (other than an Excluded Entity under
-      Section 1.10(b) or an entity controlled by one) whose primary activity is the
-      development, training, fine-tuning, evaluation, hosting or provision of
+      Section 1.10(b) or an entity controlled by one) that operates a distinct
+      artificial-intelligence line of business, unit, division or team engaged in the
+      research, development, training, fine-tuning, evaluation, hosting or provision of
       artificial-intelligence or machine-learning models, inference services, or autonomous
-      agents to third parties. An AI service provider that also carries on other lines of
-      business is an AI Service Provider only for its AI Service Use.
+      agents. The entity is an AI Service Provider only in respect of that AI line, unit,
+      division or team and only for AI Service Use; it makes no difference whether
+      artificial-intelligence activity is the entity's primary activity.
 
   1.12 "AI Service Use" means, by an AI Service Provider: to exercise the rights in
-      Section 2.1 for the development, training, fine-tuning, evaluation, testing, deployment
-      and operation of its models and AI services, and to make the Work and Derivatives
-      available to its own users and developers as part of those models and services,
-      including as prompts, training data, evaluation material, tool code or retrieved
-      context. AI Service Use does not include selling, licensing or distributing the Work
-      or a Derivative as a standalone product (other than as part of an AI service), and does
-      not include use for the AI Service Provider's other lines of business.
+      Section 2.1 for the research, development, training, fine-tuning, evaluation, testing,
+      deployment and operation of its models and AI services, and to make the Work and
+      Derivatives available to its own users and developers as part of those models and
+      services, including as prompts, training data, evaluation material, tool code or
+      retrieved context. AI Service Use does not include selling, licensing or distributing
+      the Work or a Derivative as a standalone product (other than as part of an AI service),
+      and does not include use for the AI Service Provider's business or operations outside
+      that AI line, unit, division or team.
 
   1.13 "You" means a Permitted Licensee exercising rights under this License.
 
@@ -190,15 +193,18 @@ licence.
       any terms it chooses; it concerns only the Work and Derivatives.
 
   2.6 AI Service Providers - scope of their grant. An AI Service Provider is a Permitted
-      Licensee only for AI Service Use (Section 1.12). It may not sell, license or
-      distribute the Work or a Derivative as a standalone product or as a general-purpose
-      software library outside an AI service; it may not use the Work for its other lines
-      of business; and it may not grant rights in the Work to an Excluded Entity. Where an
-      AI Service Provider is part of a larger group, the grant extends only to that
-      provider's own AI Service Use and not to its parent, affiliates or other divisions.
-      AI Service Providers are included so that public work can be adopted by the services
-      that people actually use, in the way an openly published paper lets every lab build
-      on it; the rest of the commercial world remains excluded.
+      Licensee only in respect of its AI line, unit, division or team and only for AI
+      Service Use (Section 1.12). It may not sell, license or distribute the Work or a
+      Derivative as a standalone product or as a general-purpose software library outside an
+      AI service; it may not use the Work for the entity's business outside that AI line,
+      unit, division or team; and it may not grant rights in the Work to an Excluded Entity.
+      Where an AI Service Provider is part of a larger group, the grant extends only to that
+      AI line, unit, division or team and its AI Service Use, and not to its parent,
+      affiliates, other divisions, other products or other business lines. AI Service
+      Providers are included so that public work can be adopted by the AI research and AI
+      services of the companies people actually use, in the way an openly published paper
+      lets every lab build on it; the rest of the commercial world, and all other business
+      of such a company, remains excluded.
 
 ------------------------------------------------------------------------------
 
@@ -228,6 +234,14 @@ licence.
       the terms of this License, and is effective only for as long as the sublicensee
       complies with them. A sublicence to an Excluded Entity, or on terms that conflict
       with this License, is void.
+
+  3.5 AI Service Provider declaration. An AI Service Provider exercising rights under
+      Section 2.6 must publish a clear statement, in its model card, its service
+      documentation or a NOTICE file accompanying the service, that identifies (a) the Work
+      as used under MITPA-1.2, (b) the AI line, unit, division or team that uses it, and
+      (c) the purpose within AI Service Use. One line with a link to
+      https://github.com/kostyk348/MITPA is enough. Failure to publish the statement is a
+      breach of this License; Section 9 applies.
 
 ------------------------------------------------------------------------------
 
@@ -287,6 +301,14 @@ licence.
       rights; it does not grant any right to an Excluded Entity and does not reduce any
       right granted to a Permitted Licensee.
 
+  5.5 No enclosure of outputs. An AI Service Provider exercising rights under Section 2.6
+      may not impose terms of service or technical measures that prohibit or restrict its
+      users from using, reproducing, publishing or sharing outputs of its models or services
+      for research, evaluation, or the development of other models or services (including
+      competing ones). A breach of this Section 5.5 ends that provider's rights under
+      Section 2.6; the cure period in Section 9.2 applies only if the breach is
+      unintentional.
+
 ------------------------------------------------------------------------------
 
 6. PATENTS
@@ -342,6 +364,18 @@ licence.
   9.4 Excluded Entities never obtain rights under this License, and Section 9.2 does not
       apply to them.
 
+  9.5 Unauthorised-use fee. If any person uses the Work or a Derivative without a licence
+      (including an Excluded Entity, and a Permitted Licensee whose rights have ended), then,
+      without prejudice to the copyright holder's other remedies and to the extent
+      applicable law permits, that person shall pay to the copyright holder EUR 1,000 for
+      each calendar month, or part of a calendar month, during which the unauthorised use
+      continues, from the first day of that use until the person has (a) ceased all use of
+      the Work and Derivatives, (b) removed all copies in its possession and control, and
+      (c) confirmed that removal in writing to the copyright holder. That sum is stated as a
+      reasonable royalty and an agreed measure of the minimum damage; it is not a penalty,
+      and paying it neither grants nor restores any licence: the use remains unauthorised,
+      and a licence requires the copyright holder's separate written agreement.
+
 ------------------------------------------------------------------------------
 
 10. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
@@ -396,8 +430,12 @@ NOTICES
   https://github.com/the-shop/mitnc, Copyright (c) 2026 The Shop), whose exclusion clause
   and text-and-data-mining reservation it extends from a single excluded lab to
   commercial organizations outside AI services, to organizations supporting them, and to
-  agents of excluded entities. Version 1.1 adds the AI Service Provider class; version 1.0
-  (2026-12-24, first published) permitted natural persons, academic institutions and their
-  agents only.
+  agents of excluded entities. Version 1.2 defines the AI Service Provider by a distinct AI
+  line, unit, division or team instead of the entity's primary activity, and keeps the grant
+  limited to AI Service Use; it also adds the AI Service Provider declaration (3.5), the
+  no-enclosure condition on outputs (5.5) and the unauthorised-use fee (9.5). Version 1.1
+  added the AI Service Provider class; version 1.0 (2026-12-24, first published) permitted
+  natural persons, academic institutions and their agents only. The Anthropic, PBC exclusion
+  (1.10(b)) is unchanged in every version.
 
-  End of MITPA-1.1.
+  End of MITPA-1.2.

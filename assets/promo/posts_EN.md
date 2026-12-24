@@ -45,7 +45,7 @@ Also inside (all offline, all local):
 ■ OpenPGP capsule encryption
 ■ offline Co-Thinker + MCP server for agents
 
-Native Rust + egui shell, ~11 MB AppImage. MITPA-1.1 (source-available).
+Native Rust + egui shell, ~11 MB AppImage. MITPA-1.2 (source-available).
 ⬇ github.com/kostyk348/CapsuleCraft/releases
 
 ---
@@ -56,7 +56,7 @@ Native Rust + egui shell, ~11 MB AppImage. MITPA-1.1 (source-available).
 **Flair:** [Show / Self-Promotion] where required — read each sub's self-promo rules first.
 
 **Title:**
-I built a PKM where the database is a folder of .eml files — and v1.12 adds local AI (OCR, speech-to-text, TTS) you download from an in-app catalog. Rust/egui, MITPA-1.1 (source-available), fully offline.
+I built a PKM where the database is a folder of .eml files — and v1.12 adds local AI (OCR, speech-to-text, TTS) you download from an in-app catalog. Rust/egui, MITPA-1.2 (source-available), fully offline.
 
 **Body:**
 
@@ -87,7 +87,7 @@ All of it works with zero network calls after download. No API keys, no telemetr
 
 **Honest limitations** (tracked in LIMITATIONS.md, not hidden): component downloads don't resume (a 1.75 GB OCR model that fails at 90 % starts over); OCR is CPU-honest — a few seconds per scan, no GPU path in v1.12; the mistral.rs engine is pinned to 0.9.5 and updates with releases; transcribing a long recording occupies one job (the UI stays responsive); TTS is piper-medium quality with fixed speed; ICS export is VTODO-only; no Gantt bar drag-and-drop. It starts empty on purpose — built-in FAQ (F1) instead of fake demo notes.
 
-**Get it:** https://github.com/kostyk348/CapsuleCraft/releases — native installers only: Linux AppImage + .deb, Windows setup.exe (NSIS) + portable zip, macOS universal .dmg; SHA256SUMS included, plus `mistralrs-engine-*.tar.gz` for all three OSes · Source: https://github.com/kostyk348/CapsuleCraft · MITPA-1.1.
+**Get it:** https://github.com/kostyk348/CapsuleCraft/releases — native installers only: Linux AppImage + .deb, Windows setup.exe (NSIS) + portable zip, macOS universal .dmg; SHA256SUMS included, plus `mistralrs-engine-*.tar.gz` for all three OSes · Source: https://github.com/kostyk348/CapsuleCraft · MITPA-1.2.
 
 **Demo GIF (preview):** https://github.com/kostyk348/CapsuleCraft/raw/main/assets/promo/demo.gif
 **Demo MP4 (27 s, 1280×720):** https://github.com/kostyk348/CapsuleCraft/raw/main/screenshots/demo.mp4

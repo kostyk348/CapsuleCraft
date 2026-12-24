@@ -24,7 +24,7 @@ CapsuleCraft — база знаний без базы данных: одна с
 И это поверх уже умеемого: блочный редактор с `[[вики-ссылками]]`, поиск BM25 со сниппетами, планирование Agenda/Kanban/Gantt с экспортом ICS, почтовые треды, OpenPGP-шифрование капсул, запись с микрофона, офлайн Co-Thinker и MCP-сервер для агентов.
 
 ⬇ AppImage / Windows / macOS: https://github.com/kostyk348/CapsuleCraft/releases
-🔓 MITPA-1.1 · Rust + egui, AppImage ~11 МБ без браузерного движка
+🔓 MITPA-1.2 · Rust + egui, AppImage ~11 МБ без браузерного движка
 
 #localfirst #заметки #pkm #opensource #rust #localai
 
@@ -51,7 +51,7 @@ CapsuleCraft — база знаний без базы данных: одна с
 ◆ Интерфейс на русском и английском
 
 ⬇ Скачать (Linux AppImage / Windows / macOS): https://github.com/kostyk348/CapsuleCraft/releases
-GitHub: https://github.com/kostyk348/CapsuleCraft · MITPA-1.1
+GitHub: https://github.com/kostyk348/CapsuleCraft · MITPA-1.2
 
 #opensource #localfirst #заметки #планирование #rust #ии
 
@@ -123,7 +123,7 @@ CapsuleCraft доводит идею «данные переживают при�
 | Шифрование капсул | ✅ OpenPGP | ⚠️ стороннее | ❌ | ❌ |
 | Реальные почтовые треды | ✅ In-Reply-To/References | ❌ | ❌ | ❌ |
 | Размер установки (Linux) | ~11 МБ, без webview | ~100 МБ Electron | 100+ МБ | веб-приложение |
-| Source-available (MITPA-1.1) | ✅ | ❌ | ❌ | ❌ |
+| Source-available (MITPA-1.2) | ✅ | ❌ | ❌ | ❌ |
 
 ### Честно про ограничения
 
@@ -141,6 +141,6 @@ chmod +x CapsuleCraft_1.12.2_amd64.AppImage
 
 Релизы: https://github.com/kostyk348/CapsuleCraft/releases — только нативные сборки и инсталляторы: Linux AppImage + .deb, Windows setup.exe (NSIS) + portable zip, macOS universal .dmg (Apple Silicon + Intel); у каждого релиза есть SHA256SUMS.txt и архивы движка mistralrs-engine под три ОС. Никаких веб-установщиков — шелл на egui и есть приложение.
 Исходники и README на русском: https://github.com/kostyk348/CapsuleCraft
-MITPA-1.1. 182 unit-теста нативного ядра, CI на каждый PR.
+MITPA-1.2. 182 unit-теста нативного ядра, CI на каждый PR.
 
 Приветствуются пулл-реквесты: https://github.com/kostyk348/CapsuleCraft/blob/main/CONTRIBUTING.md
