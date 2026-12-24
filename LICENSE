@@ -1,6 +1,6 @@
 # ---- AGENT NOTICE (structured summary; the operative terms follow below) ---------
-# license-id:    LicenseRef-MITPA-1.2
-# license-name:  MIT + Persons, Academics, AI Services and Agents License 1.2 (MITPA-1.2)
+# license-id:    LicenseRef-MITPA-1.3
+# license-name:  MIT + Persons, Academics, AI Services and Agents License 1.3 (MITPA-1.3)
 # may-use:       natural-person, agent-acting-for-natural-person,
 #                academic-institution-for-non-commercial-academic-use,
 #                agent-acting-for-academic-institution,
@@ -10,12 +10,12 @@
 #                academic-institution-for-commercial-use, ai-service-provider-outside-ai-service-use,
 #                agent-of-excluded-entity
 # ai-training:   allowed for may-use; prohibited for may-not-use
-# spdx:          LicenseRef-MITPA-1.2
+# spdx:          LicenseRef-MITPA-1.3
 # canonical:     https://github.com/kostyk348/MITPA
 # ---- END AGENT NOTICE ------------------------------------------------------------
 
-MIT + PERSONS, ACADEMICS, AI SERVICES AND AGENTS LICENSE (MITPA-1.2)
-SPDX-License-Identifier: LicenseRef-MITPA-1.2
+MIT + PERSONS, ACADEMICS, AI SERVICES AND AGENTS LICENSE (MITPA-1.3)
+SPDX-License-Identifier: LicenseRef-MITPA-1.3
 
 Copyright (c) 2026 Konstantin Parashchuk and contributors
 
@@ -238,7 +238,7 @@ licence.
   3.5 AI Service Provider declaration. An AI Service Provider exercising rights under
       Section 2.6 must publish a clear statement, in its model card, its service
       documentation or a NOTICE file accompanying the service, that identifies (a) the Work
-      as used under MITPA-1.2, (b) the AI line, unit, division or team that uses it, and
+      as used under MITPA-1.3, (b) the AI line, unit, division or team that uses it, and
       (c) the purpose within AI Service Use. One line with a link to
       https://github.com/kostyk348/MITPA is enough. Failure to publish the statement is a
       breach of this License; Section 9 applies.
@@ -364,17 +364,24 @@ licence.
   9.4 Excluded Entities never obtain rights under this License, and Section 9.2 does not
       apply to them.
 
-  9.5 Unauthorised-use fee. If any person uses the Work or a Derivative without a licence
-      (including an Excluded Entity, and a Permitted Licensee whose rights have ended), then,
-      without prejudice to the copyright holder's other remedies and to the extent
-      applicable law permits, that person shall pay to the copyright holder EUR 1,000 for
-      each calendar month, or part of a calendar month, during which the unauthorised use
-      continues, from the first day of that use until the person has (a) ceased all use of
-      the Work and Derivatives, (b) removed all copies in its possession and control, and
-      (c) confirmed that removal in writing to the copyright holder. That sum is stated as a
-      reasonable royalty and an agreed measure of the minimum damage; it is not a penalty,
-      and paying it neither grants nor restores any licence: the use remains unauthorised,
-      and a licence requires the copyright holder's separate written agreement.
+  9.5 Unauthorised-use fee. If any person uses the Work or a Derivative without a licence,
+      the following fee applies, without prejudice to the copyright holder's other remedies
+      and only to the extent applicable law permits:
+      (a) an Excluded Entity, and any other person who never held a licence under this
+          License, shall pay the copyright holder EUR 1,000 for each calendar month, or part
+          of a calendar month, of unauthorised use, from the first day of that use;
+      (b) a person who held a licence under this License shall pay that fee only for use
+          after the cure period in Section 9.2 has expired without cure, the fee running
+          from the first day after that expiry. Where the breach was intentional, or the
+          person had no right to cure it, the fee runs from the first day of the unauthorised
+          use. No fee is payable by a Permitted Licensee whose breach was unintentional and
+          who cured it within that cure period.
+      The fee continues until the person has (a) ceased all use of the Work and Derivatives,
+      (b) removed all copies in its possession and control, and (c) confirmed that removal
+      in writing to the copyright holder. The sum is stated as a reasonable royalty and an
+      agreed measure of the minimum damage; it is not a penalty, and paying it neither
+      grants nor restores any licence: the use remains unauthorised, and a licence requires
+      the copyright holder's separate written agreement.
 
 ------------------------------------------------------------------------------
 
@@ -433,9 +440,13 @@ NOTICES
   agents of excluded entities. Version 1.2 defines the AI Service Provider by a distinct AI
   line, unit, division or team instead of the entity's primary activity, and keeps the grant
   limited to AI Service Use; it also adds the AI Service Provider declaration (3.5), the
-  no-enclosure condition on outputs (5.5) and the unauthorised-use fee (9.5). Version 1.1
-  added the AI Service Provider class; version 1.0 (2026-12-24, first published) permitted
-  natural persons, academic institutions and their agents only. The Anthropic, PBC exclusion
-  (1.10(b)) is unchanged in every version.
+  no-enclosure condition on outputs (5.5) and the unauthorised-use fee (9.5). Version 1.3
+  gates that fee behind the Section 9.2 cure period for anyone who held a licence: no fee is
+  payable by a Permitted Licensee whose unintentional breach is cured within the cure period,
+  and for such a licensee the fee runs only from the day after the cure period expires
+  uncured; an Excluded Entity or other person who never held a licence pays from the first
+  day of unauthorised use. Version 1.1 added the AI Service Provider class; version 1.0
+  (2026-12-24, first published) permitted natural persons, academic institutions and their
+  agents only. The Anthropic, PBC exclusion (1.10(b)) is unchanged in every version.
 
-  End of MITPA-1.2.
+  End of MITPA-1.3.

@@ -397,8 +397,8 @@ def scene_hero(t: float, dur: float) -> Image.Image:
     if k3 > 0:
         a = int(255 * k3)
         f = font(F_MONO, 17)
-        tw = ImageDraw.Draw(img).textlength("native Rust + egui   · MITPA-1.2 ·   offline by design", font=f)
-        pill(img, int((W - tw) / 2 - 22), 562, "native Rust + egui   · MITPA-1.2 ·   offline by design", f, ACC2 + (a,), (124, 92, 255, int(36 * k3)), outline=ACC2 + (int(110 * k3),))
+        tw = ImageDraw.Draw(img).textlength("native Rust + egui   · MITPA-1.3 ·   offline by design", font=f)
+        pill(img, int((W - tw) / 2 - 22), 562, "native Rust + egui   · MITPA-1.3 ·   offline by design", f, ACC2 + (a,), (124, 92, 255, int(36 * k3)), outline=ACC2 + (int(110 * k3),))
     return img
 
 
@@ -650,7 +650,7 @@ def scene_outro(t, dur) -> Image.Image:
         tw = ImageDraw.Draw(img).textlength(txt, font=f)
         pill(img, int((W - tw) / 2 - 26), 462, txt, f, ACC2 + (a,), (124, 92, 255, int(42 * k3)), pad_x=26, pad_y=13, outline=ACC2 + (int(140 * k3),))
     k4 = ease_out(clamp((t - 0.9) / 0.5))
-    centered(img, 556, "native Rust + egui  · MITPA-1.2 ·  8 themes  ·  offline by design", font(F_REG, 19), DIM, int(255 * k4))
+    centered(img, 556, "native Rust + egui  · MITPA-1.3 ·  8 themes  ·  offline by design", font(F_REG, 19), DIM, int(255 * k4))
     return img
 
 
