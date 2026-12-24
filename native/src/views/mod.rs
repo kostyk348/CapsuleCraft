@@ -129,6 +129,8 @@ pub struct ViewAction {
     pub request_save: bool,
     /// Project dashboard asked for a shell-side action (re-index, verify…).
     pub project: Option<project::ProjectAction>,
+    /// #81: Mail view asked to create a task page from the open email.
+    pub create_task_from_mail: bool,
 }
 
 impl ViewAction {
@@ -142,6 +144,7 @@ impl ViewAction {
         self.request_palette |= other.request_palette;
         self.request_save |= other.request_save;
         self.project = other.project.or(self.project);
+        self.create_task_from_mail |= other.create_task_from_mail;
     }
 }
 

@@ -101,6 +101,24 @@ pub fn draw(ui: &mut Ui, capsule: &Capsule, state: &mut MailState, locale: Local
         ui.add_space(8.0);
         if !capsule.native {
             let _ = tag_chip(ui, t(locale, Key::ReadOnly), theme::badge_beta());
+            ui.add_space(6.0);
+        }
+        // #81: turn the open email into a task page (visible on every mail
+        // capsule, native or imported; the shell owns the page write).
+        let create_response = ghost(
+            ui,
+            Icon::Plus,
+            Some(t(locale, Key::CreateTaskFromEmailButton)),
+            t(locale, Key::CommandCreateTaskFromMailHint),
+            true,
+            26.0,
+        );
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new("mail-create-task-rect"), create_response.rect);
+        });
+        if create_response.clicked() {
+            action.create_task_from_mail = true;
         }
     });
 

@@ -385,6 +385,198 @@ fn hobonichi_year(locale: Locale) -> (String, Vec<serde_json::Value>) {
     (format!("{} {year}", t(locale, Key::TemplateYearGrid)), blocks)
 }
 
+// ---- #81: create task from email ------------------------------------------
+
+/// Stable provenance id written into the created task's `source` field.
+///
+/// The email's `Message-ID` is the natural identity and survives renames;
+/// empty ids (hand-built capsules, malformed headers) fall back to the vault
+/// relative file stem (`.eml` / `.eml.asc` stripped) and finally the capsule
+/// timestamp, so `source` is always a non-empty deterministic string.
+fn mail_task_source(capsule: &Capsule) -> String {
+    let message_id = capsule.message_id.trim();
+    if !message_id.is_empty() {
+        return message_id.to_string();
+    }
+    let file = capsule.file_name.trim();
+    for suffix in [".eml.asc", ".EML.ASC", ".eml", ".EML"] {
+        if let Some(stem) = file.strip_suffix(suffix) {
+            let stem = stem.trim();
+            if !stem.is_empty() {
+                return stem.to_string();
+            }
+            break;
+        }
+    }
+    if !file.is_empty() {
+        return file.to_string();
+    }
+    format!("page-{}", capsule.timestamp)
+}
+
+/// Readable body text for native and imported emails. Native pages walk their
+/// blocks (paragraphs, headings, callouts, code, todo text); imported emails
+/// prefer `text/plain`, then render `text/html` through the same reader the
+/// Mail view uses. Never panics on missing/binary parts.
+fn mail_body_text(capsule: &Capsule) -> String {
+    if !capsule.native {
+        if let Some(plain) = capsule.plain_body.as_deref() {
+            let text = plain.replace("\r\n", "\n").replace('\r', "\n");
+            if !text.trim().is_empty() {
+                return text;
+            }
+        }
+        if let Some(html) = capsule.html_body.as_deref() {
+            return crate::mail::html_to_text(html);
+        }
+        return String::new();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for block in &capsule.blocks {
+        let data = block.get("data");
+        match crate::mime::block_type(block) {
+            "todo_list" => {
+                if let Some(items) = data
+                    .and_then(|d| d.get("items"))
+                    .and_then(Value::as_array)
+                {
+                    for item in items {
+                        if let Some(text) = item
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|text| !text.is_empty())
+                        {
+                            lines.push(text.to_string());
+                        }
+                    }
+                }
+            }
+            "callout" => {
+                if let Some(text) = data
+                    .and_then(|d| d.get("content").or_else(|| d.get("text")))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    lines.push(text.to_string());
+                }
+            }
+            "code_repl" => {
+                if let Some(text) = data
+                    .and_then(|d| d.get("code"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    lines.push(text.to_string());
+                }
+            }
+            _ => {
+                let text = crate::mime::block_data_text(block);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Wiki-link labels cannot contain brackets or line breaks (`links::spans`
+/// ignores malformed `[[...]]`). Replace brackets with readable parentheses
+/// and collapse whitespace; ordinary subjects pass through unchanged (and
+/// `links::resolve` matches them case/space-insensitively). A bracket-bearing
+/// subject is sanitized for the link text and therefore may not resolve by
+/// title — the readable form stays in the paragraph instead.
+fn sanitize_link_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '[' => out.push('('),
+            ']' => out.push(')'),
+            '\n' | '\r' | '\t' => out.push(' '),
+            _ => out.push(ch),
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Pure builder for the task page created from an email capsule: page subject,
+/// blocks (todo_list + linking paragraph + optional short body quote) and the
+/// `source` id. `today` is `YYYY-MM-DD` local date; `nanos` seeds the task id.
+fn build_task_from_mail_blocks(
+    capsule: &Capsule,
+    locale: Locale,
+    today: &str,
+    nanos: u128,
+) -> (String, Vec<Value>, String) {
+    let raw_subject = capsule
+        .subject
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let email_subject = if raw_subject.is_empty() {
+        t(locale, Key::Untitled)
+    } else {
+        raw_subject.as_str()
+    };
+    let body = mail_body_text(capsule);
+    let item_text = if !raw_subject.is_empty() {
+        raw_subject.clone()
+    } else if let Some(line) = body
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        line.to_string()
+    } else {
+        t(locale, Key::TaskFromEmailFallbackItem).to_string()
+    };
+    let source = mail_task_source(capsule);
+    let item = planning::TodoItem {
+        id: format!("task_{nanos}"),
+        text: item_text,
+        done: false,
+        status: Some("todo".to_string()),
+        start: None,
+        end: None,
+        blocked_by: Vec::new(),
+        due: Some(today.to_string()),
+        priority: Some("normal".to_string()),
+        remind_days_before: None,
+        repeat: None,
+        snooze_until: None,
+        parent: None,
+        source: Some(source.clone()),
+    };
+    let todo_block = json!({
+        "id": crate::mime::new_block_id("todo_list"),
+        "type": "todo_list",
+        "data": { "title": "", "items": [item.to_json()] }
+    });
+    let link_label = sanitize_link_label(email_subject);
+    let mut blocks = vec![
+        todo_block,
+        json!({
+            "id": crate::mime::new_block_id("paragraph"),
+            "type": "paragraph",
+            "data": { "text": format!("From: [[{link_label}]]") }
+        }),
+    ];
+    let quote = body.trim();
+    if !quote.is_empty() {
+        blocks.push(json!({
+            "id": crate::mime::new_block_id("paragraph"),
+            "type": "paragraph",
+            "data": { "text": truncate_chars(quote, 400) }
+        }));
+    }
+    let subject = t(locale, Key::TaskFromEmailSubject).replace("{subject}", email_subject);
+    (subject, blocks, source)
+}
+
 struct NativeApp {
     vault: Vault,
     selected: Option<usize>,
@@ -2203,6 +2395,66 @@ impl NativeApp {
                 self.save_selected();
                 self.refresh_links();
                 self.toast(t(self.locale, Key::TemplateCreated));
+            }
+            Err(err) => {
+                self.status = err;
+                self.status_error = true;
+            }
+        }
+    }
+
+    /// #81: create a task page from the selected email/page.
+    ///
+    /// Requires an open capsule and the Page or Mail view; otherwise shows a
+    /// toast and does nothing. The new native page gets a `todo_list` with one
+    /// task (due today, `source` = email Message-ID / file stem), a paragraph
+    /// linking back to the email with `[[...]]`, and a short body quote. It is
+    /// persisted as `.eml`, selected, and opened in Page view.
+    fn create_task_from_mail(&mut self) {
+        if !matches!(self.view, View::Page | View::Mail) {
+            self.toast(t(self.locale, Key::TaskFromEmailNeedMail));
+            return;
+        }
+        let Some(index) = self.selected else {
+            self.toast(t(self.locale, Key::NoPageSelected));
+            return;
+        };
+        let Some(capsule) = self.vault.capsules.get(index).cloned() else {
+            self.toast(t(self.locale, Key::NoPageSelected));
+            return;
+        };
+        if !self.save_selected() {
+            return;
+        }
+        let today = chrono::Local::now()
+            .format(planning::DATE_FMT)
+            .to_string();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let (subject, blocks, _source) =
+            build_task_from_mail_blocks(&capsule, self.locale, &today, nanos);
+        match self.vault.create_page(None) {
+            Ok(new_index) => {
+                if let Some(created) = self.vault.capsules.get_mut(new_index) {
+                    created.subject = subject;
+                    created.blocks = blocks;
+                } else {
+                    return;
+                }
+                self.selected = Some(new_index);
+                self.multi_selected.clear();
+                self.view = View::Page;
+                self.dirty = true;
+                self.status = t(self.locale, Key::TaskFromEmailCreated).to_string();
+                self.status_error = false;
+                // Record the new page in undo history baseline and persist it;
+                // page creation itself has no delete/undo path in this app.
+                self.record_change();
+                self.save_selected();
+                self.refresh_links();
+                self.toast(t(self.locale, Key::TaskFromEmailCreated));
             }
             Err(err) => {
                 self.status = err;
@@ -5399,6 +5651,9 @@ impl NativeApp {
         if let Some(toast) = view_action.toast.clone() {
             self.toast(toast);
         }
+        if view_action.create_task_from_mail {
+            self.create_task_from_mail();
+        }
         if let Some(id) = view_action.select_id.clone() {
             self.select_by_id(&id);
         }
@@ -6046,6 +6301,7 @@ impl NativeApp {
             PaletteCommand::CopyPageBody => self.copy_page_body(ctx),
             PaletteCommand::ToggleWrapBody => self.toggle_wrap_body(),
             PaletteCommand::PasteAsBlocks => self.begin_paste_as_blocks(ctx),
+            PaletteCommand::CreateTaskFromMail => self.create_task_from_mail(),
             PaletteCommand::NewMeetingNote => self.new_page_from_template(PageTemplate::Meeting),
             PaletteCommand::NewTodoList => self.new_page_from_template(PageTemplate::Todo),
             PaletteCommand::NewJournalPage => self.new_page_from_template(PageTemplate::Journal),
@@ -7697,6 +7953,317 @@ mod app_tests {
         // i18n spot checks for the new keys.
         assert_eq!(t(Locale::Ru, Key::PastedBlocks), "Вставлено блоков: {n}");
         assert_eq!(t(Locale::En, Key::PastedBlocks), "Pasted {n} blocks");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- #81: create task from email ---------------------------------------
+
+    #[test]
+    fn mail_task_builder_emits_expected_task_json() {
+        let mut capsule = Capsule::blank(
+            "<inv42@example.com>".into(),
+            "inbox/invoice.eml".into(),
+            "Invoice 42".into(),
+        );
+        capsule.blocks = vec![json!({
+            "id": "p1",
+            "type": "paragraph",
+            "data": { "text": "Please pay by Friday.\nThanks" }
+        })];
+        let (subject, blocks, source) =
+            build_task_from_mail_blocks(&capsule, Locale::En, "2026-12-24", 12345);
+        assert_eq!(subject, "Task: Invoice 42");
+        assert_eq!(source, "<inv42@example.com>");
+        assert_eq!(blocks.len(), 3);
+
+        assert_eq!(blocks[0]["type"], "todo_list");
+        assert_eq!(blocks[0]["data"]["title"], "");
+        assert!(blocks[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+        let item = &blocks[0]["data"]["items"][0];
+        assert_eq!(
+            item,
+            &json!({
+                "id": "task_12345",
+                "text": "Invoice 42",
+                "done": false,
+                "status": "todo",
+                "due": "2026-12-24",
+                "priority": "normal",
+                "source": "<inv42@example.com>"
+            }),
+            "exact task JSON shape (parent None omitted by TodoItem::to_json)"
+        );
+        assert!(item.get("parent").is_none());
+        let parsed = planning::TodoItem::from_json(item).expect("todo item parses");
+        assert_eq!(parsed.parent, None);
+        assert_eq!(parsed.source.as_deref(), Some("<inv42@example.com>"));
+        assert_eq!(parsed.due.as_deref(), Some("2026-12-24"));
+        assert_eq!(parsed.status(), "todo");
+        assert_eq!(parsed.priority(), "normal");
+
+        assert_eq!(blocks[1]["type"], "paragraph");
+        assert_eq!(blocks[1]["data"]["text"], "From: [[Invoice 42]]");
+        assert_eq!(blocks[2]["type"], "paragraph");
+        assert_eq!(
+            blocks[2]["data"]["text"],
+            "Please pay by Friday.\nThanks"
+        );
+    }
+
+    #[test]
+    fn mail_task_builder_fallbacks_and_sanitizing() {
+        // Empty subject + empty message id: body line names the task, page
+        // subject falls back to Untitled, source falls back to file stem.
+        let mut capsule =
+            Capsule::blank(String::new(), "inbox/note.eml".into(), String::new());
+        capsule.message_id.clear();
+        capsule.blocks = vec![json!({
+            "id": "p1",
+            "type": "paragraph",
+            "data": { "text": "  \nFirst body line\nSecond line" }
+        })];
+        let (subject, blocks, source) =
+            build_task_from_mail_blocks(&capsule, Locale::En, "2026-12-24", 7);
+        assert_eq!(subject, "Task: Untitled");
+        assert_eq!(source, "inbox/note");
+        assert_eq!(blocks[0]["data"]["items"][0]["text"], "First body line");
+        assert_eq!(blocks[0]["data"]["items"][0]["id"], "task_7");
+        assert_eq!(blocks[1]["data"]["text"], "From: [[Untitled]]");
+        assert!(
+            blocks[2]["data"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("First body line")
+        );
+
+        // Completely empty body: task text falls back to "Task".
+        let empty = Capsule::blank(
+            "<empty@example.com>".into(),
+            "inbox/empty.eml".into(),
+            String::new(),
+        );
+        let (_, blocks, _) =
+            build_task_from_mail_blocks(&empty, Locale::En, "2026-12-24", 8);
+        assert_eq!(blocks[0]["data"]["items"][0]["text"], "Task");
+        assert_eq!(blocks.len(), 2, "no quote paragraph for empty body");
+
+        // Bracket/newline subject is sanitized for the wiki link; imported
+        // HTML-only email body is rendered through mail::html_to_text.
+        let mut imported = Capsule::blank(
+            "<html@example.com>".into(),
+            "inbox/html.eml".into(),
+            "Re: [urgent]\nneed".into(),
+        );
+        imported.native = false;
+        imported.plain_body = None;
+        imported.html_body = Some("<p>Hello <b>world</b></p>".into());
+        let (subject, blocks, source) =
+            build_task_from_mail_blocks(&imported, Locale::En, "2026-12-24", 9);
+        assert_eq!(subject, "Task: Re: [urgent] need");
+        assert_eq!(source, "<html@example.com>");
+        let link = blocks[1]["data"]["text"].as_str().unwrap();
+        assert_eq!(link, "From: [[Re: (urgent) need]]");
+        assert_eq!(blocks[2]["data"]["text"], "Hello world");
+    }
+
+    fn mail_test_email(app: &mut NativeApp, subject: &str, message_id: &str, body: &str) -> usize {
+        app.create_page_titled(subject);
+        let index = app.selected.expect("seeded email selected");
+        let capsule = &mut app.vault.capsules[index];
+        capsule.message_id = message_id.to_string();
+        capsule.blocks = vec![json!({
+            "id": "seed_body",
+            "type": "paragraph",
+            "data": { "text": body }
+        })];
+        app.vault.save(index).expect("seed email saved");
+        app.dirty = false;
+        index
+    }
+
+    #[test]
+    fn create_task_from_mail_command_builds_linked_task_page() {
+        let ctx = egui::Context::default();
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let email_index = mail_test_email(
+            &mut app,
+            "Invoice 42",
+            "<inv42@example.com>",
+            "Please pay by Friday.",
+        );
+        app.view = View::Mail;
+        let today = chrono::Local::now().format(planning::DATE_FMT).to_string();
+        let before = app.vault.capsules.len();
+        let before_revision = app.revision;
+
+        app.run_command(&ctx, PaletteCommand::CreateTaskFromMail);
+
+        assert_eq!(app.vault.capsules.len(), before + 1, "task page created");
+        let new_index = app.selected.expect("new task page selected");
+        assert_ne!(new_index, email_index);
+        assert_eq!(app.view, View::Page);
+        assert_eq!(toast_text(&app), "Task created");
+        assert!(
+            app.revision > before_revision,
+            "record_change/save path bumps the vault revision"
+        );
+        assert!(
+            app.snapshot
+                .as_ref()
+                .is_some_and(|(id, _)| id == &app.vault.capsules[new_index].message_id),
+            "undo baseline tracks the new task page"
+        );
+
+        let task = &app.vault.capsules[new_index];
+        assert_eq!(task.subject, "Task: Invoice 42");
+        assert!(task.native);
+        assert_eq!(task.blocks[0]["type"], "todo_list");
+        assert_eq!(task.blocks[0]["data"]["title"], "");
+        let item = &task.blocks[0]["data"]["items"][0];
+        assert_eq!(item["text"], "Invoice 42");
+        assert_eq!(item["done"], false);
+        assert_eq!(item["status"], "todo");
+        assert_eq!(item["priority"], "normal");
+        assert_eq!(item["source"], "<inv42@example.com>");
+        assert_eq!(item["due"], today);
+        assert!(item.get("parent").is_none());
+        assert!(
+            item["id"].as_str().map(|id| id.starts_with("task_")).unwrap_or(false),
+            "task id prefixed task_: {:?}",
+            item["id"]
+        );
+        assert_eq!(task.blocks[1]["type"], "paragraph");
+        assert_eq!(task.blocks[1]["data"]["text"], "From: [[Invoice 42]]");
+        assert_eq!(task.blocks[2]["type"], "paragraph");
+        assert_eq!(task.blocks[2]["data"]["text"], "Please pay by Friday.");
+        assert_eq!(
+            links::resolve("Invoice 42", &app.vault.capsules),
+            Some(email_index),
+            "From link resolves back to the email page"
+        );
+
+        // Persisted as .eml and surviving a reload proves the source/due shape.
+        let path = dir.join(&task.file_name);
+        let raw = std::fs::read_to_string(&path).expect("task .eml written");
+        assert!(raw.contains("todo_list"));
+        let reloaded = Vault::load(dir.clone());
+        let saved = reloaded
+            .capsules
+            .iter()
+            .find(|capsule| capsule.subject == "Task: Invoice 42")
+            .expect("task page reloaded from disk");
+        let saved_item = &saved.blocks[0]["data"]["items"][0];
+        assert_eq!(saved_item["source"], "<inv42@example.com>");
+        assert_eq!(saved_item["due"], today);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_task_from_mail_handles_imported_external_email() {
+        let ctx = egui::Context::default();
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+
+        let mut imported = Capsule::blank(
+            "<ignored@vault.local>".into(),
+            "inbox/ext.eml".into(),
+            "External note".into(),
+        );
+        imported.native = false;
+        imported.message_id = "<ext@example.com>".into();
+        imported.plain_body = Some("Hello team,\r\n\r\nShip it.\r\n".into());
+        imported.blocks.clear();
+        app.vault.capsules.push(imported);
+        let email_index = app.vault.capsules.len() - 1;
+        app.selected = Some(email_index);
+        app.view = View::Mail;
+        app.dirty = false;
+        let today = chrono::Local::now().format(planning::DATE_FMT).to_string();
+
+        app.run_command(&ctx, PaletteCommand::CreateTaskFromMail);
+
+        assert_eq!(app.vault.capsules.len(), 2);
+        let new_index = app.selected.expect("task page selected");
+        assert_ne!(new_index, email_index);
+        let task = &app.vault.capsules[new_index];
+        assert_eq!(task.subject, "Task: External note");
+        let item = &task.blocks[0]["data"]["items"][0];
+        assert_eq!(item["text"], "External note");
+        assert_eq!(item["source"], "<ext@example.com>");
+        assert_eq!(item["due"], today);
+        assert_eq!(item["status"], "todo");
+        assert_eq!(task.blocks[1]["data"]["text"], "From: [[External note]]");
+        let quote = task.blocks[2]["data"]["text"].as_str().unwrap();
+        assert!(quote.contains("Hello team,"));
+        assert!(quote.contains("Ship it."));
+        assert_eq!(app.view, View::Page);
+        assert_eq!(toast_text(&app), "Task created");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn create_task_from_mail_without_page_or_in_wrong_view_is_safe() {
+        let ctx = egui::Context::default();
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+
+        // No capsule at all: toast, no crash, no page created.
+        app.view = View::Mail;
+        app.run_command(&ctx, PaletteCommand::CreateTaskFromMail);
+        assert!(app.vault.capsules.is_empty());
+        assert_eq!(toast_text(&app), "No page selected");
+
+        // Wrong view: toast, no page created, selection intact.
+        app.view = View::Page;
+        app.create_page_titled("Email");
+        let before = app.vault.capsules.len();
+        let selected = app.selected;
+        app.view = View::Graph;
+        app.run_command(&ctx, PaletteCommand::CreateTaskFromMail);
+        assert_eq!(app.vault.capsules.len(), before);
+        assert_eq!(app.selected, selected);
+        assert_eq!(
+            toast_text(&app),
+            t(Locale::En, Key::TaskFromEmailNeedMail)
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mail_view_create_task_button_reaches_the_shell_command() {
+        let ctx = egui::Context::default();
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let email_index = mail_test_email(
+            &mut app,
+            "Button Mail",
+            "<btn@example.com>",
+            "Body for button test.",
+        );
+        app.view = View::Mail;
+        for _ in 0..3 {
+            run_frame(&ctx, &mut app, frame_input());
+        }
+        let rect: egui::Rect = ctx
+            .data(|data| data.get_temp(egui::Id::new("mail-create-task-rect")))
+            .expect("Mail view drew the create-task button");
+        assert!(rect.width() > 0.0 && rect.height() > 0.0);
+
+        let mut raw = frame_input();
+        click(&ctx, &mut app, &mut raw, rect.center());
+
+        assert_eq!(app.vault.capsules.len(), 2, "button creates the task page");
+        let new_index = app.selected.expect("new page selected");
+        assert_ne!(new_index, email_index);
+        assert_eq!(app.view, View::Page);
+        assert_eq!(
+            app.vault.capsules[new_index].subject,
+            "Task: Button Mail"
+        );
+        let item = &app.vault.capsules[new_index].blocks[0]["data"]["items"][0];
+        assert_eq!(item["source"], "<btn@example.com>");
+        assert_eq!(toast_text(&app), "Task created");
         let _ = std::fs::remove_dir_all(dir);
     }
 }
