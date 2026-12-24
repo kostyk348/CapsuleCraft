@@ -375,10 +375,19 @@ pub fn draw_document(
                     ui.add_space(10.0);
 
                     if canvas_mode {
-                        let mut data = capsule.page_canvas.clone().unwrap_or_else(
+                        // Take ownership of the page canvas for this frame
+                        // instead of cloning the whole JSON every frame; it
+                        // is put back below, so nothing is lost.
+                        let had_canvas = capsule.page_canvas.is_some();
+                        let mut data = capsule.page_canvas.take().unwrap_or_else(
                             || serde_json::json!({ "elements": [], "snap": false }),
                         );
-                        // Full-page: fill the visible viewport height.
+                        // Full-page: fill the visible viewport height. The
+                        // persisted value is restored on an idle frame so
+                        // the stored JSON stays byte-identical.
+                        let prev_height = data
+                            .as_object()
+                            .and_then(|obj| obj.get("height").cloned());
                         if let Some(obj) = data.as_object_mut() {
                             obj.insert(
                                 "height".to_string(),
@@ -386,15 +395,32 @@ pub fn draw_document(
                             );
                         }
                         let mut canvas_op: Option<crate::blocks::BlockOp> = None;
-                        if crate::blocks::draw_canvas_block(
+                        let changed = crate::blocks::draw_canvas_block(
                             ui,
                             &mut data,
                             &capsule.attachments,
                             locale,
                             &mut canvas_op,
-                        ) {
-                            capsule.page_canvas = Some(data.clone());
+                        );
+                        if changed {
                             action.changed = true;
+                        } else if had_canvas {
+                            if let Some(obj) = data.as_object_mut() {
+                                match prev_height {
+                                    Some(height) => {
+                                        obj.insert("height".to_string(), height);
+                                    }
+                                    None => {
+                                        obj.remove("height");
+                                    }
+                                }
+                            }
+                        }
+                        // Always put the canvas back (only flagging the page
+                        // dirty when something really changed). A page that
+                        // never had a canvas keeps `None` while idle.
+                        if changed || had_canvas {
+                            capsule.page_canvas = Some(data);
                         }
                         // The page canvas can ask for the same things a block
                         // row can: a new image attachment or the viewer.
@@ -1808,5 +1834,98 @@ mod tests {
         });
         frame.textures_delta.clear();
         assert_eq!(capsule.blocks, before, "untouched blocks stay untouched");
+    }
+
+    fn draw_document_frame(
+        ctx: &egui::Context,
+        capsule: &mut Capsule,
+    ) -> EditorAction {
+        let mut previews = PreviewCache::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200.0, 900.0),
+            )),
+            ..Default::default()
+        };
+        let mut result = None;
+        let mut frame = ctx.run_ui(raw, |ui| {
+            result = Some(draw_document(
+                ui,
+                capsule,
+                &[],
+                Locale::En,
+                &LinkContext::default(),
+                None,
+                false,
+                &mut previews,
+                None,
+                None,
+                true,
+                None,
+            ));
+        });
+        frame.textures_delta.clear();
+        result.expect("one frame drawn")
+    }
+
+    /// Page-mode full-page canvas: an idle frame takes the canvas out of the
+    /// capsule, draws it and puts the exact same JSON back — no clone, no
+    /// change flag, no injected `height` key (previously every frame cloned
+    /// the whole page canvas, and any change cloned it a second time).
+    #[test]
+    fn page_canvas_mode_idle_frame_preserves_canvas_json() {
+        let ctx = egui::Context::default();
+        let mut capsule =
+            Capsule::blank("page-canvas-test".into(), "page.capsule".into(), "Canvas".into());
+        let mode_id = egui::Id::new(("page-canvas-mode", capsule.message_id.clone()));
+        ctx.data_mut(|data| data.insert_temp(mode_id, true));
+        let mut elements = vec![
+            json!({"id":"n1","type":"sticky","x":40.0,"y":40.0,"width":150.0,"height":90.0,"text":"hello","color":""}),
+        ];
+        let points: Vec<Value> = (0..300)
+            .map(|i| json!([(i as f64) * 0.5, (i as f64 * 0.7).sin() * 20.0 + 20.0]))
+            .collect();
+        elements.push(json!({
+            "id":"ink1","type":"ink","x":60.0,"y":200.0,"width":150.0,"height":40.0,
+            "points": points, "color":"", "text":""
+        }));
+        capsule.page_canvas = Some(json!({ "elements": elements, "snap": false }));
+        let before = capsule.page_canvas.clone().unwrap();
+        let before_json = serde_json::to_string(&before).unwrap();
+
+        let action = draw_document_frame(&ctx, &mut capsule);
+        assert!(
+            !action.changed,
+            "idle page-canvas frame must not dirty the page"
+        );
+        assert_eq!(
+            capsule.page_canvas.as_ref(),
+            Some(&before),
+            "page canvas JSON must survive an idle frame unchanged"
+        );
+        assert_eq!(
+            serde_json::to_string(capsule.page_canvas.as_ref().unwrap()).unwrap(),
+            before_json,
+            "serialized page canvas JSON must be byte-identical"
+        );
+    }
+
+    /// A page that never had a canvas must keep `page_canvas == None` after an
+    /// idle page-mode frame (the frame must not materialize an empty canvas).
+    #[test]
+    fn page_canvas_mode_idle_frame_keeps_absent_canvas_none() {
+        let ctx = egui::Context::default();
+        let mut capsule =
+            Capsule::blank("no-canvas-test".into(), "page.capsule".into(), "Canvas".into());
+        let mode_id = egui::Id::new(("page-canvas-mode", capsule.message_id.clone()));
+        ctx.data_mut(|data| data.insert_temp(mode_id, true));
+        assert!(capsule.page_canvas.is_none());
+        let action = draw_document_frame(&ctx, &mut capsule);
+        assert!(!action.changed);
+        assert!(
+            capsule.page_canvas.is_none(),
+            "idle frame must not create a page_canvas entry"
+        );
     }
 }
