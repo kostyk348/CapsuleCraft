@@ -1093,6 +1093,12 @@ strings! {
     CommitDone => ("Коммит создан", "Committed"),
     CommitNoChanges => ("Нечего коммитить", "Nothing to commit"),
     CommitFailed => ("Коммит не удался", "Commit failed"),
+
+    // ---- #80 paste -> blocks -------------------------------------------------
+    CommandPasteAsBlocks => ("Вставить как блоки", "Paste as blocks"),
+    CommandPasteAsBlocksHint => ("Превратить буфер обмена (Markdown, CSV/TSV, таблицы) в блоки открытой страницы", "Turn the clipboard (Markdown, CSV/TSV, tables) into blocks on the open page"),
+    PastedBlocks => ("Вставлено блоков: {n}", "Pasted {n} blocks"),
+    PasteBlocksNeedPage => ("Вставить как блоки можно только в открытую нативную страницу", "Paste as blocks needs an open native page"),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {
