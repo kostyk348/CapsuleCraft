@@ -16,7 +16,7 @@ back to Markdown with one command. Your files stay readable without the app.
 [![Release](https://img.shields.io/github/v/release/kostyk348/CapsuleCraft?sort=semver&color=0ea5e9&label=release)](https://github.com/kostyk348/CapsuleCraft/releases)
 [![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
 [![native tests](https://img.shields.io/badge/native%20tests-535%20passing-22c55e)](native/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License: MITPA-1.1](https://img.shields.io/badge/license-MITPA--1.1-red.svg)](LICENSE)
 [![No DB](https://img.shields.io/badge/database-none-orange)](#why-eml)
 [![Offline](https://img.shields.io/badge/offline--first-success)](#strengths)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
@@ -230,7 +230,7 @@ standard mail headers.
 | Real email threading | ✅ `In-Reply-To`/`References` | ❌ | ❌ | ❌ |
 | Themes & custom accent | ✅ 8 presets + accent + scale | ✅ (community themes) | ⚠️ dark mode only | ⚠️ limited |
 | Local deterministic AI | ✅ Co-Thinker | ⚠️ via plugins/cloud | ⚠️ Copilot (cloud) | ⚠️ cloud |
-| Open source | ✅ MIT | ❌ (free but closed) | ❌ | ❌ |
+| Source-available (MITPA-1.1) | ✅ MITPA-1.1 | ❌ (free but closed) | ❌ | ❌ |
 | Install size (Linux) | ~11 MB AppImage, no webview | ~100 MB Electron | 100+ MB | web app |
 | Vendor lock-in | none | low | high | high |
 
@@ -441,7 +441,7 @@ PRs welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md). Changes are tracked in
 
 ## License
 
-MIT — see [`LICENSE`](LICENSE).
+MITPA-1.1 — see [`LICENSE`](LICENSE).
 
 <div align="center">
 

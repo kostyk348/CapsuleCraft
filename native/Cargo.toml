@@ -3,7 +3,7 @@ name = "capsuleos-native"
 version = "2.15.0"
 edition = "2021"
 description = "CapsuleCraft native egui prototype (same .eml vault, no webview)"
-license = "MIT"
+license-file = "../LICENSE"
 publish = false
 
 # Android (NativeActivity) loads the app as a shared library exporting

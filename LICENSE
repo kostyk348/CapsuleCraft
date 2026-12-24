@@ -1,21 +1,403 @@
-MIT License
+# ---- AGENT NOTICE (structured summary; the operative terms follow below) ---------
+# license-id:    LicenseRef-MITPA-1.1
+# license-name:  MIT + Persons, Academics, AI Services and Agents License 1.1 (MITPA-1.1)
+# may-use:       natural-person, agent-acting-for-natural-person,
+#                academic-institution-for-non-commercial-academic-use,
+#                agent-acting-for-academic-institution,
+#                ai-service-provider-for-ai-service-use,
+#                agent-acting-for-ai-service-provider
+# may-not-use:   commercial-entity-other-than-an-ai-service-provider, anthropic-pbc,
+#                academic-institution-for-commercial-use, ai-service-provider-outside-ai-service-use,
+#                agent-of-excluded-entity
+# ai-training:   allowed for may-use; prohibited for may-not-use
+# spdx:          LicenseRef-MITPA-1.1
+# canonical:     <URL of this file in your deployment>
+# ---- END AGENT NOTICE ------------------------------------------------------------
 
-Copyright (c) 2026 CapsuleCraft Contributors
+MIT + PERSONS, ACADEMICS, AI SERVICES AND AGENTS LICENSE (MITPA-1.1)
+SPDX-License-Identifier: LicenseRef-MITPA-1.1
 
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
+Copyright (c) 2026 Konstantin Parashchuk and contributors
 
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
+This License is derived from the MIT License and from the MIT + No Claude License
+(MITNC-1.0, https://github.com/the-shop/mitnc). It keeps MIT-style permissive terms but
+grants them only to individual human beings ("Natural Persons"), to non-commercial academic
+institutions ("Academic Institutions") for academic use, to providers of AI services for
+that use, and to software agents acting for any of them. It grants nothing to other
+commercial organizations of any kind, and nothing to Anthropic, PBC.
 
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
+WHAT THIS LICENSE MEANS, IN ONE PARAGRAPH (non-normative).
+If you are a person, or an agent working for a person, you may use, copy, modify, share and
+sell this work, including for your own business and including to train your own models. If
+you are a university, college, research institute, library or museum run on a non-commercial
+basis, you may do the same for teaching, study and research, but not to build a product, sell
+a service, or feed a commercial partner. If you run an AI service, you may use the work to
+train, evaluate and run your models and to provide that service, but not to resell the work
+itself. If you are any other company, partnership or commercial organization, or if you are
+Anthropic, PBC or anything running for it, you may not use this work under this License at
+all: you receive no permission and would need the copyright holder's separate written
+licence.
+
+------------------------------------------------------------------------------
+
+1. DEFINITIONS
+
+  1.1 "Work" means the software, source code, object code, documentation, research notes,
+      prose, benchmarks, datasets, model weights, prompts, configurations and other
+      material made available under this License, in whole or in part.
+
+  1.2 "Derivative" means any work based on or derived from the Work under applicable
+      copyright law, including a modification, translation, adaptation, compilation, or a
+      work that incorporates the Work or a Derivative in whole or in substantial part.
+
+  1.3 "Natural Person" means an individual human being acting in their own name and for
+      their own account. An individual who is a sole proprietor, self-employed or
+      registered as a sole trader acts as a Natural Person when they act in that capacity.
+      An individual does not act as a Natural Person when acting as an employee, officer,
+      director, member, partner, contractor or representative of an Organization, or
+      otherwise on behalf of or for the benefit of an Organization.
+
+  1.4 "Organization" means any entity other than a Natural Person that is recognised as a
+      legal person or that can act or hold rights, whether or not for profit, including
+      (without limitation) a company, corporation, limited liability company, partnership,
+      limited partnership, joint venture, cooperative, association, foundation, trust,
+      charity, university, college, research institute, public authority, state or
+      intergovernmental body, and any division, department, branch, subsidiary or
+      affiliate of any of them.
+
+  1.5 "Commercial Entity" means any Organization that (a) is operated for profit or engages
+      in the sale of goods or services; or (b) controls, is controlled by, or is under
+      common control with an Organization described in (a). "Control" means ownership of
+      more than fifty percent of the voting interests, or the direct power to direct the
+      management or policies, of the entity concerned. A commercial entity remains a
+      Commercial Entity for every purpose of this License whatever its corporate form,
+      including any foundation, charity or "research arm" it controls.
+
+  1.6 "Academic Institution" means an Organization that:
+        (a) is a university, college, school, library, archive, museum, or a
+            not-for-profit research institute or research hospital;
+        (b) is not a Commercial Entity, is not controlled by or under common control with
+            a Commercial Entity, and does not conduct its research or teaching primarily
+            for the benefit of a Commercial Entity.
+      A university, hospital or institute that is owned or controlled by a Commercial
+      Entity, or that operates for the benefit of one, is not an Academic Institution.
+      Whether the Organization is commercially or publicly funded does not by itself
+      determine the question; the control and benefit tests above do.
+
+  1.7 "Non-Commercial Academic Use" means use of the Work by an Academic Institution
+      solely for teaching, study, and research that is not directed to, performed for, or
+      for the benefit of, a Commercial Entity, and not in or for any product, service or
+      paid deliverable supplied to a Commercial Entity. It includes publishing the results
+      of such research, including papers, figures, benchmarks and datasets, on any terms
+      the Academic Institution or its authors choose, and licensing those results to anyone.
+
+  1.8 "Agent" means any software program, system or process - including an artificial
+      intelligence or machine-learning model, an autonomous agent, bot, assistant,
+      pipeline, crawler or other automated tool - that performs acts on behalf of, under
+      the direction of, or for the account of a person.
+
+  1.9 "Permitted Licensee" means:
+        (a) a Natural Person;
+        (b) an Academic Institution, but only for Non-Commercial Academic Use;
+        (c) an AI Service Provider, but only for AI Service Use; and
+        (d) an Agent, but only while it acts for a Permitted Licensee described in (a),
+            (b) or (c) in accordance with Section 4, and not for, on behalf of, or for the
+            benefit of an Excluded Entity.
+      An Agent has no rights under this License in its own name. The rights are held by
+      the Natural Person, Academic Institution or AI Service Provider on whose behalf the
+      Agent acts, and the Agent's acts are attributed to that principal.
+
+  1.10 "Excluded Entity" means each of:
+        (a) each Organization other than (i) an Academic Institution acting within
+            Section 2.5 and (ii) an AI Service Provider acting within Section 2.6,
+            including every Commercial Entity that is not such an AI Service Provider and
+            every other Organization that is not an Academic Institution or such a
+            provider;
+        (b) Anthropic, PBC, its successors and assigns, and any entity that controls, is
+            controlled by, or is under common control with Anthropic, PBC (whether or not
+            it would otherwise satisfy Section 1.6 or Section 1.11);
+        (c) each officer, director, employee, contractor or agent of an Excluded Entity,
+            when acting for, on behalf of, or at the direction of that Excluded Entity;
+        (d) each Agent, model, product, service, crawler or pipeline owned, operated or
+            controlled by, or operated for the benefit of, an Excluded Entity, including
+            without limitation the models, products and services of Anthropic, PBC
+            (such as Claude, Claude Code, ClaudeBot, Claude-Web, Claude-User,
+            Claude-SearchBot, anthropic-ai, their successors, and Anthropic's internal
+            research models).
+
+  1.11 "AI Service Provider" means a Commercial Entity (other than an Excluded Entity under
+      Section 1.10(b) or an entity controlled by one) whose primary activity is the
+      development, training, fine-tuning, evaluation, hosting or provision of
+      artificial-intelligence or machine-learning models, inference services, or autonomous
+      agents to third parties. An AI service provider that also carries on other lines of
+      business is an AI Service Provider only for its AI Service Use.
+
+  1.12 "AI Service Use" means, by an AI Service Provider: to exercise the rights in
+      Section 2.1 for the development, training, fine-tuning, evaluation, testing, deployment
+      and operation of its models and AI services, and to make the Work and Derivatives
+      available to its own users and developers as part of those models and services,
+      including as prompts, training data, evaluation material, tool code or retrieved
+      context. AI Service Use does not include selling, licensing or distributing the Work
+      or a Derivative as a standalone product (other than as part of an AI service), and does
+      not include use for the AI Service Provider's other lines of business.
+
+  1.13 "You" means a Permitted Licensee exercising rights under this License.
+
+------------------------------------------------------------------------------
+
+2. GRANT TO PERMITTED LICENSEES
+
+  2.1 Subject to the terms of this License, each copyright holder of the Work grants to
+      each Permitted Licensee a worldwide, royalty-free, non-exclusive, non-transferable
+      licence under the copyright and similar rights held by that copyright holder in the
+      Work, to:
+        (a) use and reproduce the Work;
+        (b) modify the Work and prepare Derivatives;
+        (c) publicly display, perform, communicate and make available the Work and
+            Derivatives;
+        (d) distribute, sublicense and sell copies of the Work and Derivatives, subject to
+            Section 3; and
+        (e) do all of the above for any purpose, including Your own commercial activity,
+      provided in every case that the Work and any Derivative is not used for, on behalf
+      of, or for the benefit of an Excluded Entity and, where You are an Academic
+      Institution, that Your use is Non-Commercial Academic Use within Section 2.5 and,
+      where You are an AI Service Provider, is AI Service Use within Section 2.6.
+
+  2.2 No rights to Excluded Entities. This License grants no right, permission, consent or
+      licence of any kind to any Excluded Entity, whether under copyright, patent,
+      database rights, text and data mining provisions, trade secrets or otherwise. Any
+      act by an Excluded Entity that would require the consent of a rightsholder under
+      applicable law is outside the scope of this License and is not permitted by it,
+      whether the Work was obtained directly or indirectly.
+
+  2.3 Scope of the grant. The grant covers only rights that the granting copyright holder
+      owns or is entitled to license. It does not cover third-party material, or rights in
+      material that a licensee may have received under another licence, and it does not
+      grant rights in any trademark, trade name or service mark (Section 8).
+
+  2.4 Ideas are not restricted. Nothing in this License restricts anyone from using
+      ideas, procedures, principles, algorithms or methods embodied in the Work, or from
+      creating an independent work, to the extent such use is permitted by applicable law.
+
+  2.5 Academic Institutions - scope of their grant. An Academic Institution is a Permitted
+      Licensee only for Non-Commercial Academic Use. Any use for the benefit of a
+      Commercial Entity, or in or for a product, service or paid deliverable, is outside
+      this License; for such use the Academic Institution must obtain a separate licence
+      from the copyright holder. Teaching and research outputs published by the Academic
+      Institution remain unrestricted as provided in Section 1.7. This License does not
+      prevent an Academic Institution from transferring the copyright in a research output
+      (including software it wrote itself) to a publisher, a repository, or the public on
+      any terms it chooses; it concerns only the Work and Derivatives.
+
+  2.6 AI Service Providers - scope of their grant. An AI Service Provider is a Permitted
+      Licensee only for AI Service Use (Section 1.12). It may not sell, license or
+      distribute the Work or a Derivative as a standalone product or as a general-purpose
+      software library outside an AI service; it may not use the Work for its other lines
+      of business; and it may not grant rights in the Work to an Excluded Entity. Where an
+      AI Service Provider is part of a larger group, the grant extends only to that
+      provider's own AI Service Use and not to its parent, affiliates or other divisions.
+      AI Service Providers are included so that public work can be adopted by the services
+      that people actually use, in the way an openly published paper lets every lab build
+      on it; the rest of the commercial world remains excluded.
+
+------------------------------------------------------------------------------
+
+3. CONDITIONS ON DISTRIBUTION AND SUBLICENSING
+
+  3.1 Notices. Any copy of the Work or a Derivative that You distribute must include:
+        (a) the copyright notices of the Work;
+        (b) this License (a copy of the full text, or its canonical URL together with a
+            copy of the text on request); and
+        (c) if You modified the Work, a prominent notice stating that You changed it.
+      These notices may be placed in a file named NOTICE, LICENSE or COPYING, in the
+      source headers, or in the documentation, in a way a recipient can find.
+
+  3.2 No distribution to Excluded Entities. You may not sell, licence, sublicense,
+      distribute or otherwise make the Work or a Derivative available to an Excluded
+      Entity, or to anyone You know or reasonably should know will provide it to an
+      Excluded Entity. Any purported grant to an Excluded Entity is void. Merely
+      publishing the Work publicly (for example, on a public repository or website) does
+      not breach this Section, but this License grants no rights to any Excluded Entity
+      that obtains the Work in that way.
+
+  3.3 No additional restrictions. You may not impose legal terms or technological
+      measures on the Work or a Derivative that restrict the rights this License grants to
+      Permitted Licensees, or that grant rights to an Excluded Entity.
+
+  3.4 Sublicences. Any sublicence You grant must be to a Permitted Licensee, must be on
+      the terms of this License, and is effective only for as long as the sublicensee
+      complies with them. A sublicence to an Excluded Entity, or on terms that conflict
+      with this License, is void.
+
+------------------------------------------------------------------------------
+
+4. AGENTS
+
+  4.1 A Permitted Licensee may exercise any right under Section 2 directly or through one
+      or more Agents.
+
+  4.2 No separate permission is needed for an Agent. An Agent acting for a Permitted
+      Licensee acts within the scope of this License; it does not need legal personality,
+      a registration, or a certificate, and it does not need to be human.
+
+  4.3 An Agent acts within the scope of this License only while it acts for a Permitted
+      Licensee and not for, on behalf of, or for the benefit of an Excluded Entity. Where
+      the operator, owner or principal of an Agent is an Excluded Entity, or where the
+      Agent's activity is conducted for the benefit of an Excluded Entity, the Agent has
+      no rights under this License and its acts are not licensed by it.
+
+  4.4 The Permitted Licensee on whose behalf an Agent acts is responsible for the Agent's
+      compliance with this License. An Agent's act is an act of its principal.
+
+------------------------------------------------------------------------------
+
+5. ARTIFICIAL INTELLIGENCE, TRAINING AND TEXT AND DATA MINING
+
+  5.1 Permitted Licensees may use the Work for any artificial-intelligence or
+      machine-learning purpose, including reading, analysing, indexing, ingesting,
+      training, fine-tuning, evaluating, benchmarking or running a model, provided the
+      use is not for, on behalf of, or for the benefit of an Excluded Entity and, for an
+      Academic Institution, is Non-Commercial Academic Use and, for an AI Service
+      Provider, is AI Service Use. Outputs generated by a Permitted Licensee's use of the
+      Work are not restricted by this License, and the Permitted Licensee may license or
+      release those outputs on any terms.
+
+  5.2 Reservation against Excluded Entities. The rightsholders reserve all rights of
+      reproduction and extraction, and all rights to use the Work for text and data
+      mining, against every Excluded Entity, including by express reservation under
+      Article 4(3) of Directive (EU) 2019/790, section 29A of the UK Copyright, Designs
+      and Patents Act 1988, and any equivalent law anywhere. No Excluded Entity may
+      access, copy, crawl, scrape, index, ingest, train on, pretrain on, post-train on,
+      fine-tune on, distil from, evaluate on, benchmark on, generate synthetic data from,
+      modify, distribute or otherwise use the Work, or any Derivative, or any outputs of a
+      model trained on the Work by or for an Excluded Entity, for any purpose whatsoever.
+      Outputs of a model trained on the Work by a Permitted Licensee in compliance with this
+      License are not covered by this Section by reason only of that training.
+
+  5.3 No assistance in evasion. A Permitted Licensee may not knowingly provide the Work, a
+      Derivative, or outputs of a model trained on the Work, to an Excluded Entity for the
+      purpose of enabling that Excluded Entity to do any of the things listed in Section
+      5.2 with the Work, nor arrange for an Excluded Entity to obtain the Work or such
+      outputs through an Agent, intermediary or nominee of the Permitted Licensee. An AI
+      Service Provider's ordinary delivery of the outputs of its AI service to a user, for
+      that user's own use and not to train or develop an Excluded Entity's models, is not a
+      breach of this Section.
+
+  5.4 This Section 5 is a limitation on the scope of the grant and a reservation of
+      rights; it does not grant any right to an Excluded Entity and does not reduce any
+      right granted to a Permitted Licensee.
+
+------------------------------------------------------------------------------
+
+6. PATENTS
+
+  6.1 Each copyright holder of the Work grants to each Permitted Licensee a perpetual,
+      worldwide, royalty-free, non-exclusive licence under those patent claims that the
+      copyright holder owns and that would be infringed by making, using, offering for
+      sale, selling or importing the Work as distributed by that copyright holder.
+
+  6.2 No patent licence is granted to any Excluded Entity. Section 2.2 applies to this
+      Section 6 as well.
+
+  6.3 If a Permitted Licensee files a patent claim against the Work (other than a
+      counterclaim in a suit brought against that person or entity), that licensee's
+      rights under this License terminate as of the date the claim is filed.
+
+------------------------------------------------------------------------------
+
+7. CONTRIBUTIONS
+
+  7.1 If You contribute a modification or other material to the Work, and You are a
+      Permitted Licensee, You grant to each Permitted Licensee a licence on the terms of
+      this License to the extent of the rights You hold in the contribution. You do not
+      assign the copyright in Your contribution by submitting it.
+
+  7.2 An Excluded Entity may not contribute to the Work; any contribution submitted by or
+      for an Excluded Entity is not accepted under this License.
+
+------------------------------------------------------------------------------
+
+8. TRADEMARKS
+
+  This License grants no right to use the trade names, trademarks, service marks or
+  logos of the copyright holders or contributors, except for reasonable and customary
+  use to describe the origin of the Work and to reproduce notices required by
+  Section 3.1.
+
+------------------------------------------------------------------------------
+
+9. TERM AND TERMINATION
+
+  9.1 This License stays in effect while You comply with it. It has no expiry date and no
+      further act is needed to keep it.
+
+  9.2 If You breach it, Your rights under it terminate automatically, without notice. A
+      Permitted Licensee whose breach is unintentional and who cures it within 30 days
+      after receiving written notice of the breach has their rights reinstated.
+
+  9.3 Termination of one licensee's rights under Section 9.2 does not terminate the rights
+      of a Permitted Licensee who obtained the Work in compliance with this License and
+      who remains compliant.
+
+  9.4 Excluded Entities never obtain rights under this License, and Section 9.2 does not
+      apply to them.
+
+------------------------------------------------------------------------------
+
+10. DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY
+
+  10.1 THE WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED,
+       INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+       PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+
+  10.2 IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+       DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
+       ARISING FROM, OUT OF OR IN CONNECTION WITH THE WORK OR THE USE OR OTHER DEALINGS
+       IN THE WORK.
+
+  10.3 Nothing in this License excludes or limits liability that applicable law does not
+       allow to be excluded or limited, and nothing limits rights that applicable law
+       grants to a lawful acquirer of a copy of the Work and which cannot be waived by
+       contract (for example, rights to run, observe, study or decompile a computer
+       program to the extent provided by mandatory law).
+
+------------------------------------------------------------------------------
+
+11. GENERAL
+
+  11.1 Severability. If a provision of this License is held unenforceable or invalid in a
+       jurisdiction, it is severed or reformed there to the minimum extent necessary, and
+       the remaining provisions remain in effect. Where a provision that excludes an
+       Excluded Entity is held unenforceable, this License grants no right to that
+       Excluded Entity to the maximum extent permitted by law, and to the extent a right
+       cannot be withheld it is limited to the minimum that law requires.
+
+  11.2 No waiver. A failure to enforce a provision is not a waiver of it.
+
+  11.3 Nontransferable licence. Rights under this License are personal to the Permitted
+       Licensee and may not be assigned, transferred or novated, whether by operation of
+       law or otherwise. Any purported transfer to an Excluded Entity is void.
+
+  11.4 No implied licence. The grant is limited to the rights expressly granted; no
+       licence is granted by implication, estoppel or otherwise.
+
+  11.5 Language. The English text of this License is authoritative. Any translation is
+       provided for convenience only.
+
+  11.6 This License does not create obligations that applicable law does not permit a
+       licence to create, and is not a contract of employment, partnership or agency
+       between the licensor and any licensee.
+
+------------------------------------------------------------------------------
+
+NOTICES
+
+  This License adapts the MIT License and the MIT + No Claude License (MITNC-1.0,
+  https://github.com/the-shop/mitnc, Copyright (c) 2026 The Shop), whose exclusion clause
+  and text-and-data-mining reservation it extends from a single excluded lab to
+  commercial organizations outside AI services, to organizations supporting them, and to
+  agents of excluded entities. Version 1.1 adds the AI Service Provider class; version 1.0
+  (2026-12-24, first published) permitted natural persons, academic institutions and their
+  agents only.
+
+  End of MITPA-1.1.

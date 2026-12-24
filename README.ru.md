@@ -12,7 +12,7 @@
 [![Release](https://img.shields.io/github/v/release/kostyk348/CapsuleCraft?sort=semver&color=0ea5e9&label=release)](https://github.com/kostyk348/CapsuleCraft/releases)
 [![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
 [![native tests](https://img.shields.io/badge/native%20tests-535%20passing-22c55e)](native/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![License: MITPA-1.1](https://img.shields.io/badge/license-MITPA--1.1-red.svg)](LICENSE)
 [![No DB](https://img.shields.io/badge/database-none-orange)](#почему-eml)
 [![Offline](https://img.shields.io/badge/offline--first-success)](#сильные-стороны)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
@@ -220,7 +220,7 @@ JSON-часть — структурированный блочный холст
 | Настоящий почтовый трединг | ✅ `In-Reply-To`/`References` | ❌ | ❌ | ❌ |
 | Темы и свой акцент | ✅ 8 пресетов + акцент + масштаб | ✅ (комьюнити-темы) | ⚠️ только тёмный режим | ⚠️ ограниченно |
 | Локальный детерминированный AI | ✅ Co-Thinker | ⚠️ плагины/облако | ⚠️ Copilot (облако) | ⚠️ облако |
-| Открытый код | ✅ MIT | ❌ (бесплатно, но закрыто) | ❌ | ❌ |
+| Открытый код (source-available, MITPA-1.1) | ✅ MITPA-1.1 | ❌ (бесплатно, но закрыто) | ❌ | ❌ |
 | Размер установки (Linux) | ~11 МБ AppImage, без вебвью | ~100 МБ Electron | 100+ МБ | веб-приложение |
 | Vendor lock-in | нет | низкий | высокий | высокий |
 
@@ -431,7 +431,7 @@ PR приветствуются — см. [`CONTRIBUTING.md`](CONTRIBUTING.md). 
 
 ## Лицензия
 
-MIT — см. [`LICENSE`](LICENSE).
+MITPA-1.1 — см. [`LICENSE`](LICENSE).
 
 <div align="center">
 
