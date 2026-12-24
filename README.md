@@ -15,7 +15,7 @@ back to Markdown with one command. Your files stay readable without the app.
 
 [![Release](https://img.shields.io/github/v/release/kostyk348/CapsuleCraft?sort=semver&color=0ea5e9&label=release)](https://github.com/kostyk348/CapsuleCraft/releases)
 [![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
-[![native tests](https://img.shields.io/badge/native%20tests-535%20passing-22c55e)](native/)
+[![native tests](https://img.shields.io/badge/native%20tests-592%20passing-22c55e)](native/)
 [![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
 [![No DB](https://img.shields.io/badge/database-none-orange)](#why-eml)
 [![Offline](https://img.shields.io/badge/offline--first-success)](#strengths)
@@ -128,6 +128,7 @@ to a single `native-appearance.json`.
   any preset, and an 80–140 % interface scale. Everything persists to
   `native-appearance.json` — copy one file to a new machine and the look follows.
 - **Studio workspace: project view, sidebar menu, saved views, bundles, templates (v2.15)** — `View::Project` dashboard for `.capsule` projects (meta, module tree, doc registry, tech debt, task summary, last indexed; re-index / verify / reveal / changed since index, empty state for plain vaults); undo now covers attachments and the page canvas; sidebar right-click / Menu-key context menu with Shift/Ctrl multi-select and bulk duplicate/pin/copy-link/export/delete (confirm with count); planning views stored as `view`-block `.eml` pages with a sidebar «Views» section; move/copy a page subtree between vaults and export/import zip bundles (unique ids, rewritten links, zip-slip guards); optional git history in the MIME viewer + «Commit vault» palette action (soft without git); user templates as pages in a `Templates` folder, listed and instantiated from the palette. Tests 429 → 535.
+- **Paste-to-blocks, tasks from email, canvas/table fixes (v2.16)** — Ctrl+V of structured Markdown/LLM/CSV/TSV (no field focused) becomes Capsule blocks (headings, todo lists, callouts, code fences, `$$…$$` math, pipe tables, CSV/TSV grids) via `importers/paste.rs` (200k chars, 5000×128); palette «Paste as blocks» forces conversion. `TodoItem` gains `parent`/`source`, nested subtasks render with cycle/orphan guards, the status menu adds «Add subtask», deleting a parent removes descendants; palette/Mail button «Create task from email» builds a linked task page (`source` = message id, `due` = today, `From: [[…]]` + body quote). Canvas stops deep-cloning JSON every frame (off-screen culling, decimated strokes, ~4.0 → ~2.9 ms/frame on a 150-node/2000-point headless debug bench); imported tables auto-fit the page width (40 px column floor, gap 4/6 px, up to ~20 columns at 960 px; wider sheets scroll horizontally). Tests 535 → 592.
 - **Documents, diagrams and formulas (v2.14)** — LaTeX math blocks
   (`latex-rust`, click-to-edit source + live preview), embedded PDF pages via
   the pdfium component, draw.io diagrams rendered natively (mxGraphModel XML
@@ -356,13 +357,14 @@ native/src/
 ```bash
 # native shell
 cd native
-cargo test          # 535 unit tests (+2 ignored)
+cargo test          # 592 unit tests (+2 ignored)
 ```
 
 ## Releases
 
 | Version | What | When |
 |---|---|---|
+| **v2.16.0** | **Paste-to-blocks & tasks out of email; canvas and table-fit fixes**: Ctrl+V structured Markdown/LLM/CSV/TSV → blocks (headings, todos, callouts, code, display math, pipe tables, CSV/TSV grids) + palette «Paste as blocks»; `TodoItem` `parent`/`source`, nested subtasks, «Add subtask», parent delete removes descendants; «Create task from email» creates a linked task page (source, due today, `From: [[…]]`, body quote); canvas per-frame JSON clones removed, off-screen culling, stroke decimation (~4.0 → ~2.9 ms/frame headless debug); imported tables auto-fit page width (40 px floor, up to ~20 cols at 960 px; wider scroll); PowerShell verify-release twin (#73), Markdown export example (#74), block-delete regression (#79). Tests 592 | 2026-12-24 |
 | **v2.15.0** | **Studio workspace**: `View::Project` project dashboard (`.capsule` index + IndexState + planning, re-index/verify/reveal/changed-since-index, empty state); undo for attachments and page canvas; sidebar context menu (right-click / Menu key) + Shift/Ctrl multi-select + bulk duplicate/pin/copy-link/export/delete via confirm; saved planning views as `.eml` pages with sidebar Views section; vault move/copy subtree + page bundle zip export/import; optional git history in MIME view + commit-vault palette action; user templates in `Templates/` listed in the palette; PDF search, Gantt drag/zoom, grid virtualization and conditional repaint. Tests 535 | 2026-12-23 |
 | **v2.14.0** | **Documents, diagrams, formulas**: native LaTeX math blocks (vendored `latex-rust` 3.0.3, click-to-edit source + live preview); embedded PDF page blocks (`pdf_embed`, pdfium pager/zoom, opens the viewer at the same page); draw.io diagrams rendered natively (mxGraphModel XML, arrows, labels, zoom, raw-XML fallback); DOCX and XLSX/XLS/XLSB/ODS import into native blocks / editable data-table blocks (5000×128 cap, original kept as an attachment, re-import replaces); one «Import document…» palette command + drag-and-drop; onboarding step 13; `docs/ROADMAP.md` Studio audit. Tests 429 | 2026-12-21 |
 | **v2.13.0** | **Everyday planning**: due-date reminders (`remindDaysBefore` in the task's `.eml`, Planning banner, `VALARM` in ICS); Hobonichi-style templates (day / week / month / year); `Ctrl+Shift+T` today page + `Ctrl+Alt+←/→` diary days; inbox capture to today (`Ctrl+Shift+I`), on-this-day, evening review, future letter, person page, month mood strip, reading mode (`Ctrl+Shift+R`), week export as one `.eml`; recurring tasks + snooze; OCR / voice / lock in the daily flow | 2026-12-17 |

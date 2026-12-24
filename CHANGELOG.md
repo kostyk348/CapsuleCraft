@@ -3,6 +3,22 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.16.0] — 2026-12-24 — Paste-to-blocks, tasks from email, canvas and table-fit fixes
+
+### Added
+- **Issue #80, phase 1 — paste-to-blocks** — `importers/paste.rs` parses structured clipboard text (Markdown/LLM output/CSV/TSV) into Capsule blocks: ATX headings, paragraphs, task lists → `todo_list`, blockquotes → `callout`, fenced code → `code_repl` (mermaid kept as a code language), display math `$$…$$`/`\[…\]` → `math`, pipe tables and standalone CSV/TSV → `data_grid_view` with inline rows. Limits: 200k chars, 5000 rows × 128 columns, `truncated` flag. Ctrl+V with no text field focused auto-detects structured text and appends blocks (undo + toast); plain text keeps normal egui paste. New palette command **Paste as blocks** forces conversion (falls back to one paragraph). Block parser covered by 18 unit tests.
+- **Issue #81 — tasks out of email and subtasks** — `TodoItem` gains `parent` (subtask) and `source` (origin page/message id); todo blocks render nested subtasks (depth clamp 8, cycles/orphans at top level), status menu gains **Add subtask** (RU/EN), deleting a parent removes its descendants; flat lists unchanged. New palette command and Mail-view button **Create task / Создать задачу** build a linked native task page: `todo_list` item with `due` = today (local date) and `source` = email message id (or file stem), plus `From: [[subject]]` paragraph and up to 400 chars of body text; opens the new page and persists it.
+- **Issue #73** — `scripts/verify-release.ps1`: PowerShell twin of `verify-release.sh` (PS 5.1 / pwsh 7), positional `<tag> [artifact]` or `-Tag/-Artifact`; downloads `SHA256SUMS.txt` + `.bundle`, runs `cosign verify-blob` with the workflow identity regexp and OIDC issuer, optional GPG check when `.asc` + `gpg` exist, verifies the artifact SHA-256, non-zero exit on failure; documented in `docs/SIGNING.md`.
+- **Issue #74** — `examples/export-to-markdown/`: standalone Python 3 stdlib `.eml` → Markdown example (recursive walk, RFC 2047 subjects, multipart, `canvas_state.json` blocks, `X-Capsule-Tags` front matter, collision-safe deterministic names, traversal guard), README with a real run, and a 3-page `sample-vault/` fixture.
+
+### Fixed
+- **Issue #79 (regression coverage)** — confirmed the v2.15.0 block-delete fix (`EditorAction::absorb` propagates `delete_block`; `confirm_delete_now` → `delete_block_now`) and added `confirming_block_delete_removes_the_block`.
+- **Canvas performance** — `draw_canvas_block` no longer deep-clones the whole `elements` array every frame (values are taken and restored, byte-identical JSON when unchanged); page-canvas mode takes `page_canvas` without per-frame clones; per-element `String` ids removed; off-screen nodes/strokes are culled before interaction/paint; arrow lookup uses a node map; ink strokes are decimated to a 0.75 px screen step and the in-progress stroke is mutated instead of cloned each frame; bounding box is computed once per frame. Headless debug benchmark (150 nodes, 20 visible, 19 arrows, 2000-point stroke): median ≈4.0 → ≈2.87 ms/frame.
+- **Imported tables / Excel fit the page** — adaptive `grid_cell_width` replaces the 70 px column floor: `max((available − 24 − gap·(cols−1)) / cols, 40)`, gap 6 px (<10 cols) or 4 px (≥10 cols), header/body/formula cells share the same width. At 960 px content width 20 columns fit without scrolling (30 columns keep horizontal scroll at the 40 px floor); 804 px fits 17, 600 px fits 13.
+
+### Tests
+- `cargo test --manifest-path native/Cargo.toml`: **592 passed, 0 failed, 2 ignored** (lib and bin; was 535 at v2.15.0). New coverage: 18 paste parser tests, nested subtasks/cycle/orphan tests, task-from-email builder + palette + Mail button tests, paste UI handler tests, canvas performance/culling/stroke/JSON-identity tests, grid width tests.
+
 ## [2.15.0] — 2026-12-23 — Studio workspace: project view, saved views, bundles, templates
 
 ### Added
