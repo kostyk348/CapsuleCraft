@@ -1,0 +1,85 @@
+From: Local user <user@capsuleos.local>
+To: CapsuleCraft Vault <vault@capsuleos.local>
+Subject: Welcome to CapsuleCraft
+Date: Mon, 26 Oct 2026 09:00:00 +0300
+Message-ID: <welcome@capsuleos.local>
+X-Capsule-Tags: start, capsulecraft
+X-Capsule-Status: Active
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY_ROOT_JLMQWTA37Z"
+
+--BOUNDARY_ROOT_JLMQWTA37Z
+Content-Type: multipart/alternative; boundary="BOUNDARY_PAYLOAD_1T421R7A4E"
+
+--BOUNDARY_PAYLOAD_1T421R7A4E
+Content-Type: application/json; name="canvas_state.json"
+Content-Disposition: inline; filename="canvas_state.json"
+
+{
+  "version": "1.0",
+  "generator": "CapsuleCraft Native egui prototype (Zero-DB Pure-MIME)",
+  "messageId": "<welcome@capsuleos.local>",
+  "subject": "Welcome to CapsuleCraft",
+  "tags": [
+    "start",
+    "capsulecraft"
+  ],
+  "blocks": [
+    {
+      "id": "blk_native_paragraph_573292653",
+      "type": "paragraph",
+      "data": {
+        "text": "Every page in this vault is a real .eml file on disk — open the folder in any mail client and your notes are simply emails."
+      }
+    },
+    {
+      "id": "blk_native_heading_15408414",
+      "type": "heading",
+      "data": {
+        "level": 2,
+        "text": "Where to look first"
+      }
+    },
+    {
+      "id": "blk_native_todo_list_94795050",
+      "type": "todo_list",
+      "data": {
+        "title": "First steps",
+        "items": [
+          {
+            "id": "item-1",
+            "text": "Skim the FAQ (F1) — storage and search explained",
+            "status": "todo"
+          },
+          {
+            "id": "item-2",
+            "text": "Press Ctrl+K and browse the command palette",
+            "status": "done"
+          },
+          {
+            "id": "item-3",
+            "text": "Open the graph view and follow a few links",
+            "status": "todo",
+            "priority": "high"
+          }
+        ]
+      }
+    },
+    {
+      "id": "blk_native_paragraph_792609428",
+      "type": "paragraph",
+      "data": {
+        "text": "The capsule payload lives in the `canvas_state.json` MIME part; this exporter renders it as Markdown and turns `X-Capsule-Tags` into YAML front matter. See [[Roadmap Q4 — release train]] for what ships next."
+      }
+    }
+  ]
+}
+
+--BOUNDARY_PAYLOAD_1T421R7A4E
+Content-Type: text/html; charset="utf-8"
+Content-Disposition: inline
+
+<!doctype html><html><head><meta charset="utf-8"><meta name="generator" content="CapsuleCraft Native"></head><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:720px;margin:32px auto;line-height:1.55;color:#23201c;background:#faf8f4;"><h1>Welcome to CapsuleCraft</h1><p>Every page in this vault is a real .eml file on disk — open the folder in any mail client and your notes are simply emails.</p><h2>Where to look first</h2><h3>First steps</h3><ul><li>☐ Skim the FAQ (F1) — storage and search explained</li><li>☑ Press Ctrl+K and browse the command palette</li><li>☐ Open the graph view and follow a few links</li></ul><p>The capsule payload lives in the `canvas_state.json` MIME part; this exporter renders it as Markdown and turns `X-Capsule-Tags` into YAML front matter. See [[Roadmap Q4 — release train]] for what ships next.</p><hr><p style="color:#8a8175;font-size:12px">Exported from CapsuleCraft Native · &lt;welcome@capsuleos.local&gt;</p></body></html>
+
+--BOUNDARY_PAYLOAD_1T421R7A4E--
+--BOUNDARY_ROOT_JLMQWTA37Z--

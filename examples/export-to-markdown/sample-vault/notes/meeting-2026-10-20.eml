@@ -1,0 +1,104 @@
+From: Local user <user@capsuleos.local>
+To: CapsuleCraft Vault <vault@capsuleos.local>
+Subject: =?UTF-8?B?0JLRgdGC0YDQtdGH0LA6INGB0LjQvdGF0YDQvtC90LjQt9Cw0YbQuNGPIHZhdWx0?=
+Date: Wed, 28 Oct 2026 16:45:00 +0300
+Message-ID: <meeting-2026-10-20@capsuleos.local>
+X-Capsule-Page-Parent: <roadmap-q4@capsuleos.local>
+References: <roadmap-q4@capsuleos.local>
+X-Capsule-Tags: meeting, sync
+X-Capsule-Status: Active
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="BOUNDARY_ROOT_3M2YUHACR7"
+
+--BOUNDARY_ROOT_3M2YUHACR7
+Content-Type: multipart/alternative; boundary="BOUNDARY_PAYLOAD_7L2PNJAF4P"
+
+--BOUNDARY_PAYLOAD_7L2PNJAF4P
+Content-Type: application/json; name="canvas_state.json"
+Content-Disposition: inline; filename="canvas_state.json"
+
+{
+  "version": "1.0",
+  "generator": "CapsuleCraft Native egui prototype (Zero-DB Pure-MIME)",
+  "messageId": "<meeting-2026-10-20@capsuleos.local>",
+  "subject": "=?UTF-8?B?0JLRgdGC0YDQtdGH0LA6INGB0LjQvdGF0YDQvtC90LjQt9Cw0YbQuNGPIHZhdWx0?=",
+  "tags": [
+    "meeting",
+    "sync"
+  ],
+  "blocks": [
+    {
+      "id": "blk_native_paragraph_694264619",
+      "type": "paragraph",
+      "data": {
+        "text": "Weekly sync about [[Roadmap Q4 — release train]]. Decisions and follow-ups below; the notes thread with the previous meeting via X-Capsule-Page-Parent, so the threads view shows the whole discussion."
+      }
+    },
+    {
+      "id": "blk_native_grid_1",
+      "type": "data_grid_view",
+      "data": {
+        "source_cid": "budget.xlsx@capsuleos",
+        "sheet": "Q4",
+        "rows": [
+          [
+            "Item",
+            "Owner",
+            "Due"
+          ],
+          [
+            "Rotate IMAP app password",
+            "ops",
+            "2026-11-12"
+          ],
+          [
+            "Draft migration chapter",
+            "docs",
+            "2026-11-20"
+          ],
+          [
+            "Review | approve",
+            "both",
+            "2026-11-24"
+          ]
+        ]
+      }
+    },
+    {
+      "id": "blk_native_todo_list_65752091",
+      "type": "todo_list",
+      "data": {
+        "title": "Follow-ups",
+        "items": [
+          {
+            "id": "item-1",
+            "text": "Rotate the IMAP app password before the audit",
+            "status": "todo",
+            "due": "2026-11-12"
+          },
+          {
+            "id": "item-2",
+            "text": "Draft the data-migration chapter for the FAQ",
+            "status": "todo"
+          }
+        ]
+      }
+    },
+    {
+      "id": "blk_native_paragraph_623740907",
+      "type": "paragraph",
+      "data": {
+        "text": "Action items from last week are done except the Dovecot audit — that one slipped into December."
+      }
+    }
+  ]
+}
+
+--BOUNDARY_PAYLOAD_7L2PNJAF4P
+Content-Type: text/html; charset="utf-8"
+Content-Disposition: inline
+
+<!doctype html><html><head><meta charset="utf-8"><meta name="generator" content="CapsuleCraft Native"></head><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:720px;margin:32px auto;line-height:1.55;color:#23201c;background:#faf8f4;"><h1>=?UTF-8?B?0JLRgdGC0YDQtdGH0LA6INGB0LjQvdGF0YDQvtC90LjQt9Cw0YbQuNGPIHZhdWx0?=</h1><p>Weekly sync about [[Roadmap Q4 — release train]]. Decisions and follow-ups below; the notes thread with the previous meeting via X-Capsule-Page-Parent, so the threads view shows the whole discussion.</p><p><em>[data_grid_view block — open in CapsuleCraft web for its canvas]</em></p><h3>Follow-ups</h3><ul><li>☐ Rotate the IMAP app password before the audit</li><li>☐ Draft the data-migration chapter for the FAQ</li></ul><p>Action items from last week are done except the Dovecot audit — that one slipped into December.</p><hr><p style="color:#8a8175;font-size:12px">Exported from CapsuleCraft Native · &lt;meeting-2026-10-20@capsuleos.local&gt;</p></body></html>
+
+--BOUNDARY_PAYLOAD_7L2PNJAF4P--
+--BOUNDARY_ROOT_3M2YUHACR7--
