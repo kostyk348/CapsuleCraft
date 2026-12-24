@@ -151,6 +151,10 @@ pub fn canvas_fit_view(elements: &[Value], canvas_size: Vec2) -> CanvasView {
     let Some(bbox) = content_bbox(elements) else {
         return CanvasView::identity();
     };
+    fit_view_to_bbox(bbox, canvas_size)
+}
+
+fn fit_view_to_bbox(bbox: Rect, canvas_size: Vec2) -> CanvasView {
     let pad = 20.0;
     let avail = (canvas_size - Vec2::splat(pad * 2.0)).max(Vec2::splat(40.0));
     let zoom = (avail.x / bbox.width().max(1.0))
@@ -171,7 +175,17 @@ pub fn canvas_open_view(elements: &[Value], stored: CanvasView, canvas_size: Vec
     if stored != CanvasView::identity() {
         return stored;
     }
-    let Some(bbox) = content_bbox(elements) else {
+    open_view_from_bbox(content_bbox(elements), stored, canvas_size)
+}
+
+/// Same decision as `canvas_open_view` with the bbox already computed, so a
+/// frame can share one `content_bbox` scan between the open-view probe and
+/// the minimap.
+fn open_view_from_bbox(bbox: Option<Rect>, stored: CanvasView, canvas_size: Vec2) -> CanvasView {
+    if stored != CanvasView::identity() {
+        return stored;
+    }
+    let Some(bbox) = bbox else {
         return stored;
     };
     let visible = Rect::from_min_max(
@@ -181,7 +195,7 @@ pub fn canvas_open_view(elements: &[Value], stored: CanvasView, canvas_size: Vec
     if visible.intersects(bbox) {
         stored
     } else {
-        canvas_fit_view(elements, canvas_size)
+        fit_view_to_bbox(bbox, canvas_size)
     }
 }
 
@@ -306,6 +320,50 @@ fn ink_points(element: &Value) -> Vec<Pos2> {
         .unwrap_or_default()
 }
 
+/// Minimum screen-space distance between two kept polyline points. A
+/// freehand stroke can hold thousands of world points; at zoom-out many land
+/// on the same pixel, so dropping points closer than this keeps the drawn
+/// line identical to the eye while shrinking egui's tessellation work.
+const INK_MIN_SCREEN_STEP: f32 = 0.75;
+
+/// Screen-space decimation for a polyline: keeps the first point, each point
+/// at least `INK_MIN_SCREEN_STEP` away from the last kept one, and the exact
+/// final point so the stroke still ends where the pointer did.
+fn decimate_polyline(points: impl IntoIterator<Item = Pos2>) -> Vec<Pos2> {
+    let mut out: Vec<Pos2> = Vec::new();
+    let mut last_raw: Option<Pos2> = None;
+    for p in points {
+        last_raw = Some(p);
+        match out.last() {
+            Some(last) if (*last - p).length() < INK_MIN_SCREEN_STEP => {}
+            _ => out.push(p),
+        }
+    }
+    if let Some(raw) = last_raw {
+        if out.last() != Some(&raw) {
+            out.push(raw);
+        }
+    }
+    out
+}
+
+/// Screen-space points of an ink element, decimated for painting.
+fn ink_screen_points(element: &Value, view: &CanvasView, origin: Pos2) -> Vec<Pos2> {
+    let base = element_rect(element).min;
+    let points = element
+        .get("points")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(move |p| {
+            let pair = p.as_array()?;
+            let x = pair.first()?.as_f64()? as f32;
+            let y = pair.get(1)?.as_f64()? as f32;
+            Some(origin + view.world_to_screen(base + vec2(x, y)).to_vec2())
+        });
+    decimate_polyline(points)
+}
+
 /// Undo-snapshot, spawn at the visible center, append, flag the change.
 fn add_element(
     ui: &mut Ui,
@@ -324,7 +382,9 @@ fn add_element(
 }
 
 fn undo_key(block_id: &str) -> egui::Id {
-    egui::Id::new(("canvas-undo", block_id.to_string()))
+    // `&str` hashes exactly like the old owned `String`, so existing stored
+    // stacks are found without allocating a key every call.
+    egui::Id::new(("canvas-undo", block_id))
 }
 
 /// Snapshot the current element list so the next undo returns here. Capped so
@@ -362,12 +422,14 @@ fn element_rect(element: &Value) -> Rect {
     Rect::from_min_size(pos2(x, y), vec2(width, height))
 }
 
+/// Borrowed element id: used on every frame for egui ids and lookups so the
+/// hot path never allocates a `String` per element.
+fn element_id_ref(element: &Value) -> &str {
+    element.get("id").and_then(Value::as_str).unwrap_or("")
+}
+
 fn element_id(element: &Value) -> String {
-    element
-        .get("id")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string()
+    element_id_ref(element).to_string()
 }
 
 /// Ids of nodes whose rect intersects the marquee, in element order. Arrows
@@ -383,8 +445,8 @@ fn element_ids_in_rect(elements: &[Value], marquee: Rect) -> Vec<String> {
 /// Removes the doomed elements and every arrow that pointed at them.
 fn prune_elements(elements: &mut Vec<Value>, doomed: &[String]) {
     elements.retain(|element| {
-        let id = element_id(element);
-        if doomed.contains(&id) {
+        let id = element_id_ref(element);
+        if doomed.iter().any(|d| d == id) {
             return false;
         }
         if node_kind(element) == "arrow" {
@@ -401,7 +463,7 @@ fn prune_elements(elements: &mut Vec<Value>, doomed: &[String]) {
 fn find_node<'a>(elements: &'a [Value], id: &str) -> Option<&'a Value> {
     elements
         .iter()
-        .find(|element| is_node(element) && element_id(element) == id)
+        .find(|element| is_node(element) && element_id_ref(element) == id)
 }
 
 /// The id of the topmost node containing `pos` (later elements draw on top).
@@ -446,6 +508,26 @@ fn shape_anchor(kind: &str, rect: Rect, toward: Pos2) -> Pos2 {
     }
 }
 
+/// Endpoints of an arrow given its two resolved nodes.
+fn endpoints_between(from: &Value, to: &Value) -> (Pos2, Pos2) {
+    let from_rect = element_rect(from);
+    let to_rect = element_rect(to);
+    (
+        shape_anchor(node_kind(from), from_rect, to_rect.center()),
+        shape_anchor(node_kind(to), to_rect, from_rect.center()),
+    )
+}
+
+/// Node lookup table for per-frame arrow passes: one O(n) scan instead of
+/// two linear `find_node` scans per arrow.
+fn node_lookup(elements: &[Value]) -> std::collections::HashMap<&str, &Value> {
+    elements
+        .iter()
+        .filter(|element| is_node(element))
+        .map(|element| (element_id_ref(element), element))
+        .collect()
+}
+
 /// World-space endpoints of an arrow, recomputed from the node rects.
 fn edge_endpoints(elements: &[Value], edge: &Value) -> Option<(Pos2, Pos2)> {
     let from = find_node(
@@ -456,12 +538,7 @@ fn edge_endpoints(elements: &[Value], edge: &Value) -> Option<(Pos2, Pos2)> {
         elements,
         edge.get("to").and_then(Value::as_str).unwrap_or(""),
     )?;
-    let from_rect = element_rect(from);
-    let to_rect = element_rect(to);
-    Some((
-        shape_anchor(node_kind(from), from_rect, to_rect.center()),
-        shape_anchor(node_kind(to), to_rect, from_rect.center()),
-    ))
+    Some(endpoints_between(from, to))
 }
 
 /// Shortest distance from `p` to the segment `a..b`.
@@ -509,6 +586,26 @@ fn paint_arrowhead(painter: &egui::Painter, tip: Pos2, from: Pos2, color: Color3
     ));
 }
 
+/// Screen rect of a node (world rect through `view`) clipped to the canvas
+/// viewport, or `None` when the node is off-screen or under 4px visible —
+/// the cull test for per-element interaction/paint work. Hit-testing helpers
+/// (`node_id_at`, `edge_id_at`, marquee) still see every element.
+fn visible_screen_rect(world_rect: Rect, view: &CanvasView, canvas_rect: Rect) -> Option<Rect> {
+    let full = Rect::from_min_size(
+        canvas_rect.min + view.world_to_screen(world_rect.min).to_vec2(),
+        world_rect.size() * view.zoom,
+    );
+    if !full.intersects(canvas_rect) {
+        return None;
+    }
+    let visible = full.intersect(canvas_rect);
+    if visible.width() < 4.0 || visible.height() < 4.0 {
+        None
+    } else {
+        Some(visible)
+    }
+}
+
 pub fn draw_canvas_block(
     ui: &mut Ui,
     block: &mut Value,
@@ -526,13 +623,20 @@ pub fn draw_canvas_block(
         .and_then(Value::as_str)
         .unwrap_or("canvas")
         .to_string();
-    let mut elements: Vec<Value> = block
-        .get("data")
-        .and_then(|data| data.get("elements"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    // Move the element list out of the block for the duration of the draw
+    // instead of deep-cloning every `Value` (a long freehand stroke is
+    // thousands of JSON numbers) on every frame. Restored byte-identical at
+    // the end when unchanged; the `had_elements` flag distinguishes "key was
+    // already an array" from a block that never had one.
+    let had_elements = matches!(block.pointer("/data/elements"), Some(Value::Array(_)));
+    let mut elements: Vec<Value> = match block.pointer_mut("/data/elements") {
+        Some(Value::Array(array)) => std::mem::take(array),
+        _ => Vec::new(),
+    };
     let mut view = CanvasView::from_data(block.get("data"));
+    // One content-bbox scan per frame is shared by the open-view probe and
+    // the minimap; recomputed only if the element list actually changed.
+    let initial_bbox = content_bbox(&elements);
     let mut view_changed = false;
     let mut snap = block
         .get("data")
@@ -546,7 +650,7 @@ pub fn draw_canvas_block(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut pen_changed = false;
-    let rect_key = egui::Id::new(("canvas-rect", block_id.clone()));
+    let rect_key = egui::Id::new(("canvas-rect", block_id.as_str()));
 
     Frame::new()
         .fill(theme::sunken())
@@ -737,13 +841,13 @@ pub fn draw_canvas_block(
             });
             ui.add_space(8.0);
 
-            let selection_key = egui::Id::new(("canvas-selection", block_id.clone()));
-            let marquee_key = egui::Id::new(("canvas-marquee", block_id.clone()));
-            let ink_key = egui::Id::new(("canvas-ink", block_id.clone()));
-            let pan_key = egui::Id::new(("canvas-pan", block_id.clone()));
-            let edit_key = egui::Id::new(("canvas-edit", block_id.clone()));
-            let edit_focus_key = egui::Id::new(("canvas-edit-focus", block_id.clone()));
-            let draft_key = egui::Id::new(("canvas-draft", block_id.clone()));
+            let selection_key = egui::Id::new(("canvas-selection", block_id.as_str()));
+            let marquee_key = egui::Id::new(("canvas-marquee", block_id.as_str()));
+            let ink_key = egui::Id::new(("canvas-ink", block_id.as_str()));
+            let pan_key = egui::Id::new(("canvas-pan", block_id.as_str()));
+            let edit_key = egui::Id::new(("canvas-edit", block_id.as_str()));
+            let edit_focus_key = egui::Id::new(("canvas-edit-focus", block_id.as_str()));
+            let draft_key = egui::Id::new(("canvas-draft", block_id.as_str()));
             // Page mode ("Страница | Канвас") asks for the whole content
             // height via data.height; the block default stays 300.
             let canvas_height = block
@@ -831,11 +935,19 @@ pub fn draw_canvas_block(
 
             // A reopened page shows its saved (or identity) viewport; when
             // the content lives entirely off that first screen, jump to it
-            // once instead of staring at an empty grid.
-            let open_view = canvas_open_view(&elements, view, canvas_rect.size());
-            if open_view != view {
-                view = open_view;
-                view_changed = true;
+            // once instead of staring at an empty grid. A non-identity view
+            // returns immediately inside, so only probe the identity case.
+            if view == CanvasView::identity() {
+                let bbox_now = if changed {
+                    content_bbox(&elements)
+                } else {
+                    initial_bbox
+                };
+                let open_view = open_view_from_bbox(bbox_now, view, canvas_rect.size());
+                if open_view != view {
+                    view = open_view;
+                    view_changed = true;
+                }
             }
 
             // --- grid in world space, one legible ladder step per zoom ---
@@ -985,25 +1097,29 @@ pub fn draw_canvas_block(
             if pen_on && canvas_resp.dragged_by(PointerButton::Primary) {
                 if let Some(local) = canvas_resp.interact_pointer_pos() {
                     let world = view.screen_to_world(local - canvas_rect.min.to_vec2());
-                    let mut stroke = ui
-                        .data(|data| data.get_temp::<Vec<[f32; 2]>>(ink_key))
-                        .unwrap_or_default();
-                    // Decimate: a point only when the cursor moved far enough
-                    // on screen, so a slow wiggle does not bloat the JSON.
-                    let far_enough = match stroke.last() {
-                        Some(last) => (world - pos2(last[0], last[1])).length() * view.zoom > 1.5,
-                        None => true,
-                    };
-                    if far_enough {
-                        stroke.push([world.x, world.y]);
-                        ui.data_mut(|data| data.insert_temp(ink_key, stroke));
-                    }
+                    // Mutate the temp stroke in place: cloning the growing
+                    // Vec out and back on every drag frame was O(n) per frame.
+                    ui.data_mut(|data| {
+                        let stroke: &mut Vec<[f32; 2]> = data
+                            .get_temp_mut_or_insert_with(ink_key, Vec::new);
+                        // Decimate: a point only when the cursor moved far enough
+                        // on screen, so a slow wiggle does not bloat the JSON.
+                        let far_enough = match stroke.last() {
+                            Some(last) => {
+                                (world - pos2(last[0], last[1])).length() * view.zoom > 1.5
+                            }
+                            None => true,
+                        };
+                        if far_enough {
+                            stroke.push([world.x, world.y]);
+                        }
+                    });
                 }
             }
             if pen_on && canvas_resp.drag_stopped() {
-                let stroke: Vec<[f32; 2]> =
-                    ui.data(|data| data.get_temp(ink_key)).unwrap_or_default();
-                ui.data_mut(|data| data.remove_temp::<Vec<[f32; 2]>>(ink_key));
+                let stroke: Vec<[f32; 2]> = ui
+                    .data_mut(|data| data.remove_temp::<Vec<[f32; 2]>>(ink_key))
+                    .unwrap_or_default();
                 if !stroke.is_empty() {
                     push_undo(ui, &block_id, &elements);
                     let points: Vec<Pos2> = stroke.iter().map(|p| pos2(p[0], p[1])).collect();
@@ -1016,10 +1132,11 @@ pub fn draw_canvas_block(
                 // Live preview of the stroke being drawn.
                 let draft: Vec<[f32; 2]> =
                     ui.data(|data| data.get_temp(ink_key)).unwrap_or_default();
-                let screen: Vec<Pos2> = draft
-                    .iter()
-                    .map(|p| canvas_rect.min + view.world_to_screen(pos2(p[0], p[1])).to_vec2())
-                    .collect();
+                let screen = decimate_polyline(
+                    draft
+                        .iter()
+                        .map(|p| canvas_rect.min + view.world_to_screen(pos2(p[0], p[1])).to_vec2()),
+                );
                 let width = (2.0 * view.zoom).max(1.0);
                 if screen.len() > 1 {
                     painter.add(Shape::line(screen, Stroke::new(width, theme::ink())));
@@ -1057,25 +1174,23 @@ pub fn draw_canvas_block(
                     continue;
                 }
                 let world_rect = element_rect(&elements[index]);
-                let screen_rect = Rect::from_min_size(
-                    canvas_rect.min + view.world_to_screen(world_rect.min).to_vec2(),
-                    world_rect.size() * view.zoom,
-                )
-                .intersect(canvas_rect);
-                if screen_rect.width() < 4.0 || screen_rect.height() < 4.0 {
+                // Cull off-screen nodes before any interaction, id or paint
+                // work: large boards keep most nodes outside the viewport.
+                let Some(screen_rect) = visible_screen_rect(world_rect, &view, canvas_rect) else {
                     continue;
-                }
-                let id = element_id(&elements[index]);
-                let kind = node_kind(&elements[index]).to_string();
+                };
+                // Borrowed id/kind: no per-element String clone on the hot path.
+                let id = element_id_ref(&elements[index]);
+                let kind = node_kind(&elements[index]);
                 let response = ui.interact(
                     screen_rect,
-                    egui::Id::new(("canvas-element", block_id.clone(), id.clone())),
+                    egui::Id::new(("canvas-element", block_id.as_str(), id)),
                     Sense::click_and_drag(),
                 );
                 if response.drag_started() {
                     push_undo(ui, &block_id, &elements);
-                    if !next_selection.contains(&id) {
-                        next_selection = vec![id.clone()];
+                    if !next_selection.iter().any(|selected| selected == id) {
+                        next_selection = vec![id.to_string()];
                     }
                 }
                 if response.dragged() {
@@ -1084,7 +1199,7 @@ pub fn draw_canvas_block(
                 if response.clicked() {
                     // A page node is a wiki-link: clicking an already
                     // selected one opens the target page.
-                    if kind == "page" && selection.contains(&id) {
+                    if kind == "page" && selection.iter().any(|selected| selected == id) {
                         let target = elements[index]
                             .get("text")
                             .and_then(Value::as_str)
@@ -1095,7 +1210,7 @@ pub fn draw_canvas_block(
                             navigate = Some(target);
                         }
                     }
-                    next_selection = vec![id.clone()];
+                    next_selection = vec![id.to_string()];
                 }
                 if response.double_clicked() {
                     // A picture opens the viewer; other nodes edit their text.
@@ -1104,13 +1219,13 @@ pub fn draw_canvas_block(
                             *op = Some(BlockOp::OpenViewer(attachment.cid.clone()));
                         }
                     } else if kind != "ink" {
-                        edit_id = Some(id.clone());
+                        edit_id = Some(id.to_string());
                         edit_wants_focus = true;
                     }
                 }
 
-                let is_selected = selection.contains(&id);
-                let (fill, stroke) = match kind.as_str() {
+                let is_selected = selection.iter().any(|selected| selected == id);
+                let (fill, stroke) = match kind {
                     "rectangle" | "diamond" | "rounded" => (theme::wash(), theme::line_strong()),
                     "text" => (Color32::TRANSPARENT, theme::fade(theme::line(), 0.0)),
                     "page" => (theme::wash(), theme::accent()),
@@ -1185,11 +1300,9 @@ pub fn draw_canvas_block(
                     }
                 } else if kind == "ink" {
                     // Freehand stroke: a polyline through the element's
-                    // points; a single-click stroke renders as a dot.
-                    let mut screen: Vec<Pos2> = ink_points(&elements[index])
-                        .iter()
-                        .map(|p| canvas_rect.min + view.world_to_screen(*p).to_vec2())
-                        .collect();
+                    // points, screen-decimated and clipped; a single-click
+                    // stroke renders as a dot.
+                    let screen = ink_screen_points(&elements[index], &view, canvas_rect.min);
                     let width = (2.0 * view.zoom).max(1.0);
                     let color = if is_selected {
                         theme::accent_ink()
@@ -1198,8 +1311,8 @@ pub fn draw_canvas_block(
                     };
                     if screen.len() > 1 {
                         painter.add(Shape::line(screen, Stroke::new(width, color)));
-                    } else if let Some(p) = screen.pop() {
-                        painter.circle_filled(p, width, color);
+                    } else if let Some(p) = screen.first() {
+                        painter.circle_filled(*p, width, color);
                     }
                 } else if kind == "diamond" {
                     let c = screen_rect.center();
@@ -1255,8 +1368,7 @@ pub fn draw_canvas_block(
                 let text = elements[index]
                     .get("text")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                    .unwrap_or("");
                 painter.text(
                     screen_rect.min + vec2(8.0, 7.0) * view.zoom,
                     Align2::LEFT_TOP,
@@ -1276,7 +1388,7 @@ pub fn draw_canvas_block(
                     let port_center = pos2(screen_rect.right(), screen_rect.center().y);
                     let port = ui.interact(
                         Rect::from_center_size(port_center, vec2(16.0, 16.0)),
-                        egui::Id::new(("canvas-port", block_id.clone(), id.clone())),
+                        egui::Id::new(("canvas-port", block_id.as_str(), id)),
                         Sense::drag(),
                     );
                     if port.hovered() {
@@ -1289,7 +1401,7 @@ pub fn draw_canvas_block(
                     if port.drag_started() {
                         let local = port.interact_pointer_pos().unwrap_or(port_center)
                             - canvas_rect.min.to_vec2();
-                        edge_draft = Some((id.clone(), view.screen_to_world(local)));
+                        edge_draft = Some((id.to_string(), view.screen_to_world(local)));
                     }
                     if port.dragged() {
                         if let Some(draft) = edge_draft.as_mut() {
@@ -1330,7 +1442,11 @@ pub fn draw_canvas_block(
             if let Some(delta) = group_delta {
                 let affected = next_selection.clone();
                 for element in elements.iter_mut() {
-                    if affected.contains(&element_id(element)) && is_node(element) {
+                    let selected = is_node(element)
+                        && affected
+                            .iter()
+                            .any(|id| id == element_id_ref(element));
+                    if selected {
                         let rect = element_rect(element);
                         let (nx, ny) = if snap {
                             (
@@ -1348,8 +1464,26 @@ pub fn draw_canvas_block(
             }
 
             // --- arrows on top of the nodes, labels included ---
+            // One node lookup table for the whole pass: `edge_endpoints`
+            // would linearly scan all elements twice per arrow.
+            let has_arrows = elements.iter().any(|e| node_kind(e) == "arrow");
+            let nodes: std::collections::HashMap<&str, &Value> = if has_arrows {
+                node_lookup(&elements)
+            } else {
+                std::collections::HashMap::new()
+            };
             for edge in elements.iter().filter(|e| node_kind(e) == "arrow") {
-                let Some((a_world, b_world)) = edge_endpoints(&elements, edge) else {
+                let Some((a_world, b_world)) = edge
+                    .get("from")
+                    .and_then(Value::as_str)
+                    .and_then(|id| nodes.get(id).copied())
+                    .zip(
+                        edge.get("to")
+                            .and_then(Value::as_str)
+                            .and_then(|id| nodes.get(id).copied()),
+                    )
+                    .map(|(from, to)| endpoints_between(from, to))
+                else {
                     continue;
                 };
                 let a = canvas_rect.min + view.world_to_screen(a_world).to_vec2();
@@ -1361,7 +1495,7 @@ pub fn draw_canvas_block(
                 {
                     continue;
                 }
-                let is_selected = selection.contains(&element_id(edge));
+                let is_selected = selection.iter().any(|s| s == element_id_ref(edge));
                 let color = if is_selected {
                     theme::accent_ink()
                 } else {
@@ -1416,7 +1550,12 @@ pub fn draw_canvas_block(
 
             // --- minimap: content box, viewport, click-to-navigate ---
             let node_count = elements.iter().filter(|e| is_node(e)).count();
-            if let Some(bbox) = content_bbox(&elements) {
+            let bbox_now = if changed {
+                content_bbox(&elements)
+            } else {
+                initial_bbox
+            };
+            if let Some(bbox) = bbox_now {
                 if node_count >= 1 {
                     let mm_size = vec2(130.0, 90.0);
                     let mm_rect = Rect::from_min_size(
@@ -1443,7 +1582,10 @@ pub fn draw_canvas_block(
                         for element in elements.iter().filter(|e| is_node(e)) {
                             let rect = element_rect(element);
                             let mm_node = Rect::from_min_max(to_mm(rect.min), to_mm(rect.max));
-                            let color = if selection.contains(&element_id(element)) {
+                            let color = if selection
+                                .iter()
+                                .any(|s| s == element_id_ref(element))
+                            {
                                 theme::accent_ink()
                             } else {
                                 theme::fade(theme::ink(), 0.45)
@@ -1462,7 +1604,7 @@ pub fn draw_canvas_block(
                         );
                         let mm_resp = ui.interact(
                             mm_rect,
-                            egui::Id::new(("canvas-minimap", block_id.clone())),
+                            egui::Id::new(("canvas-minimap", block_id.as_str())),
                             Sense::click_and_drag(),
                         );
                         if mm_resp.clicked() || mm_resp.dragged() || mm_resp.drag_started() {
@@ -1603,7 +1745,10 @@ pub fn draw_canvas_block(
             });
         });
 
-    if changed {
+    // Always put the elements back: the block is never left holding the
+    // temporary null from `mem::take`, even when nothing changed. When
+    // unchanged this writes back the very same `Value`s (identical JSON).
+    if changed || had_elements {
         block["data"]["elements"] = Value::Array(elements);
     }
     if view_changed {
@@ -2290,5 +2435,388 @@ mod ink_tests {
             });
             out.textures_delta.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+    use egui::{Event, PointerButton};
+
+    /// 150 nodes (20 visible, the rest far off-screen), 19 arrows between
+    /// visible nodes and one long freehand stroke crossing the viewport.
+    fn large_canvas_block(nodes: usize, stroke_points: usize) -> Value {
+        let mut elements = Vec::new();
+        for i in 0..nodes {
+            let (x, y) = if i < 20 {
+                (20.0 + (i % 5) as f64 * 150.0, 20.0 + (i / 5) as f64 * 120.0)
+            } else {
+                (2000.0 + (i % 15) as f64 * 180.0, 2000.0 + (i / 15) as f64 * 140.0)
+            };
+            elements.push(json!({
+                "id": format!("n{i}"),
+                "type": "sticky",
+                "x": x, "y": y, "width": 100.0, "height": 80.0,
+                "text": format!("Node {i}"),
+                "color": ""
+            }));
+        }
+        for i in 0..19 {
+            elements.push(json!({
+                "id": format!("a{i}"), "type": "arrow",
+                "from": format!("n{i}"), "to": format!("n{}", i + 1), "label": ""
+            }));
+        }
+        let points: Vec<Value> = (0..stroke_points)
+            .map(|i| {
+                let t = i as f64;
+                json!([(t * 0.13).sin() * 40.0 + 40.0, t * 0.05])
+            })
+            .collect();
+        let height = (stroke_points as f64 * 0.05).max(1.0);
+        elements.push(json!({
+            "id": "ink0", "type": "ink", "x": 100.0, "y": 400.0,
+            "width": 80.0, "height": height,
+            "points": points, "color": "", "text": ""
+        }));
+        json!({
+            "id": "big-canvas",
+            "type": "interactive_canvas",
+            "data": { "elements": elements, "height": 600.0, "pen": false }
+        })
+    }
+
+    fn screen() -> Rect {
+        Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))
+    }
+
+    fn raw_with(events: Vec<Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(screen()),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn draw_once(ctx: &egui::Context, block: &mut Value, raw: egui::RawInput) -> bool {
+        let mut changed = false;
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::new("perf-canvas-test"))
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(ctx, |ui| {
+                    let mut op: Option<BlockOp> = None;
+                    changed = draw_canvas_block(ui, block, &[], crate::i18n::Locale::En, &mut op);
+                });
+        });
+        out.textures_delta.clear();
+        changed
+    }
+
+    fn timed_frames(block: &mut Value, ctx: &egui::Context, passes: usize) -> (Vec<bool>, f64) {
+        let started = std::time::Instant::now();
+        let results: Vec<bool> = (0..passes)
+            .map(|_| draw_once(ctx, block, raw_with(vec![])))
+            .collect();
+        let ms = started.elapsed().as_secs_f64() * 1000.0 / passes.max(1) as f64;
+        (results, ms)
+    }
+
+    /// Draw idle frames until the canvas rect stops moving (egui's auto-sized
+    /// Area settles its width over the first passes) and return the stable
+    /// rect — event coordinates must be computed against a settled layout.
+    fn stable_canvas_rect(ctx: &egui::Context, block: &mut Value, block_id: &str) -> Rect {
+        let key = egui::Id::new(("canvas-rect", block_id));
+        let mut prev: Option<Rect> = None;
+        for _ in 0..8 {
+            draw_once(ctx, block, raw_with(vec![]));
+            let now: Option<Rect> = ctx.data(|d| d.get_temp(key));
+            if now.is_some() && now == prev {
+                return now.expect("canvas rect");
+            }
+            prev = now;
+        }
+        prev.expect("canvas rect must stabilise")
+    }
+
+    /// Large board: idle frame is fast, reports no change and leaves the block
+    /// JSON byte-identical (elements taken out and restored, never cloned).
+    #[test]
+    fn perf_large_canvas_idle_frame() {
+        let mut block = large_canvas_block(150, 2000);
+        let before = block.clone();
+        let ctx = egui::Context::default();
+        // Warm-up pass (font atlas, first-frame caches), not timed.
+        let warm = draw_once(&ctx, &mut block, raw_with(vec![]));
+        assert!(!warm, "idle frame must not report a change");
+        let (results, per_frame) = timed_frames(&mut block, &ctx, 5);
+        println!("perf_large_canvas_idle_frame: {per_frame:.2} ms/frame");
+        assert!(
+            results.iter().all(|c| !*c),
+            "idle frames must not report a change"
+        );
+        assert_eq!(block, before, "idle draw must leave the block JSON byte-identical");
+        assert!(per_frame < 60.0, "frame too slow: {per_frame:.2} ms");
+    }
+
+    /// Long block JSON stays identical over repeated idle frames even for a
+    /// block without an `elements` key (must not grow one) and with it.
+    #[test]
+    fn idle_draw_restores_elements_without_adding_the_key() {
+        let ctx = egui::Context::default();
+        let mut without = json!({
+            "id": "no-elements", "type": "interactive_canvas",
+            "data": { "snap": false, "height": 400.0 }
+        });
+        let before_without = without.clone();
+        assert!(!draw_once(&ctx, &mut without, raw_with(vec![])));
+        assert_eq!(without, before_without, "no elements key must appear");
+
+        let mut with = json!({
+            "id": "with-elements", "type": "interactive_canvas",
+            "data": { "elements": [], "height": 400.0, "view": { "x": -20.0, "y": 10.0, "zoom": 1.5 } }
+        });
+        let before_with = with.clone();
+        assert!(!draw_once(&ctx, &mut with, raw_with(vec![])));
+        assert_eq!(with, before_with);
+    }
+
+    /// A click on a visible node selects it even when 130 other nodes sit far
+    /// off-screen and are culled from per-element interaction.
+    #[test]
+    fn click_selects_visible_node_among_many_offscreen() {
+        let mut block = large_canvas_block(150, 2000);
+        // Keep only one known node at the origin area for an easy click.
+        block["data"]["elements"] = json!([{
+            "id": "target", "type": "sticky", "x": 20.0, "y": 20.0,
+            "width": 100.0, "height": 80.0, "text": "Click me", "color": ""
+        }]);
+        let mut offscreen = Vec::new();
+        for i in 0..130 {
+            let x = 3000.0 + (i % 10) as f64 * 160.0;
+            let y = 3000.0 + (i / 10) as f64 * 140.0;
+            offscreen.push(json!({
+                "id": format!("far{i}"), "type": "sticky", "x": x, "y": y,
+                "width": 100.0, "height": 80.0, "text": "far", "color": ""
+            }));
+        }
+        block["data"]["elements"]
+            .as_array_mut()
+            .unwrap()
+            .extend(offscreen);
+
+        let ctx = egui::Context::default();
+        // Settle the layout (the view stays identity because the visible node
+        // intersects the viewport) and read the stable canvas rect.
+        let canvas_rect = stable_canvas_rect(&ctx, &mut block, "big-canvas");
+        // Node center in screen coordinates: node at world (20,20), size
+        // 100x80, identity view => local (70,60).
+        let click = canvas_rect.min + vec2(70.0, 60.0);
+
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        // Separate move / press / release frames, like egui's own test harness.
+        draw_once(&ctx, &mut block, raw_with(vec![Event::PointerMoved(click)]));
+        draw_once(&ctx, &mut block, raw_with(vec![button(click, true)]));
+        let changed = draw_once(&ctx, &mut block, raw_with(vec![button(click, false)]));
+        assert!(
+            !changed,
+            "selecting a node must not dirty the document JSON"
+        );
+        let selection: Vec<String> = ctx
+            .data(|d| d.get_temp(egui::Id::new(("canvas-selection", "big-canvas"))))
+            .unwrap_or_default();
+        assert_eq!(
+            selection,
+            vec!["target".to_string()],
+            "visible node must still be hit-testable with off-screen nodes culled"
+        );
+    }
+
+    /// Pen drag on an empty spot collects a stroke in the temp buffer and
+    /// commits it on release: `changed == true` and the new ink element is
+    /// written back into `data.elements`.
+    #[test]
+    fn pen_drag_commits_an_ink_stroke() {
+        let mut block = json!({
+            "id": "pen-canvas", "type": "interactive_canvas",
+            "data": { "elements": [], "height": 600.0, "pen": true }
+        });
+        let ctx = egui::Context::default();
+        let canvas_rect = stable_canvas_rect(&ctx, &mut block, "pen-canvas");
+        let start = canvas_rect.min + vec2(120.0, 140.0);
+        let mid = start + vec2(60.0, 20.0);
+        let end = mid + vec2(60.0, -10.0);
+        let button = |pos: Pos2, pressed: bool| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        draw_once(&ctx, &mut block, raw_with(vec![Event::PointerMoved(start)]));
+        draw_once(&ctx, &mut block, raw_with(vec![button(start, true)]));
+        draw_once(&ctx, &mut block, raw_with(vec![Event::PointerMoved(mid)]));
+        draw_once(&ctx, &mut block, raw_with(vec![Event::PointerMoved(end)]));
+        draw_once(&ctx, &mut block, raw_with(vec![button(end, false)]));
+        let elements = block["data"]["elements"]
+            .as_array()
+            .expect("elements array after stroke");
+        assert_eq!(elements.len(), 1, "one ink element committed");
+        assert_eq!(elements[0]["type"], json!("ink"));
+        let points = elements[0]["points"].as_array().expect("points stored");
+        assert!(
+            points.len() >= 2,
+            "stroke should keep the drag points, got {}",
+            points.len()
+        );
+        // The temp draft buffer is gone after release.
+        assert!(ctx
+            .data(|d| d.get_temp::<Vec<[f32; 2]>>(egui::Id::new(("canvas-ink", "pen-canvas"))))
+            .is_none());
+    }
+
+    /// Screen-space decimation drops points closer than 0.75px, keeps the
+    /// first point, the last point and every point spaced far enough apart.
+    #[test]
+    fn decimate_polyline_keeps_endpoints_and_drops_clustered_points() {
+        let out = decimate_polyline(vec![
+            pos2(0.0, 0.0),
+            pos2(0.2, 0.0),
+            pos2(0.4, 0.0),
+            pos2(2.0, 0.0),
+            pos2(2.3, 0.0),
+        ]);
+        assert_eq!(out, vec![pos2(0.0, 0.0), pos2(2.0, 0.0), pos2(2.3, 0.0)]);
+        // Degenerate inputs.
+        assert!(decimate_polyline(Vec::new()).is_empty());
+        assert_eq!(decimate_polyline(vec![pos2(7.0, 7.0)]), vec![pos2(7.0, 7.0)]);
+        // Two close points still form a two-point polyline (keeps the end).
+        let two = decimate_polyline(vec![pos2(0.0, 0.0), pos2(0.1, 0.0)]);
+        assert_eq!(two.len(), 2);
+        assert_eq!(two[1], pos2(0.1, 0.0));
+    }
+
+    /// Ink stroke points are converted to screen space and decimated; first
+    /// and last screen points match the raw conversion.
+    #[test]
+    fn ink_screen_points_are_decimated_but_keep_ends() {
+        let points: Vec<Value> = (0..400).map(|i| json!([i as f64 * 0.1, 0.0])).collect();
+        let el = json!({
+            "id": "s1", "type": "ink", "x": 10.0, "y": 20.0,
+            "width": 40.0, "height": 1.0, "points": points, "color": "", "text": ""
+        });
+        let view = CanvasView::identity();
+        let origin = pos2(5.0, 5.0);
+        let raw = ink_points(&el);
+        let screen = ink_screen_points(&el, &view, origin);
+        assert!(
+            screen.len() < raw.len() / 4,
+            "expected decimation: {} raw -> {} screen",
+            raw.len(),
+            screen.len()
+        );
+        let first = origin + view.world_to_screen(raw[0]).to_vec2();
+        let last = origin + view.world_to_screen(*raw.last().unwrap()).to_vec2();
+        assert!((screen[0] - first).length() < 1e-4);
+        assert!((*screen.last().unwrap() - last).length() < 1e-4);
+    }
+}
+
+#[cfg(test)]
+mod cull_tests {
+    use super::*;
+
+    #[test]
+    fn visible_screen_rect_culls_offscreen_and_keeps_visible() {
+        let view = CanvasView::identity();
+        let canvas = Rect::from_min_size(pos2(10.0, 30.0), vec2(800.0, 600.0));
+        // Fully visible node: rect shifted into screen space by canvas origin.
+        assert_eq!(
+            visible_screen_rect(
+                Rect::from_min_size(pos2(20.0, 40.0), vec2(100.0, 80.0)),
+                &view,
+                canvas
+            ),
+            Some(Rect::from_min_size(pos2(30.0, 70.0), vec2(100.0, 80.0)))
+        );
+        // Far off-screen node (culled).
+        assert_eq!(
+            visible_screen_rect(
+                Rect::from_min_size(pos2(2000.0, 2000.0), vec2(100.0, 80.0)),
+                &view,
+                canvas
+            ),
+            None
+        );
+        // Only a 3px sliver inside the viewport: still culled (<4px rule).
+        assert_eq!(
+            visible_screen_rect(
+                Rect::from_min_size(pos2(-97.0, 40.0), vec2(100.0, 80.0)),
+                &view,
+                canvas
+            ),
+            None
+        );
+        // Node starting at the world origin is fully inside (canvas origin
+        // is merely a screen offset).
+        assert_eq!(
+            visible_screen_rect(
+                Rect::from_min_size(pos2(0.0, 0.0), vec2(30.0, 50.0)),
+                &view,
+                canvas
+            ),
+            Some(Rect::from_min_size(pos2(10.0, 30.0), vec2(30.0, 50.0)))
+        );
+        // Partially visible node is clipped to the viewport: world x -25..5
+        // maps to screen -15..15, so 5px remain inside the canvas at x=10.
+        assert_eq!(
+            visible_screen_rect(
+                Rect::from_min_size(pos2(-25.0, 0.0), vec2(30.0, 50.0)),
+                &view,
+                canvas
+            ),
+            Some(Rect::from_min_size(pos2(10.0, 30.0), vec2(5.0, 50.0)))
+        );
+        // A zoomed-out/panned view culls far-away content too.
+        let zoomed = CanvasView {
+            offset: vec2(50.0, 50.0),
+            zoom: 0.5,
+        };
+        assert_eq!(
+            visible_screen_rect(
+                Rect::from_min_size(pos2(5000.0, 5000.0), vec2(100.0, 80.0)),
+                &zoomed,
+                canvas
+            ),
+            None
+        );
+    }
+
+    /// Hit-testing helpers work over the full element list, so culling the
+    /// off-screen nodes from the paint pass does not break picking the visible
+    /// ones (nor arrows attached to off-screen nodes crossing the viewport).
+    #[test]
+    fn hit_testing_still_sees_visible_and_arrow_elements() {
+        let elements = vec![
+            json!({"id": "far", "type": "sticky", "x": 5000.0, "y": 5000.0, "width": 100.0, "height": 80.0}),
+            json!({"id": "near", "type": "sticky", "x": 60.0, "y": 60.0, "width": 100.0, "height": 80.0}),
+            json!({"id": "arrow1", "type": "arrow", "from": "far", "to": "near", "label": ""}),
+        ];
+        assert_eq!(node_id_at(&elements, pos2(80.0, 80.0)), Some("near".into()));
+        assert_eq!(node_id_at(&elements, pos2(5050.0, 5040.0)), Some("far".into()));
+        // Arrow far->near passes through the viewport; it stays pickable.
+        assert_eq!(
+            edge_id_at(&elements, pos2(2550.0, 2540.0), 8.0),
+            Some("arrow1".into())
+        );
+        // Marquee selects both nodes, not the arrow.
+        let marquee = Rect::from_min_max(pos2(0.0, 0.0), pos2(6000.0, 6000.0));
+        assert_eq!(
+            element_ids_in_rect(&elements, marquee),
+            vec!["far".to_string(), "near".to_string()]
+        );
     }
 }
