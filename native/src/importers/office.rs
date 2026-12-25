@@ -34,6 +34,7 @@ pub enum DocumentKind {
     Markdown,
     Pptx,
     Odt,
+    Html,
     Unknown,
 }
 
@@ -51,6 +52,7 @@ pub fn document_kind(name: &str) -> DocumentKind {
         "md" | "markdown" => DocumentKind::Markdown,
         "pptx" => DocumentKind::Pptx,
         "odt" => DocumentKind::Odt,
+        "html" | "htm" => DocumentKind::Html,
         _ => DocumentKind::Unknown,
     }
 }
@@ -2799,6 +2801,8 @@ mod tests {
     fn document_kind_routes_pptx_and_odt() {
         assert_eq!(document_kind("Deck.PPTX"), DocumentKind::Pptx);
         assert_eq!(document_kind("notes.odt"), DocumentKind::Odt);
+        assert_eq!(document_kind("page.html"), DocumentKind::Html);
+        assert_eq!(document_kind("INDEX.HTM"), DocumentKind::Html);
         assert_eq!(document_kind("legacy.ppt"), DocumentKind::Unknown);
         assert_eq!(document_kind("mystery.bin"), DocumentKind::Unknown);
         // Existing routes stay intact.

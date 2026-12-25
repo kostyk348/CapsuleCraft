@@ -1347,6 +1347,7 @@ pub fn attachments_editor(
                 | crate::importers::office::DocumentKind::Xlsx
                 | crate::importers::office::DocumentKind::Pptx
                 | crate::importers::office::DocumentKind::Odt
+                | crate::importers::office::DocumentKind::Html
         );
         ui.horizontal(|ui| {
             icons::paint(

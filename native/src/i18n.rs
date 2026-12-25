@@ -296,7 +296,7 @@ strings! {
     MathPlaceholder => ("Введите формулу LaTeX, например \\frac{a}{b}", "Type a LaTeX formula, e.g. \\frac{a}{b}"),
     MathEditHint => ("Нажмите, чтобы изменить исходник", "Click to edit the source"),
     CommandImportDocument => ("Импорт документа…", "Import document…"),
-    CommandImportDocHint => ("PDF, draw.io, DOCX, XLSX/XLS/ODS, CSV, Markdown", "PDF, draw.io, DOCX, XLSX/XLS/ODS, CSV, Markdown"),
+    CommandImportDocHint => ("PDF, draw.io, DOCX, XLSX/XLS/ODS, CSV, Markdown, HTML", "PDF, draw.io, DOCX, XLSX/XLS/ODS, CSV, Markdown, HTML"),
     ImportDocumentTitle => ("Выберите документ", "Choose a document"),
     ImportDocUnsupported => ("Этот формат пока не поддерживается", "This format is not supported yet"),
     ImportDocInserted => ("Документ вставлен на страницу", "Document inserted into the page"),
@@ -1108,6 +1108,12 @@ strings! {
     TaskFromEmailFallbackItem => ("Задача", "Task"),
     TaskFromEmailCreated => ("Задача создана", "Task created"),
     TaskFromEmailNeedMail => ("Откройте письмо или страницу, чтобы создать задачу", "Open an email or a page to create a task"),
+
+    // ---- #80 phase 2 HTML page import ---------------------------------------
+    HtmlPageImportNotice => (
+        "HTML импортирован в упрощённом виде: без CSS, картинок и скриптов; сложные таблицы развёрнуты в абзацы.",
+        "HTML imported in simplified form: no CSS, images or scripts; complex tables are flattened into paragraphs."
+    ),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {
