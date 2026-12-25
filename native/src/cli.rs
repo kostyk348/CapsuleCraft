@@ -8,6 +8,7 @@
 use std::path::PathBuf;
 
 use crate::i18n::Locale;
+use crate::site_export::SiteTheme;
 use crate::views::View;
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -50,6 +51,12 @@ pub struct Launch {
     pub import_obsidian: Option<PathBuf>,
     /// Export the whole vault as a Markdown folder and exit.
     pub export_markdown: Option<PathBuf>,
+    /// Export the vault as a static HTML wiki site into this folder and exit.
+    pub export_site: Option<PathBuf>,
+    /// Site title for `--export-site` (defaults to "CapsuleCraft Wiki").
+    pub site_title: Option<String>,
+    /// Site theme for `--export-site`: `paper` (default) or `slate`.
+    pub site_theme: Option<String>,
     /// Ingest a software project codebase into .capsule and exit.
     pub ingest_project: Option<PathBuf>,
     /// Verify knowledge graph integrity of a project's .capsule and exit.
@@ -141,6 +148,15 @@ pub fn parse(args: &[String]) -> Launch {
             "export-markdown" | "--export-markdown" => {
                 launch.export_markdown = take_value(&mut index).map(PathBuf::from);
             }
+            "export-site" | "--export-site" => {
+                launch.export_site = take_value(&mut index).map(PathBuf::from);
+            }
+            "--site-title" => {
+                launch.site_title = take_value(&mut index);
+            }
+            "--site-theme" => {
+                launch.site_theme = take_value(&mut index);
+            }
             "--ingest" | "--ingest-project" => {
                 launch.ingest_project = take_value(&mut index).map(PathBuf::from);
             }
@@ -180,6 +196,16 @@ fn parse_view(value: &str) -> Option<View> {
         "mail" | "email" => Some(View::Mail),
         "project" | "dashboard" => Some(View::Project),
         "faq" | "help" => Some(View::Faq),
+        _ => None,
+    }
+}
+
+/// `paper` / `slate` (case-insensitive, surrounding whitespace ignored) →
+/// built-in site theme; anything else yields `None`.
+pub fn parse_site_theme(value: &str) -> Option<SiteTheme> {
+    match value.trim().to_lowercase().as_str() {
+        "paper" => Some(SiteTheme::Paper),
+        "slate" => Some(SiteTheme::Slate),
         _ => None,
     }
 }
@@ -337,6 +363,63 @@ mod tests {
 
         let flag = parse(&args(&["--export-markdown=D:/md-out2"]));
         assert_eq!(flag.export_markdown, Some(PathBuf::from("D:/md-out2")));
+    }
+
+    #[test]
+    fn parses_export_site_flags() {
+        // Spaced `--export-site <dir>`, inline `--export-site=<dir>` and the
+        // bare `export-site <dir>` alias all land in the same field.
+        let spaced = parse(&args(&[
+            "--export-site",
+            "D:/wiki-out",
+            "--site-title",
+            "Team Wiki",
+            "--site-theme",
+            "slate",
+            "--vault",
+            "D:/vault",
+        ]));
+        assert_eq!(spaced.export_site, Some(PathBuf::from("D:/wiki-out")));
+        assert_eq!(spaced.site_title.as_deref(), Some("Team Wiki"));
+        assert_eq!(spaced.site_theme.as_deref(), Some("slate"));
+        assert_eq!(spaced.vault, Some(PathBuf::from("D:/vault")));
+
+        let inline = parse(&args(&[
+            "--export-site=D:/wiki-out2",
+            "--site-title=Inline Title",
+            "--site-theme=PAPER",
+        ]));
+        assert_eq!(inline.export_site, Some(PathBuf::from("D:/wiki-out2")));
+        assert_eq!(inline.site_title.as_deref(), Some("Inline Title"));
+        assert_eq!(inline.site_theme.as_deref(), Some("PAPER"));
+
+        let alias = parse(&args(&["export-site", "D:/wiki-out3"]));
+        assert_eq!(alias.export_site, Some(PathBuf::from("D:/wiki-out3")));
+        assert_eq!(alias.site_title, None);
+        assert_eq!(alias.site_theme, None);
+    }
+
+    #[test]
+    fn export_site_defaults_are_empty() {
+        let launch = parse(&args(&["D:/vault"]));
+        assert_eq!(launch.export_site, None);
+        assert_eq!(launch.site_title, None);
+        assert_eq!(launch.site_theme, None);
+        // Existing Markdown export flag stays untouched.
+        assert_eq!(launch.export_markdown, None);
+    }
+
+    #[test]
+    fn parses_site_theme_names() {
+        assert_eq!(parse_site_theme("paper"), Some(SiteTheme::Paper));
+        assert_eq!(parse_site_theme("Paper"), Some(SiteTheme::Paper));
+        assert_eq!(parse_site_theme("  PAPER  "), Some(SiteTheme::Paper));
+        assert_eq!(parse_site_theme("slate"), Some(SiteTheme::Slate));
+        assert_eq!(parse_site_theme("Slate"), Some(SiteTheme::Slate));
+        assert_eq!(parse_site_theme(" SLATE "), Some(SiteTheme::Slate));
+        assert_eq!(parse_site_theme("neon"), None);
+        assert_eq!(parse_site_theme(""), None);
+        assert_eq!(parse_site_theme("   "), None);
     }
 
     #[test]
