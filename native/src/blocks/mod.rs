@@ -1209,7 +1209,32 @@ pub fn draw_block_content(
             }
         }
         "paragraph" => {
-            let mut text = block_data_text(block);
+            // Rich paragraphs (inline `$…$` math, `[[wiki]]` or `[label](url)`
+            // links) render a read-only preview while unfocused; clicking the
+            // preview enters edit mode on the raw source `TextEdit`. Plain
+            // paragraphs keep the original always-editable path untouched.
+            let para_id = block
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("blk")
+                .to_string();
+            let editing_key = ui.scope_id().with(("paragraph-editing", para_id.as_str()));
+            let editor_id = ui.scope_id().with(("paragraph-editor", para_id.as_str()));
+            let source = block_data_text(block);
+            let rich = inline::has_rich_content(&source);
+            if rich {
+                let editing: bool = ui.data(|d| d.get_temp(editing_key).unwrap_or(false));
+                if !editing {
+                    if inline::draw_preview(ui, &source, 15.5, wrap_body)
+                        == inline::PreviewAction::Clicked
+                    {
+                        ui.data_mut(|d| d.insert_temp(editing_key, true));
+                        ui.memory_mut(|m| m.request_focus(editor_id));
+                    }
+                    return false;
+                }
+            }
+            let mut text = source;
             let rows = text.lines().count().max(1);
             let mut layouter = move |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
                 // "Word wrap off": every paragraph becomes one long line with
@@ -1217,7 +1242,7 @@ pub fn draw_block_content(
                 let wrap = if wrap_body { wrap } else { f32::INFINITY };
                 links::layout(ui, buffer.as_str(), 15.5, wrap)
             };
-            let output = TextEdit::multiline(&mut text)
+            let mut editor = TextEdit::multiline(&mut text)
                 .font(FontId::new(15.5, FontFamily::Proportional))
                 .text_color(theme::ink())
                 .frame(Frame::NONE)
@@ -1225,8 +1250,11 @@ pub fn draw_block_content(
                 .desired_width(f32::INFINITY)
                 .desired_rows(rows)
                 .layouter(&mut layouter)
-                .hint_text(t(locale, Key::PlaceholderParagraph))
-                .show(ui);
+                .hint_text(t(locale, Key::PlaceholderParagraph));
+            if rich {
+                editor = editor.id(editor_id);
+            }
+            let output = editor.show(ui);
             let response = output.response.response;
 
             // Smart markdown prefix transform check:
@@ -1471,12 +1499,17 @@ pub fn draw_block_content(
                 }
             }
 
-            if response.changed() {
+            let changed = if response.changed() {
                 set_block_text(block, text);
                 true
             } else {
                 false
+            };
+            // Leaving focus returns a rich paragraph to its read-only preview.
+            if rich && response.lost_focus() {
+                ui.data_mut(|d| d.insert_temp(editing_key, false));
             }
+            changed
         }
         "todo_list" => draw_todo_block(ui, block, locale),
         "callout" => draw_callout_block(ui, block, locale),
@@ -1969,5 +2002,183 @@ mod drag_reorder_tests {
         })
         .textures_delta
         .clear();
+    }
+
+    fn paragraph_raw(events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(640.0, 480.0),
+            )),
+            events,
+            ..Default::default()
+        }
+    }
+
+    fn draw_paragraph_frame(
+        ctx: &egui::Context,
+        block: &mut Value,
+        events: Vec<egui::Event>,
+    ) -> (bool, egui::FullOutput) {
+        let mut op = None;
+        let mut changed = false;
+        let out = ctx.run_ui(paragraph_raw(events), |ui| {
+            egui::Area::new(egui::Id::new("paragraph-preview-harness"))
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    changed = draw_block_content(
+                        ui,
+                        block,
+                        "paragraph",
+                        &mut [],
+                        Locale::En,
+                        &mut op,
+                        true,
+                        None,
+                    );
+                });
+        });
+        (changed, out)
+    }
+
+    fn pointer_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// A rich paragraph in preview with inline math (valid + invalid) paints
+    /// without panicking and never rewrites `data.text`.
+    #[test]
+    fn paragraph_preview_with_inline_math_preserves_text() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-math",
+            "type": "paragraph",
+            "data": { "text": "Euler: $e^{i\\pi}+1=0$ and broken $\\frac{$." }
+        });
+        let before = block.clone();
+        let (changed, mut out) = draw_paragraph_frame(&ctx, &mut block, Vec::new());
+        out.textures_delta.clear();
+        assert!(!changed, "preview must not report a change");
+        assert!(!out.shapes.is_empty(), "preview must paint text and math");
+        assert_eq!(block, before, "preview must not touch data.text");
+    }
+
+    /// A plain paragraph (no `$…$` / links) still uses the editable TextEdit
+    /// path, so its JSON round-trips untouched and no preview click is needed.
+    #[test]
+    fn plain_paragraph_stays_on_the_text_edit_path() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-plain",
+            "type": "paragraph",
+            "data": { "text": "just prose with $5 and **bold**" }
+        });
+        let before = block.clone();
+        let (changed, mut out) = draw_paragraph_frame(&ctx, &mut block, Vec::new());
+        out.textures_delta.clear();
+        assert!(!changed);
+        assert_eq!(block, before);
+    }
+
+    /// Clicking a wiki link in the preview stashes the target under
+    /// `document-link-nav` (drained by main.rs) and leaves the text alone.
+    #[test]
+    fn paragraph_preview_wiki_link_click_stashes_navigation_target() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-wiki",
+            "type": "paragraph",
+            "data": { "text": "[[Target]]" }
+        });
+        let before = block.clone();
+        let click = pos2(12.0, 10.0);
+
+        // Settle the layout, then a real move / press / release sequence.
+        let (_, mut out) = draw_paragraph_frame(&ctx, &mut block, Vec::new());
+        out.textures_delta.clear();
+        let (_, mut out) = draw_paragraph_frame(
+            &ctx,
+            &mut block,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        out.textures_delta.clear();
+        let (changed_press, mut out) =
+            draw_paragraph_frame(&ctx, &mut block, vec![pointer_button(click, true)]);
+        out.textures_delta.clear();
+        assert!(!changed_press);
+        let (changed_release, mut out) =
+            draw_paragraph_frame(&ctx, &mut block, vec![pointer_button(click, false)]);
+        out.textures_delta.clear();
+        assert!(
+            !changed_release,
+            "link activation must not dirty the paragraph"
+        );
+        assert_eq!(block, before, "preview link click must not edit data.text");
+
+        let nav: Option<String> = ctx.data(|d| {
+            d.get_temp::<String>(egui::Id::new("document-link-nav"))
+        });
+        assert_eq!(
+            nav.as_deref(),
+            Some("Target"),
+            "clicking [[Target]] must stash the wiki target for navigation"
+        );
+
+        // The preview stayed in preview mode: no raw TextEdit appears after
+        // the click (text is unchanged and still rendered as a preview).
+        let (changed_after, mut out) =
+            draw_paragraph_frame(&ctx, &mut block, Vec::new());
+        out.textures_delta.clear();
+        assert!(!changed_after);
+    }
+
+    /// Clicking non-link preview text enters edit mode; typing then writes the
+    /// raw source back into `data.text`.
+    #[test]
+    fn paragraph_preview_click_enters_edit_and_typing_saves() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-edit",
+            "type": "paragraph",
+            "data": { "text": "math $x^2$" }
+        });
+        let click = pos2(12.0, 10.0);
+        let (_, mut out) = draw_paragraph_frame(&ctx, &mut block, Vec::new());
+        out.textures_delta.clear();
+        let (_, mut out) = draw_paragraph_frame(
+            &ctx,
+            &mut block,
+            vec![egui::Event::PointerMoved(click)],
+        );
+        out.textures_delta.clear();
+        let (_, mut out) =
+            draw_paragraph_frame(&ctx, &mut block, vec![pointer_button(click, true)]);
+        out.textures_delta.clear();
+        let (changed, mut out) =
+            draw_paragraph_frame(&ctx, &mut block, vec![pointer_button(click, false)]);
+        out.textures_delta.clear();
+        assert!(!changed, "entering edit mode is not a text change");
+
+        // Next frame the focused TextEdit receives typed text.
+        let (changed, mut out) = draw_paragraph_frame(
+            &ctx,
+            &mut block,
+            vec![egui::Event::Text("!".to_string())],
+        );
+        out.textures_delta.clear();
+        let text = block["data"]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains('!'),
+            "typing in edit mode must write back to data.text, got {text:?} (changed={changed})"
+        );
+        assert!(
+            text.contains("$x^2$"),
+            "raw source must stay intact, got {text:?}"
+        );
     }
 }
