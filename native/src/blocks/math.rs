@@ -41,14 +41,14 @@ const FONT_SIZE_PT: i64 = 17;
 /// Bounded shape cache: when it reaches this many entries, one existing entry
 /// is evicted per insert (never a wholesale clear, which would thrash a page
 /// holding more than this many distinct formulas).
-const CACHE_CAPACITY: usize = 64;
+const CACHE_CAPACITY: usize = 256;
 
 /// Vertical breathing room around the typeset formula, in logical points.
 const PAD: f32 = 6.0;
 
 /// Cached shapes are generated at origin `(0, 0)` in device pixels (the
 /// typesetter multiplies by `pixels_per_point`) and re-positioned per draw.
-type RenderedShapes = Arc<(Vec<egui::Shape>, Rect)>;
+pub(crate) type RenderedShapes = Arc<(Vec<egui::Shape>, Rect)>;
 
 /// Concrete outcome of rendering one LaTeX source string.
 enum Rendered {
@@ -111,6 +111,19 @@ fn cache_key(content: &str, font_size_pt: i64, ppp: f32, ink: Color32, display: 
     hasher.finish()
 }
 
+/// Cache key for the inline (f32 em) variant. The domain tag keeps it from
+/// colliding with the block-level [`cache_key`] (i64 points).
+fn cache_key_em(content: &str, font_size_pt: f32, ppp: f32, ink: Color32, display: bool) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "inline-em-v1".hash(&mut hasher);
+    content.hash(&mut hasher);
+    font_size_pt.clamp(1.0, 96.0).to_bits().hash(&mut hasher);
+    ppp.clamp(0.5, 4.0).to_bits().hash(&mut hasher);
+    ink.to_array().hash(&mut hasher);
+    display.hash(&mut hasher);
+    hasher.finish()
+}
+
 fn shape_cache() -> &'static Mutex<HashMap<u64, RenderedShapes>> {
     static CACHE: OnceLock<Mutex<HashMap<u64, RenderedShapes>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -147,6 +160,26 @@ fn shapes_for(
     display: bool,
 ) -> Result<RenderedShapes, String> {
     let key = cache_key(content, font_size_pt, ppp, ink, display);
+    shapes_cached(
+        content,
+        key,
+        Dim::from_i64(font_size_pt),
+        ppp,
+        ink,
+        display,
+    )
+}
+
+/// Shared cache lookup + typesetting for both the block (integer points) and
+/// inline (fractional em) entry points.
+fn shapes_cached(
+    content: &str,
+    key: u64,
+    em: Dim,
+    ppp: f32,
+    ink: Color32,
+    display: bool,
+) -> Result<RenderedShapes, String> {
     let cache = shape_cache();
     if let Ok(map) = cache.lock() {
         if let Some(hit) = map.get(&key) {
@@ -156,7 +189,7 @@ fn shapes_for(
 
     let font = cached_font()?;
     let mut options = EguiOptions::new();
-    options.font_size_pt = Dim::from_i64(font_size_pt);
+    options.font_size_pt = em;
     let [r, g, b, _a] = ink.to_array();
     options.color = Color::rgb(r, g, b);
     options.display = display;
@@ -173,6 +206,39 @@ fn shapes_for(
         return Ok(insert_shape(&mut map, key, rendered));
     }
     Ok(rendered)
+}
+
+/// Inline-math helper (issue #80 phase 2): cached typeset shapes for an
+/// arbitrary em size in points (e.g. 12.0 / 15.5 / 17.0), in inline
+/// (`display = false`) style at origin `(0, 0)` in device pixels.
+///
+/// Returns `None` for empty source, sources over [`MAX_SOURCE_CHARS`], a
+/// non-positive/NaN em size, a missing math font or any parser/layout error —
+/// callers fall back to the literal `$…$` text, never a panic. The caller
+/// scales the result by `1 / ppp` and positions it; latex-rust emits shapes
+/// plus a bounding rect without a baseline, so inline vertical alignment is
+/// approximate (see `blocks::inline`).
+pub(crate) fn inline_shapes(
+    content: &str,
+    font_size_pt: f32,
+    ppp: f32,
+    ink: Color32,
+) -> Option<RenderedShapes> {
+    let source = normalized_content(content);
+    if source.is_empty() || is_oversized(source) {
+        return None;
+    }
+    if !font_size_pt.is_finite() || font_size_pt <= 0.0 {
+        return None;
+    }
+    let ppp = ppp.clamp(0.5, 4.0);
+    let clamped = font_size_pt.clamp(1.0, 96.0);
+    // Hundredth-of-a-point precision keeps 15.5 distinct from 15 and 16 while
+    // staying an exact rational em for the typesetter.
+    let hundredths = (clamped * 100.0).round() as i64;
+    let em = Dim::ratio(hundredths, 100);
+    let key = cache_key_em(source, clamped, ppp, ink, false);
+    shapes_cached(source, key, em, ppp, ink, false).ok()
 }
 
 /// Render a source string: empty → placeholder, oversized/parse error → error
@@ -700,5 +766,89 @@ mod tests {
         let again = insert_shape(&mut map, CACHE_CAPACITY as u64, fake());
         assert!(Arc::ptr_eq(&inserted, &again));
         assert_eq!(map.len(), CACHE_CAPACITY);
+    }
+
+    /// Inline helper typesets `x^2` at arbitrary fractional em sizes
+    /// (12 / 15.5 / 17) and keeps them as distinct cache entries.
+    #[test]
+    fn inline_shapes_builds_shapes_at_arbitrary_font_sizes() {
+        let mut widths = Vec::new();
+        for size in [12.0_f32, 15.5, 17.0] {
+            let rendered = inline_shapes("x^2", size, 1.0, ink())
+                .unwrap_or_else(|| panic!("x^2 must typeset at {size} pt"));
+            assert!(!rendered.0.is_empty(), "no shapes at {size} pt");
+            assert!(
+                rendered.1.width() > 0.0 && rendered.1.height() > 0.0,
+                "empty bounding rect at {size} pt"
+            );
+            let again = inline_shapes("x^2", size, 1.0, ink()).expect("cached hit");
+            assert!(
+                Arc::ptr_eq(&rendered, &again),
+                "identical inline inputs must hit the cache at {size} pt"
+            );
+            widths.push(rendered.1.width());
+        }
+        // A larger em produces a wider formula.
+        assert!(
+            widths[0] < widths[2],
+            "12 pt must be narrower than 17 pt: {widths:?}"
+        );
+
+        // Fractional sizes are distinct cache keys, not rounded together.
+        let a = inline_shapes("x^2", 15.5, 1.0, ink()).unwrap();
+        let b = inline_shapes("x^2", 16.0, 1.0, ink()).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+    }
+
+    /// Invalid / empty / oversized input and bad em sizes return `None`
+    /// (literal-text fallback in the caller) and never panic.
+    #[test]
+    fn inline_shapes_rejects_invalid_and_oversized_without_panicking() {
+        assert!(inline_shapes("", 15.5, 1.0, ink()).is_none());
+        assert!(inline_shapes("   ", 15.5, 1.0, ink()).is_none());
+        assert!(inline_shapes("\\frac{", 15.5, 1.0, ink()).is_none());
+        assert!(inline_shapes("\\begin{matrix}", 15.5, 1.0, ink()).is_none());
+        let oversized = "x".repeat(MAX_SOURCE_CHARS + 1);
+        assert!(inline_shapes(&oversized, 15.5, 1.0, ink()).is_none());
+        assert!(inline_shapes("x^2", 0.0, 1.0, ink()).is_none());
+        assert!(inline_shapes("x^2", -12.0, 1.0, ink()).is_none());
+        assert!(inline_shapes("x^2", f32::NAN, 1.0, ink()).is_none());
+        assert!(inline_shapes("x^2", f32::INFINITY, 1.0, ink()).is_none());
+
+        // Out-of-range em sizes are clamped, never rejected with a panic.
+        assert!(inline_shapes("x^2", 1000.0, 4.0, ink()).is_some());
+        // ppp is clamped like the block path (0.01 and 0.5 share one entry).
+        let clamped = inline_shapes("x^2", 15.5, 0.5, ink()).unwrap();
+        let below = inline_shapes("x^2", 15.5, 0.01, ink()).unwrap();
+        assert!(Arc::ptr_eq(&clamped, &below));
+    }
+
+    #[test]
+    fn cache_key_em_tracks_size_ppp_and_rejects_collisions_with_block_key() {
+        assert_eq!(
+            cache_key_em("x", 15.5, 1.0, ink(), false),
+            cache_key_em("x", 15.5, 1.0, ink(), false)
+        );
+        assert_ne!(
+            cache_key_em("x", 15.5, 1.0, ink(), false),
+            cache_key_em("x", 15.0, 1.0, ink(), false)
+        );
+        assert_ne!(
+            cache_key_em("x", 15.5, 1.0, ink(), false),
+            cache_key_em("x", 15.5, 2.0, ink(), false)
+        );
+        assert_ne!(
+            cache_key_em("x", 15.5, 1.0, ink(), false),
+            cache_key_em("y", 15.5, 1.0, ink(), false)
+        );
+        // Integer em sizes are clamped to [1, 96] before hashing.
+        assert_eq!(
+            cache_key_em("x", 0.0, 1.0, ink(), false),
+            cache_key_em("x", 1.0, 1.0, ink(), false)
+        );
+        assert_eq!(
+            cache_key_em("x", 1000.0, 1.0, ink(), false),
+            cache_key_em("x", 96.0, 1.0, ink(), false)
+        );
     }
 }
