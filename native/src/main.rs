@@ -163,6 +163,50 @@ fn main() -> eframe::Result<()> {
             }
         }
     }
+    if let Some(out_dir) = launch.export_site.clone() {
+        let vault_dir = launch
+            .vault
+            .clone()
+            .unwrap_or_else(vault::get_active_vault_dir);
+        let vault = Vault::load(vault_dir);
+        let title = launch
+            .site_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("CapsuleCraft Wiki")
+            .to_string();
+        let raw_theme = launch.site_theme.as_deref().unwrap_or("paper");
+        let Some(theme) = cli::parse_site_theme(raw_theme) else {
+            eprintln!(
+                "Error exporting wiki site: unknown theme '{}' (expected paper or slate)",
+                raw_theme.trim()
+            );
+            std::process::exit(1);
+        };
+        let options = site_export::SiteOptions { title, theme };
+        match site_export::export_site(&vault.capsules, &out_dir, &options) {
+            Ok(summary) => {
+                println!(
+                    "Exported wiki site: {} page(s), {} file(s) to {}",
+                    summary.pages,
+                    summary.files,
+                    out_dir.display()
+                );
+                if !vault.load_errors.is_empty() {
+                    eprintln!("Warnings/errors ({}):", vault.load_errors.len());
+                    for warning in &vault.load_errors {
+                        eprintln!("  • {warning}");
+                    }
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                eprintln!("Error exporting wiki site: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
     // Roadmap A4: the flags were parsed since v2.14.0 but never handled —
     // `--verify-project <dir>` and `--ingest-project <dir>` now run headless.
     if let Some(path) = launch.verify_project.clone() {
@@ -640,6 +684,12 @@ struct NativeApp {
     show_cothink_modal: bool,
     show_faq_modal: bool,
     show_verify_modal: bool,
+    /// Static wiki export modal (`--export-site` / palette "Export wiki site").
+    show_site_export: bool,
+    site_export_title: String,
+    site_export_theme: site_export::SiteTheme,
+    site_export_dir: String,
+    site_export_error: Option<String>,
     verify_report: Option<Result<project_verify::VerificationReport, String>>,
     cothink_mode: cothinker::CoThinkMode,
     cothink_focus: String,
@@ -988,6 +1038,11 @@ impl NativeApp {
             show_cothink_modal: false,
             show_faq_modal: false,
             show_verify_modal: false,
+            show_site_export: false,
+            site_export_title: String::new(),
+            site_export_theme: site_export::SiteTheme::Paper,
+            site_export_dir: String::new(),
+            site_export_error: None,
             verify_report: None,
             cothink_mode: cothinker::CoThinkMode::Critique,
             cothink_focus: String::new(),
@@ -3096,6 +3151,65 @@ impl NativeApp {
         self.show_verify_modal = true;
     }
 
+    /// Open the static wiki export modal with the built-in defaults: the
+    /// site title falls back to "CapsuleCraft Wiki", the Paper theme, and an
+    /// output folder next to the vault (`CapsuleCraft-site`).
+    fn open_site_export_modal(&mut self) {
+        self.show_site_export = true;
+        self.site_export_error = None;
+        self.site_export_title = "CapsuleCraft Wiki".to_string();
+        self.site_export_theme = site_export::SiteTheme::Paper;
+        if self.site_export_dir.trim().is_empty() {
+            let default_dir = self
+                .vault
+                .dir
+                .parent()
+                .unwrap_or(&self.vault.dir)
+                .join("CapsuleCraft-site");
+            self.site_export_dir = default_dir.to_string_lossy().to_string();
+        }
+    }
+
+    /// Validate the modal fields and run the static wiki export. Success closes
+    /// the modal and reports the page/file counts in the toast; failure keeps
+    /// the modal open with the error shown inline.
+    fn run_site_export(&mut self) {
+        let dir_text = self.site_export_dir.trim().to_string();
+        if dir_text.is_empty() {
+            self.site_export_error =
+                Some(t(self.locale, Key::SiteExportFolderRequired).to_string());
+            return;
+        }
+        if !self.save_selected() {
+            return;
+        }
+        let title_text = self.site_export_title.trim();
+        let title = if title_text.is_empty() {
+            "CapsuleCraft Wiki".to_string()
+        } else {
+            title_text.to_string()
+        };
+        let options = site_export::SiteOptions {
+            title,
+            theme: self.site_export_theme,
+        };
+        match site_export::export_site(&self.vault.capsules, Path::new(&dir_text), &options) {
+            Ok(summary) => {
+                self.site_export_error = None;
+                self.show_site_export = false;
+                self.toast(format!(
+                    "{} · {} / {}",
+                    t(self.locale, Key::SiteExported),
+                    summary.pages,
+                    summary.files
+                ));
+            }
+            Err(err) => {
+                self.site_export_error = Some(err);
+            }
+        }
+    }
+
     /// Keep the undo baseline in sync with whatever page is selected.
     fn sync_snapshot(&mut self) {
         let Some(index) = self.selected else {
@@ -4959,6 +5073,7 @@ impl NativeApp {
             || self.show_cothink_modal
             || self.show_faq_modal
             || self.show_verify_modal
+            || self.show_site_export
             || self.show_integrations
             || self.show_shortcuts_modal
             || self.encrypt.open;
@@ -4981,6 +5096,9 @@ impl NativeApp {
                 self.show_faq_modal = false;
             } else if self.show_verify_modal {
                 self.show_verify_modal = false;
+            } else if self.show_site_export {
+                self.show_site_export = false;
+                self.site_export_error = None;
             } else if self.show_integrations {
                 self.show_integrations = false;
             }
@@ -6076,6 +6194,23 @@ impl NativeApp {
         ) {
             self.show_verify_modal = false;
         }
+        let site_export_action = modals::draw_site_export_modal(
+            self.show_site_export,
+            &mut self.site_export_title,
+            &mut self.site_export_theme,
+            &mut self.site_export_dir,
+            &mut self.site_export_error,
+            self.locale,
+            &ctx,
+        );
+        match site_export_action {
+            modals::SiteExportAction::Cancel => {
+                self.show_site_export = false;
+                self.site_export_error = None;
+            }
+            modals::SiteExportAction::Export => self.run_site_export(),
+            modals::SiteExportAction::None => {}
+        }
         if modals::draw_shortcuts_modal(self.show_shortcuts_modal, self.locale, &ctx) {
             self.show_shortcuts_modal = false;
         }
@@ -6317,6 +6452,7 @@ impl NativeApp {
             PaletteCommand::Redo => self.redo(),
             PaletteCommand::ExportPage => self.export_page(),
             PaletteCommand::ExportMarkdown => self.export_markdown(),
+            PaletteCommand::ExportSite => self.open_site_export_modal(),
             PaletteCommand::ExportVault => self.export_vault(),
             PaletteCommand::ImportEml => self.import_eml(),
             PaletteCommand::ImportObsidian => self.import_obsidian_dialog(),
@@ -8428,6 +8564,119 @@ mod app_tests {
             capsule.blocks[before.len()]["type"], "callout",
             "notice comes first"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_site_command_opens_modal_and_renders_headlessly() {
+        let (mut app, dir) = test_app();
+        let ctx = egui::Context::default();
+        app.run_command(&ctx, PaletteCommand::ExportSite);
+        assert!(app.show_site_export, "ExportSite opens the modal");
+        assert_eq!(app.site_export_title, "CapsuleCraft Wiki");
+        assert_eq!(app.site_export_theme, site_export::SiteTheme::Paper);
+        assert!(app.site_export_error.is_none());
+        let expected_dir = dir.parent().unwrap().join("CapsuleCraft-site");
+        assert_eq!(app.site_export_dir, expected_dir.to_string_lossy());
+
+        // The modal must render headlessly without panicking and stay open.
+        let raw = frame_input();
+        run_frame(&ctx, &mut app, raw);
+        assert!(app.show_site_export);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_site_modal_export_writes_site_closes_and_toasts() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        app.vault.capsules.push(Capsule::blank(
+            "<alpha@test.local>".into(),
+            "alpha.eml".into(),
+            "Alpha".into(),
+        ));
+        let ctx = egui::Context::default();
+        app.run_command(&ctx, PaletteCommand::ExportSite);
+        let out = dir.join("site-out");
+        app.site_export_dir = out.to_string_lossy().to_string();
+        app.site_export_title = "  Team Wiki  ".into();
+        app.site_export_theme = site_export::SiteTheme::Paper;
+
+        app.run_site_export();
+
+        assert!(!app.show_site_export, "success closes the modal");
+        assert!(app.site_export_error.is_none());
+        assert!(out.join("index.html").is_file());
+        assert!(out.join("pages").join("alpha.html").is_file());
+        assert!(out.join("assets").join("site.css").is_file());
+        let index = std::fs::read_to_string(out.join("index.html")).unwrap();
+        assert!(index.contains("Team Wiki"), "custom title reaches the site");
+        let css = std::fs::read_to_string(out.join("assets").join("site.css")).unwrap();
+        assert!(css.contains("theme: paper"));
+        let toast = app.toast.as_ref().expect("export toast").0.clone();
+        assert!(
+            toast.contains(t(Locale::En, Key::SiteExported)),
+            "toast: {toast}"
+        );
+        assert!(toast.contains("1 / 5"), "toast counts pages/files: {toast}");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_site_empty_folder_keeps_modal_open_and_reports_error() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let ctx = egui::Context::default();
+        app.run_command(&ctx, PaletteCommand::ExportSite);
+        app.site_export_dir = "   ".into();
+
+        app.run_site_export();
+
+        assert!(app.show_site_export, "modal stays open on validation error");
+        assert_eq!(
+            app.site_export_error.as_deref(),
+            Some(t(Locale::En, Key::SiteExportFolderRequired))
+        );
+        // Draw again with the inline error visible.
+        let raw = frame_input();
+        run_frame(&ctx, &mut app, raw);
+        assert!(app.show_site_export);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn export_site_slate_theme_writes_slate_css() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let ctx = egui::Context::default();
+
+        app.run_command(&ctx, PaletteCommand::ExportSite);
+        let paper_out = dir.join("paper-site");
+        app.site_export_dir = paper_out.to_string_lossy().to_string();
+        app.site_export_theme = site_export::SiteTheme::Paper;
+        app.run_site_export();
+        assert!(!app.show_site_export);
+        assert!(app.site_export_error.is_none());
+
+        app.run_command(&ctx, PaletteCommand::ExportSite);
+        let slate_out = dir.join("slate-site");
+        app.site_export_dir = slate_out.to_string_lossy().to_string();
+        app.site_export_theme = site_export::SiteTheme::Slate;
+        app.run_site_export();
+        assert!(!app.show_site_export);
+        assert!(app.site_export_error.is_none());
+
+        let paper_css = std::fs::read_to_string(paper_out.join("assets").join("site.css")).unwrap();
+        let slate_css = std::fs::read_to_string(slate_out.join("assets").join("site.css")).unwrap();
+        assert_ne!(paper_css, slate_css);
+        assert!(slate_css.contains("theme: slate"));
+        assert!(slate_css.contains("--bg: #0e1319"));
+        let index = std::fs::read_to_string(slate_out.join("index.html")).unwrap();
+        assert!(index.contains("data-theme=\"slate\""));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

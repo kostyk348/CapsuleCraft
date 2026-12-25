@@ -1114,6 +1114,20 @@ strings! {
         "HTML импортирован в упрощённом виде: без CSS, картинок и скриптов; сложные таблицы развёрнуты в абзацы.",
         "HTML imported in simplified form: no CSS, images or scripts; complex tables are flattened into paragraphs."
     ),
+
+    // ---- static wiki site export ---------------------------------------------
+    CommandExportSite => ("Экспорт сайта-вики", "Export wiki site"),
+    CommandExportSiteHint => ("Статический HTML-сайт из vault", "Static HTML site from the vault"),
+    SiteExportWindowTitle => ("Экспорт сайта-вики", "Export wiki site"),
+    SiteExportTitle => ("Название сайта", "Site title"),
+    SiteExportThemeLabel => ("Тема оформления", "Theme"),
+    SiteExportThemePaper => ("Paper — светлая", "Paper — light"),
+    SiteExportThemeSlate => ("Slate — тёмная", "Slate — dark"),
+    SiteExportFolderLabel => ("Папка вывода", "Output folder"),
+    SiteExportBrowse => ("Обзор…", "Browse…"),
+    SiteExportRun => ("Экспортировать", "Export"),
+    SiteExportFolderRequired => ("Укажите папку для сайта", "Choose an output folder for the site"),
+    SiteExported => ("Сайт экспортирован", "Site exported"),
 }
 
 pub fn t(locale: Locale, key: Key) -> &'static str {

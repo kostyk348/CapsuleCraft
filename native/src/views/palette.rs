@@ -36,6 +36,7 @@ pub enum Command {
     ExportPage,
     ExportMarkdown,
     ExportVault,
+    ExportSite,
     ImportEml,
     ImportObsidian,
     ImportDocument,
@@ -171,6 +172,7 @@ impl Command {
             Command::ExportPage => "export_page",
             Command::ExportMarkdown => "export_markdown",
             Command::ExportVault => "export_vault",
+            Command::ExportSite => "export_site",
             Command::ImportEml => "import_eml",
             Command::ImportObsidian => "import_obsidian",
             Command::ImportDocument => "import_document",
@@ -408,6 +410,20 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 hint: t(locale, Key::ZeroDb).into(),
                 group: t(locale, Key::PaletteActions).into(),
                 keywords: vec!["export".into(), "vault".into(), "folder".into()],
+                shortcut: None,
+            },
+        ),
+        (
+            Command::ExportSite,
+            PaletteCommand {
+                id: "export_site".into(),
+                title: t(locale, Key::CommandExportSite).into(),
+                hint: t(locale, Key::CommandExportSiteHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["export", "site", "wiki", "html", "web"],
+                    &["экспорт", "сайт", "вики", "публикация"],
+                ),
                 shortcut: None,
             },
         ),
@@ -1987,5 +2003,50 @@ mod tests {
         }
         assert_eq!(t(Locale::Ru, Key::CreateTaskFromEmailButton), "Создать задачу");
         assert_eq!(t(Locale::En, Key::CreateTaskFromEmailButton), "Create task");
+    }
+
+    #[test]
+    fn export_site_is_listed_with_localized_title() {
+        assert_eq!(Command::ExportSite.key(), "export_site");
+        for locale in [Locale::En, Locale::Ru] {
+            let (_, entry) = commands(locale)
+                .into_iter()
+                .find(|(command, _)| *command == Command::ExportSite)
+                .expect("ExportSite must be listed in the palette");
+            assert_eq!(entry.id, "export_site");
+            assert_eq!(entry.title, t(locale, Key::CommandExportSite));
+            assert_eq!(entry.hint, t(locale, Key::CommandExportSiteHint));
+            assert_eq!(entry.group, t(locale, Key::PaletteActions));
+            assert_eq!(entry.shortcut, None);
+        }
+        assert_eq!(
+            t(Locale::Ru, Key::CommandExportSite),
+            "Экспорт сайта-вики"
+        );
+        assert_eq!(t(Locale::En, Key::CommandExportSite), "Export wiki site");
+        assert_eq!(
+            t(Locale::Ru, Key::CommandExportSiteHint),
+            "Статический HTML-сайт из vault"
+        );
+        assert_eq!(
+            t(Locale::En, Key::CommandExportSiteHint),
+            "Static HTML site from the vault"
+        );
+        let en = commands(Locale::En)
+            .into_iter()
+            .find(|(command, _)| *command == Command::ExportSite)
+            .unwrap()
+            .1;
+        for keyword in ["export", "site", "wiki", "html", "web"] {
+            assert!(en.keywords.iter().any(|k| k == keyword), "EN keyword {keyword}");
+        }
+        let ru = commands(Locale::Ru)
+            .into_iter()
+            .find(|(command, _)| *command == Command::ExportSite)
+            .unwrap()
+            .1;
+        for keyword in ["export", "site", "wiki", "html", "web", "экспорт", "сайт", "вики", "публикация"] {
+            assert!(ru.keywords.iter().any(|k| k == keyword), "RU keyword {keyword}");
+        }
     }
 }
