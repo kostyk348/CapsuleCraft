@@ -3,6 +3,16 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.17.1] — 2026-12-25 — HTML import crash fix
+
+### Fixed
+- **HTML import panic on `&` followed by multibyte text** — `mail::decode_entities` searched for `;` inside `rest[..rest.len().min(12)]`, slicing by a raw byte index. If byte 12 landed inside a UTF-8 character (for example `&` + Cyrillic/emoji: `R&D Привет`, `?a=1&b=Привет`), Rust panicked with "byte index 12 is not a char boundary" and the app closed during HTML import. The lookahead now scans bytes for ASCII `;` within the first 12 bytes without slicing through a scalar; unknown entities still fall back to a literal `&`.
+- **`mail::strip_invisible` linearised** — one ASCII-lowered copy is made up front (ASCII lowercase preserves UTF-8 byte offsets) instead of re-lowercasing the remaining tail for every `<script>`/`<style>`/comment tag; avoids quadratic copying on saved pages with many tags while stripping the same elements.
+- Regression tests: ampersand before Cyrillic/emoji in both `decode_entities` and `importers::html::html_to_blocks`, href query strings with Cyrillic, and 200 script/style/comment tags in one page.
+
+### Tests
+- `cargo test --manifest-path native/Cargo.toml`: **686 passed, 0 failed, 2 ignored**.
+
 ## [2.17.0] — 2026-12-25 — Static wiki export, inline math/links, HTML import, Mermaid subset, CSV quoting
 
 ### Added

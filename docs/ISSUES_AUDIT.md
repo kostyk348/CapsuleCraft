@@ -103,3 +103,8 @@ PR #20 (`feat(launcher): add PicoRunner web launch manifest`) — **не issue**
 - **CSV quoting**: RFC 4180-парсер/сериализатор в `blocks/grid.rs`.
 - **Статическая вики**: `site_export.rs` (страницы, темы Paper/Slate, `[[wiki]]`-ссылки, backlinks, дерево, клиентский поиск, `file://`), CLI `--export-site/--site-title/--site-theme`, палитра «Экспорт сайта-вики» + модалка с темой и выбором папки.
 - **Тесты**: 683 passed, 0 failed, 2 ignored; попутно исправлены флаки (`audio_recorder::stop()` в простое, watcher в test_app).
+
+
+## Hotfix v2.17.1 (2026-12-25)
+
+- Жалоба пользователя: «при попытке импорта html - вылетело». Причина: `mail::decode_entities` резал `rest[..min(12)]` по байтам → panic «byte index 12 is not a char boundary» на `&` + кириллица/эмодзи (`R&D Привет`, `?a=1&b=Привет`). Исправлено безопасным поиском `;` по байтам без среза через UTF-8-символ; `strip_invisible` переведён на одну ASCII-lowered копию; добавлены регрессионные тесты (686 passed).

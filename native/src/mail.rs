@@ -220,29 +220,35 @@ fn href_of(attrs: &str) -> Option<String> {
 }
 
 /// Remove `<style>`, `<script>` and comments before any other processing.
+///
+/// ASCII-lowercasing preserves byte offsets for UTF-8, so one lowered copy
+/// serves every tag search instead of re-lowercasing the tail per tag (real
+/// saved pages can carry hundreds of script/style/comment tags).
 fn strip_invisible(html: &str) -> String {
+    let lowered = html.to_ascii_lowercase();
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
+    let mut pos = 0usize;
     loop {
-        let lowered = rest.to_ascii_lowercase();
         let next = ["<style", "<script", "<!--"]
             .iter()
-            .filter_map(|needle| lowered.find(needle).map(|index| (index, *needle)))
+            .filter_map(|needle| {
+                lowered[pos..]
+                    .find(needle)
+                    .map(|offset| (pos + offset, *needle))
+            })
             .min();
         let Some((index, needle)) = next else {
-            out.push_str(rest);
+            out.push_str(&html[pos..]);
             break;
         };
-        out.push_str(&rest[..index]);
+        out.push_str(&html[pos..index]);
         let close = match needle {
-            "<!--" => "-->".to_string(),
-            "<style" => "</style>".to_string(),
-            _ => "</script>".to_string(),
+            "<!--" => "-->",
+            "<style" => "</style>",
+            _ => "</script>",
         };
-        match lowered[index..].find(&close) {
-            Some(offset) => {
-                rest = &rest[index + offset + close.len()..];
-            }
+        match lowered[index..].find(close) {
+            Some(offset) => pos = index + offset + close.len(),
             None => break,
         }
     }
@@ -356,7 +362,17 @@ pub fn decode_entities(input: &str) -> String {
     while let Some(index) = rest.find('&') {
         out.push_str(&rest[..index]);
         rest = &rest[index..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // Look for `;` inside the first 12 BYTES without slicing through a
+        // UTF-8 character: a raw `&` followed by Cyrillic/emoji can put byte 12
+        // inside a multi-byte scalar (e.g. `R&D Привет`), which used to panic
+        // with "byte index 12 is not a char boundary" during HTML import.
+        // `;` is ASCII, so a matching byte index is always a char boundary.
+        let Some(end) = rest
+            .as_bytes()
+            .iter()
+            .take(12)
+            .position(|&byte| byte == b';')
+        else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -414,6 +430,46 @@ pub fn decode_entities(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_entities_never_slices_through_multibyte_text() {
+        // `&` followed by enough Cyrillic/emoji used to put byte 12 inside a
+        // scalar and panic in HTML import (`rest[..min(12)]`).
+        for sample in [
+            "R&D Привет",
+            "&привет",
+            "&привет мир",
+            "a & b — тест",
+            "&😀😀😀😀",
+            "&amp;привет",
+            "&nbsp;привет",
+            "&unknown;привет",
+        ] {
+            let _ = decode_entities(sample);
+        }
+        assert_eq!(decode_entities("&amp;привет"), "&привет");
+        assert_eq!(decode_entities("R&D Привет"), "R&D Привет");
+        assert_eq!(decode_entities("&nbsp;привет"), " привет");
+        // A real-world link attribute with an ampersand + Cyrillic query.
+        let html = "<p><a href=\"/search?q=a&b=Привет\">ссылка</a> R&D Привет</p>";
+        let blocks = html_to_blocks(html);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].text().contains("R&D Привет"));
+    }
+
+    #[test]
+    fn strip_invisible_handles_many_tags_and_preserves_multibyte_text() {
+        let html = "<p>Начало</p><!-- комментарий --><script>let x=1;</script>                    <style>p{color:red}</style><p>Конец &amp; ещё</p>";
+        let blocks = html_to_blocks(html);
+        let texts: Vec<String> = blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts, vec!["Начало".to_string(), "Конец & ещё".to_string()]);
+        let many: String = (0..200)
+            .map(|i| format!("<script>x{i}</script><p>строка {i}</p>"))
+            .collect();
+        let blocks = html_to_blocks(&many);
+        assert_eq!(blocks.len(), 200);
+        assert_eq!(blocks[0].text(), "строка 0");
+    }
 
     #[test]
     fn keeps_structure_and_inline_emphasis() {

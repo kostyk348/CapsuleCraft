@@ -501,6 +501,17 @@ mod tests {
     }
 
     #[test]
+    fn cyrillic_text_after_ampersand_imports_without_panicking() {
+        let html = "<h1>Отчёт R&D</h1><p>Ссылка: <a href=\"/x?a=1&b=Привет\">поиск</a></p>\
+                    <p>Цена &amp; срок: &laquo;завтра&raquo; — R&D Привет</p>";
+        let blocks = html_to_blocks(html);
+        assert!(!blocks.is_empty());
+        let dump = serde_json::to_string(&blocks).unwrap();
+        assert!(dump.contains("Отчёт R&amp;D") || dump.contains("Отчёт R&D"));
+        assert!(dump.contains("R&D Привет"));
+    }
+
+    #[test]
     fn empty_or_script_only_html_yields_no_blocks_and_never_panics() {
         assert!(html_to_blocks("").is_empty());
         assert!(html_to_blocks("   \n\t  ").is_empty());
