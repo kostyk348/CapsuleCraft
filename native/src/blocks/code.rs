@@ -13,6 +13,20 @@ use crate::icons::Icon;
 use crate::theme;
 use crate::{ghost, hud, js_engine, menu_header, menu_row, popover_frame, text_button};
 
+use super::mermaid;
+
+/// Language choices offered by the language menu. `mermaid` gets an offline
+/// flowchart preview above the editor (issue #80); the rest are plain code.
+pub(crate) const LANGUAGES: [&str; 7] = [
+    "javascript",
+    "typescript",
+    "python",
+    "rust",
+    "sql",
+    "json",
+    "mermaid",
+];
+
 /// Executable language labels for the honest "not supported" note.
 fn language_label(language: &str) -> Option<&'static str> {
     match language {
@@ -20,6 +34,7 @@ fn language_label(language: &str) -> Option<&'static str> {
         "python" => Some("Python"),
         "rust" => Some("Rust"),
         "sql" => Some("SQL"),
+        "mermaid" => Some("Mermaid"),
         _ => None,
     }
 }
@@ -93,6 +108,13 @@ pub fn draw_code_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
                 .and_then(Value::as_str)
                 .unwrap_or("javascript")
                 .to_string();
+            // Mermaid sources are parsed once per frame; a `None` here means
+            // "outside the offline subset" and falls back to the plain editor.
+            let mermaid_graph = if language == "mermaid" {
+                mermaid::parse(&code)
+            } else {
+                None
+            };
 
             ui.horizontal(|ui| {
                 let response = ghost(
@@ -109,9 +131,7 @@ pub fn draw_code_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
                     .show(|ui| {
                         ui.set_min_width(150.0);
                         menu_header(ui, t(locale, Key::Language));
-                        for candidate in
-                            ["javascript", "typescript", "python", "rust", "sql", "json"]
-                        {
+                        for candidate in LANGUAGES {
                             if menu_row(
                                 ui,
                                 None,
@@ -136,6 +156,10 @@ pub fn draw_code_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
                                 changed = true;
                             }
                         }
+                        // A drawable Mermaid flowchart needs no "unsupported"
+                        // note; anything else (including a rejected Mermaid
+                        // source) keeps the honest offline hint.
+                        "mermaid" if mermaid_graph.is_some() => {}
                         other => {
                             let note = match language_label(other) {
                                 Some(label) => {
@@ -149,6 +173,14 @@ pub fn draw_code_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
                 });
             });
             ui.add_space(8.0);
+
+            // Offline Mermaid preview above the source: the editable code
+            // stays right below, so the raw text is always the source of truth.
+            if let Some(graph) = &mermaid_graph {
+                if mermaid::draw_graph(ui, graph) {
+                    ui.add_space(10.0);
+                }
+            }
 
             let rows = code.lines().count().max(4);
             let response = ui.add(
@@ -212,4 +244,116 @@ pub fn draw_code_block(ui: &mut Ui, block: &mut Value, locale: Locale) -> bool {
             ui.add_space(6.0);
         });
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{pos2, vec2, Pos2, Rect};
+
+    fn run_code_block(block: &mut Value) -> (bool, usize) {
+        let ctx = egui::Context::default();
+        let mut changed = false;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720.0, 1200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            ui.set_width(680.0);
+            changed = draw_code_block(ui, block, Locale::En);
+        });
+        out.textures_delta.clear();
+        (changed, out.shapes.len())
+    }
+
+    fn mermaid_block(id: &str, source: &str) -> Value {
+        json!({
+            "id": id,
+            "type": "code_repl",
+            "data": { "language": "mermaid", "code": source }
+        })
+    }
+
+    #[test]
+    fn mermaid_is_offered_in_the_language_menu() {
+        assert!(LANGUAGES.contains(&"mermaid"));
+        assert_eq!(LANGUAGES.len(), 7);
+        assert_eq!(language_label("mermaid"), Some("Mermaid"));
+        // The old choices are still there, in order.
+        assert_eq!(
+            &LANGUAGES[..6],
+            &["javascript", "typescript", "python", "rust", "sql", "json"]
+        );
+    }
+
+    #[test]
+    fn mermaid_block_draws_preview_and_keeps_source() {
+        let source =
+            "flowchart TD\nA[Start] --> B{Check}\nB -->|yes| C([Done])\nB -.-> D[Retry]\nD --> B";
+        let mut block = mermaid_block("blk-mermaid-ok", source);
+        let before = block.clone();
+        let (changed, shapes) = run_code_block(&mut block);
+        assert!(!changed, "an idle frame must not mutate the block");
+        assert_eq!(
+            block, before,
+            "block JSON is byte-identical (source preserved)"
+        );
+        assert_eq!(block["data"]["language"], json!("mermaid"));
+        assert_eq!(block["data"]["code"], json!(source));
+        assert!(
+            shapes > 10,
+            "diagram preview plus the code editor paint shapes: {shapes}"
+        );
+
+        // The same text as a plain `text` block paints fewer shapes: the
+        // extra ones are the flowchart preview (no diagram for other languages).
+        let mut plain = json!({
+            "id": "blk-mermaid-plain",
+            "type": "code_repl",
+            "data": { "language": "text", "code": source }
+        });
+        let (_, plain_shapes) = run_code_block(&mut plain);
+        assert!(
+            shapes > plain_shapes + 4,
+            "mermaid preview adds shapes: {shapes} vs plain {plain_shapes}"
+        );
+    }
+
+    #[test]
+    fn invalid_mermaid_falls_back_to_the_plain_editor() {
+        for source in [
+            "sequenceDiagram\nA->>B: hi",
+            "flowchart TD\nsubgraph S\nA --> B\nend",
+            "flowchart TD\nA[unterminated --> B",
+            "",
+        ] {
+            let mut block = mermaid_block("blk-mermaid-bad", source);
+            let before = block.clone();
+            let (changed, shapes) = run_code_block(&mut block);
+            assert!(!changed, "no panic, no mutation for {source:?}");
+            assert_eq!(block, before, "invalid source is preserved verbatim");
+            assert_eq!(block["data"]["language"], json!("mermaid"));
+            assert!(shapes > 0, "the plain editor and note still paint");
+            assert!(
+                mermaid::parse(source).is_none(),
+                "fixture must be outside the subset: {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_source_after_broken_input_renders_again() {
+        // While the user types the header the preview is absent; once the
+        // source is a valid flowchart it renders — same block, same editor.
+        let mut block = mermaid_block("blk-mermaid-edit", "flowchart TD\nA --");
+        let (_, broken_shapes) = run_code_block(&mut block);
+        block["data"]["code"] = json!("flowchart LR\nA --> B --> C");
+        let (changed, valid_shapes) = run_code_block(&mut block);
+        assert!(!changed);
+        assert_eq!(block["data"]["code"], json!("flowchart LR\nA --> B --> C"));
+        assert!(
+            valid_shapes > broken_shapes + 4,
+            "preview appears once the source parses: {valid_shapes} vs {broken_shapes}"
+        );
+    }
 }
