@@ -5553,6 +5553,20 @@ impl NativeApp {
                                         editor.create_page = Some(target);
                                     }
                                 }
+                                // Paragraph wiki-links ask for the same navigation as
+                                // canvas page nodes (title/id resolved after the pass;
+                                // external URLs open directly via the OS browser).
+                                if let Some(target) = ui.ctx().data_mut(|data| {
+                                    data.remove_temp::<String>(egui::Id::new("document-link-nav"))
+                                }) {
+                                    if let Some(index) =
+                                        links::resolve(&target, &self.vault.capsules)
+                                    {
+                                        editor.select = Some(index);
+                                    } else {
+                                        editor.create_page = Some(target);
+                                    }
+                                }
                             }
                             _ => views::draw_empty_state(ui, &mut editor, self.locale),
                         },
