@@ -93,3 +93,13 @@ PR #20 (`feat(launcher): add PicoRunner web launch manifest`) — **не issue**
 - **Канвас** — убраны покадровые глубокие клоны JSON, добавлены culling, карта узлов для стрелок, децимация штрихов и bbox раз в кадр; 10 новых тестов; synthetic debug-бенч 150 узлов + 2000-точечный штрих: ~4.0 → ~2.87 мс/кадр.
 - **Таблицы** — `grid_cell_width` адаптивный (мин. 40 px, gap 4/6 px): до ~20 колонок на 960 px без скролла, шире — горизонтальный скролл.
 - Релиз **v2.16.0**: `cargo test` — 592 passed, 0 failed, 2 ignored; заметки `docs/releases/v2.16.0.md`.
+
+
+## Волна 8–9 (2026-12-25): #80 фаза 2 закрыта, статическая вики
+
+- **Inline math/links**: `blocks/inline.rs` + preview абзацев; `$…$` через `latex-rust` (кэш 256), клик — правка исходника; внешние ссылки только http/https/mailto, `[[wiki]]` через `document-link-nav`. Baseline приблизительный.
+- **HTML-импорт**: `.html/.htm` в диалоге/drag-drop → нативные блоки (`importers/html.rs`); script/style/comment вырезаны, таблицы/картинки/CSS упрощены; оригинал — вложением; notice-callout.
+- **Mermaid**: офлайн-подмножество flowchart (`blocks/mermaid.rs` + code_repl), ≤120 узлов/240 рёбер; остальное — фолбэк на исходник.
+- **CSV quoting**: RFC 4180-парсер/сериализатор в `blocks/grid.rs`.
+- **Статическая вики**: `site_export.rs` (страницы, темы Paper/Slate, `[[wiki]]`-ссылки, backlinks, дерево, клиентский поиск, `file://`), CLI `--export-site/--site-title/--site-theme`, палитра «Экспорт сайта-вики» + модалка с темой и выбором папки.
+- **Тесты**: 683 passed, 0 failed, 2 ignored; попутно исправлены флаки (`audio_recorder::stop()` в простое, watcher в test_app).
