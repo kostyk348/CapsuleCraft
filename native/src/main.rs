@@ -3795,7 +3795,7 @@ impl NativeApp {
             .set_title(t(self.locale, Key::ImportDocumentTitle))
             .add_filter(
                 t(self.locale, Key::CommandImportDocHint),
-                &["pdf", "drawio", "docx", "pptx", "odt", "xlsx", "xls", "xlsb", "ods", "csv", "md", "markdown"],
+                &["pdf", "drawio", "docx", "pptx", "odt", "xlsx", "xls", "xlsb", "ods", "csv", "md", "markdown", "html", "htm"],
             )
             .pick_file()
         else {
@@ -3933,6 +3933,23 @@ impl NativeApp {
                 let text = String::from_utf8_lossy(bytes);
                 new_blocks = importers::obsidian::parse_markdown_to_blocks(&text);
             }
+            DocumentKind::Html => {
+                // Issue #80 phase 2: a saved HTML page becomes native blocks
+                // (headings, paragraphs with Markdown inline formatting,
+                // callouts, lists/tasks, rules; tables flattened).
+                let html = String::from_utf8_lossy(bytes);
+                let converted = html_import_blocks(&html, &cid, locale);
+                if converted.is_empty() {
+                    return Err("document has no readable content".to_string());
+                }
+                let mut attachment = source_attachment(name, &cid, &mime, bytes);
+                // HTML is text: keep the source readable in the MIME part,
+                // like CSV, while raw_b64 still preserves the exact bytes.
+                attachment.content = html.to_string();
+                new_attachments.push(attachment);
+                new_blocks = converted;
+                replace_imported = true;
+            }
             DocumentKind::Unknown => {
                 return Err(t(locale, Key::ImportDocUnsupported).to_string());
             }
@@ -3994,6 +4011,13 @@ impl NativeApp {
             DocumentKind::Xlsx => importers::office::xlsx_to_blocks(bytes, cid),
             DocumentKind::Pptx => importers::office::pptx_to_blocks(bytes, cid),
             DocumentKind::Odt => importers::office::odt_to_blocks(bytes, cid),
+            DocumentKind::Html => {
+                let html = String::from_utf8_lossy(bytes);
+                Ok(importers::office::OfficeImport {
+                    blocks: html_import_blocks(&html, cid, self.locale),
+                    attachments: Vec::new(),
+                })
+            }
             _ => return,
         };
         let outcome = match outcome {
@@ -6615,6 +6639,33 @@ impl NativeApp {
     }
 }
 
+/// Issue #80 phase 2: convert HTML page source into native blocks, tag each
+/// with its source cid (so re-importing the same file replaces the earlier
+/// expansion instead of duplicating it) and prepend a localized notice that
+/// the import is simplified. Empty or script/style-only HTML yields an empty
+/// vector, letting callers fail before touching the page.
+fn html_import_blocks(html: &str, source_cid: &str, locale: Locale) -> Vec<Value> {
+    let mut native_blocks = importers::html::html_to_blocks(html);
+    if native_blocks.is_empty() {
+        return native_blocks;
+    }
+    for block in &mut native_blocks {
+        if let Some(data) = block.get_mut("data").and_then(Value::as_object_mut) {
+            data.insert("source_cid".to_string(), json!(source_cid));
+            data.insert("imported_from".to_string(), json!("html"));
+        }
+    }
+    let mut notice = blocks::BlockKind::Callout.block(locale);
+    notice["data"]["title"] = json!("HTML");
+    notice["data"]["content"] = json!(t(locale, Key::HtmlPageImportNotice));
+    notice["data"]["icon"] = json!("info");
+    notice["data"]["tone"] = json!("amber");
+    notice["data"]["source_cid"] = json!(source_cid);
+    notice["data"]["imported_from"] = json!("html");
+    native_blocks.insert(0, notice);
+    native_blocks
+}
+
 #[cfg(test)]
 mod app_tests {
     use super::*;
@@ -8278,6 +8329,99 @@ mod app_tests {
         let item = &app.vault.capsules[new_index].blocks[0]["data"]["items"][0];
         assert_eq!(item["source"], "<btn@example.com>");
         assert_eq!(toast_text(&app), "Task created");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn html_document_import_appends_native_blocks_and_keeps_original() {
+        let (mut app, dir) = test_app();
+        app.new_page(None);
+        app.locale = Locale::En;
+        let index = app.selected.expect("new page selected");
+        let before = app.vault.capsules[index].blocks.clone();
+        let html = "<html><head><style>p{color:red}</style>\
+                    <script>alert('secret')</script></head><body>\
+                    <h1>Page title</h1>\
+                    <p>Hello <b>bold</b> <a href=\"https://example.com\">link</a></p>\
+                    <blockquote>Quoted</blockquote>\
+                    <ul><li>one</li><li>two</li></ul>\
+                    <table><tr><td>A</td><td>B</td></tr></table></body></html>";
+
+        app.insert_document("page.html", html.as_bytes())
+            .expect("html import");
+        let capsule = &app.vault.capsules[index];
+        assert_eq!(capsule.blocks[..before.len()], before[..], "existing blocks stay");
+        let appended = &capsule.blocks[before.len()..];
+        assert_eq!(appended.len(), 7, "notice + heading + p + quote + list + 2 cells");
+        assert_eq!(appended[0]["type"], "callout");
+        assert_eq!(
+            appended[0]["data"]["content"],
+            t(Locale::En, Key::HtmlPageImportNotice)
+        );
+        assert_eq!(appended[1]["type"], "heading");
+        assert_eq!(appended[1]["data"]["level"], 1);
+        assert_eq!(appended[1]["data"]["text"], "Page title");
+        assert_eq!(appended[2]["type"], "paragraph");
+        assert_eq!(
+            appended[2]["data"]["text"],
+            "Hello **bold** [link](https://example.com)"
+        );
+        assert_eq!(appended[3]["type"], "callout");
+        assert_eq!(appended[3]["data"]["content"], "Quoted");
+        assert_eq!(appended[4]["type"], "paragraph");
+        assert_eq!(appended[4]["data"]["text"], "- one\n- two");
+        assert_eq!(appended[5]["data"]["text"], "A");
+        assert_eq!(appended[6]["data"]["text"], "B");
+        for block in appended {
+            assert_eq!(block["data"]["imported_from"], "html");
+            assert_eq!(block["data"]["source_cid"], "page.html@capsuleos");
+        }
+        let dump = serde_json::to_string(&capsule.blocks).unwrap();
+        assert!(!dump.contains("alert"), "script must not leak");
+        assert!(!dump.contains("color:red"), "style must not leak");
+
+        // The original page stays attached, ticked as text/html with exact bytes.
+        let attachment = capsule
+            .attachments
+            .iter()
+            .find(|att| att.name == "page.html")
+            .expect("original html attached");
+        assert_eq!(attachment.mime_type, "text/html");
+        assert_eq!(attachment.content, html);
+        assert_eq!(attachment.size_bytes, html.len());
+        assert!(attachment.raw_b64.is_some());
+
+        // Re-importing the same file replaces its earlier expansion.
+        let after_first = capsule.blocks.len();
+        app.insert_document("page.html", html.as_bytes())
+            .expect("re-import");
+        let capsule = &app.vault.capsules[index];
+        assert_eq!(capsule.blocks.len(), after_first, "re-import replaces");
+        let notices = capsule
+            .blocks
+            .iter()
+            .filter(|block| {
+                block["data"]["content"] == t(Locale::En, Key::HtmlPageImportNotice)
+            })
+            .count();
+        assert_eq!(notices, 1);
+
+        // Empty / script-only HTML fails before touching existing blocks.
+        let before_empty = capsule.blocks.clone();
+        let err = app
+            .insert_document("empty.html", b"<script>alert(1)</script>")
+            .expect_err("no readable content");
+        assert!(err.contains("no readable content"));
+        assert_eq!(app.vault.capsules[index].blocks, before_empty);
+
+        // The attachment "import into page" path expands HTML the same way.
+        app.import_office_attachment("page.html", "page.html@capsuleos", html.as_bytes());
+        let capsule = &app.vault.capsules[index];
+        assert_eq!(capsule.blocks.len(), after_first, "attachment re-import replaces");
+        assert_eq!(
+            capsule.blocks[before.len()]["type"], "callout",
+            "notice comes first"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

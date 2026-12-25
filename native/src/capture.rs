@@ -40,7 +40,7 @@ pub fn classify_drop(path: &Path) -> DropKind {
         Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp") => DropKind::Image,
         Some(
             "pdf" | "drawio" | "docx" | "pptx" | "odt" | "xlsx" | "xls" | "xlsb" | "ods"
-            | "csv" | "md" | "markdown",
+            | "csv" | "md" | "markdown" | "html" | "htm",
         ) => DropKind::Document,
         _ => DropKind::Other,
     }
@@ -112,6 +112,8 @@ mod tests {
             "sheet.ods",
             "rows.csv",
             "notes.md",
+            "page.html",
+            "index.htm",
         ] {
             assert_eq!(
                 classify_drop(&PathBuf::from(name)),
