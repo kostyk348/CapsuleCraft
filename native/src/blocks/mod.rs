@@ -9,6 +9,8 @@ pub mod code;
 pub mod drawio;
 pub mod grid;
 pub mod image;
+pub mod inline;
+pub mod mermaid;
 pub mod math;
 pub mod opponent;
 pub mod pdf_embed;
