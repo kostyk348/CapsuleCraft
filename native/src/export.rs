@@ -71,6 +71,47 @@ pub fn page_html(capsule: &Capsule) -> String {
         capsule.subject.trim()
     };
     let title_html = html_escape(title);
+
+    let mut body = String::new();
+    for block in &capsule.blocks {
+        render_html_block(block, &capsule.attachments, &mut body);
+    }
+
+    let header_html = render_page_header(capsule);
+    let attachments_html = render_attachments_html(&capsule.attachments);
+
+    format!(
+        r#"<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title_html}</title>
+<style>
+{style}
+</style>
+</head>
+<body>
+<main class="page">
+{header_html}{body}{attachments_html}</main>
+</body>
+</html>
+"#,
+        style = HTML_STYLE
+    )
+}
+
+/// Render the shared page header (title, author/date meta, tags).
+///
+/// Used by both [`page_html`] and the static site generator so the two HTML
+/// outputs never drift apart. Every field is HTML-escaped.
+pub(crate) fn render_page_header(capsule: &Capsule) -> String {
+    let title = if capsule.subject.trim().is_empty() {
+        "Untitled"
+    } else {
+        capsule.subject.trim()
+    };
+    let title_html = html_escape(title);
     let from_html = html_escape(capsule.from.trim());
     let date_html = html_escape(capsule.date.trim());
 
@@ -88,58 +129,40 @@ pub fn page_html(capsule: &Capsule) -> String {
         tags_html.push_str("</p>\n");
     }
 
-    let mut body = String::new();
-    for block in &capsule.blocks {
-        render_html_block(block, &capsule.attachments, &mut body);
-    }
-
-    let mut attachments_html = String::new();
-    if !capsule.attachments.is_empty() {
-        attachments_html.push_str("<section class=\"attachments\">\n<h2>Attachments</h2>\n<ul>\n");
-        for attachment in &capsule.attachments {
-            attachments_html.push_str("<li>");
-            if attachment.mime_type.trim().to_ascii_lowercase().starts_with("image/") {
-                if let Some(uri) = image_data_uri(attachment) {
-                    attachments_html.push_str(&format!(
-                        "<img class=\"attachment-thumb\" src=\"{}\" alt=\"{}\"> ",
-                        html_escape(&uri),
-                        html_escape(&attachment.name)
-                    ));
-                }
-            }
-            attachments_html.push_str(&format!(
-                "<code>{}</code> — {} · {} bytes</li>\n",
-                html_escape(&attachment.name),
-                html_escape(attachment.mime_type.trim()),
-                attachment.size_bytes
-            ));
-        }
-        attachments_html.push_str("</ul>\n</section>\n");
-    }
-
     format!(
-        r#"<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title_html}</title>
-<style>
-{style}
-</style>
-</head>
-<body>
-<main class="page">
-<header class="page-header">
-<h1 class="doc-title">{title_html}</h1>
-<p class="meta"><span class="from">{from_html}</span> · <span class="date">{date_html}</span></p>
-{tags_html}</header>
-{body}{attachments_html}</main>
-</body>
-</html>
-"#,
-        style = HTML_STYLE
+        "<header class=\"page-header\">\n<h1 class=\"doc-title\">{title_html}</h1>\n<p class=\"meta\"><span class=\"from\">{from_html}</span> · <span class=\"date\">{date_html}</span></p>\n{tags_html}</header>\n"
     )
+}
+
+/// Render the attachments section (image thumbnails as `data:` URIs, names,
+/// MIME types and sizes). Returns an empty string when there are no
+/// attachments. Shared by [`page_html`] and the static site generator.
+pub(crate) fn render_attachments_html(attachments: &[Attachment]) -> String {
+    let mut attachments_html = String::new();
+    if attachments.is_empty() {
+        return attachments_html;
+    }
+    attachments_html.push_str("<section class=\"attachments\">\n<h2>Attachments</h2>\n<ul>\n");
+    for attachment in attachments {
+        attachments_html.push_str("<li>");
+        if attachment.mime_type.trim().to_ascii_lowercase().starts_with("image/") {
+            if let Some(uri) = image_data_uri(attachment) {
+                attachments_html.push_str(&format!(
+                    "<img class=\"attachment-thumb\" src=\"{}\" alt=\"{}\"> ",
+                    html_escape(&uri),
+                    html_escape(&attachment.name)
+                ));
+            }
+        }
+        attachments_html.push_str(&format!(
+            "<code>{}</code> — {} · {} bytes</li>\n",
+            html_escape(&attachment.name),
+            html_escape(attachment.mime_type.trim()),
+            attachment.size_bytes
+        ));
+    }
+    attachments_html.push_str("</ul>\n</section>\n");
+    attachments_html
 }
 
 /// Inline stylesheet: neutral light/dark palette, readable prose, no external
@@ -310,7 +333,7 @@ figcaption { margin-top: 6px; color: var(--muted); font-size: 0.88rem; }
 "##;
 
 /// Escape `&`, `<`, `>`, `"` and `'` for use in HTML text and attributes.
-fn html_escape(text: &str) -> String {
+pub(crate) fn html_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         push_html_escaped(&mut out, ch);
@@ -511,7 +534,7 @@ fn html_table(rows: &[Vec<String>]) -> String {
     out
 }
 
-fn render_html_block(block: &Value, attachments: &[Attachment], out: &mut String) {
+pub(crate) fn render_html_block(block: &Value, attachments: &[Attachment], out: &mut String) {
     let kind = block_type(block).to_string();
     let data = block.get("data").cloned().unwrap_or(Value::Null);
 
