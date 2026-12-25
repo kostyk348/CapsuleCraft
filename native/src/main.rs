@@ -6720,17 +6720,22 @@ mod app_tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        (
-            NativeApp::new(cli::Launch {
-                vault: Some(dir.clone()),
-                // Pin the view: `ui_state.last_view` lives in the shared user
-                // data dir, so parallel tests would otherwise race each other
-                // through it (one opens Planning, another asserts Page).
-                view: Some(View::Page),
-                ..Default::default()
-            }),
-            dir,
-        )
+        let mut app = NativeApp::new(cli::Launch {
+            vault: Some(dir.clone()),
+            // Pin the view: `ui_state.last_view` lives in the shared user
+            // data dir, so parallel tests would otherwise race each other
+            // through it (one opens Planning, another asserts Page).
+            view: Some(View::Page),
+            ..Default::default()
+        });
+        // Tests run many headless frames in parallel on a loaded machine. A
+        // background vault watcher can see the test's own writes and, once
+        // 700 ms elapse between frames, reload mid-test and bump the revision
+        // (making idle-frame assertions flaky). Watcher behaviour has its own
+        // unit tests in watch.rs; app tests need a deterministic vault.
+        app.watcher = None;
+        app.external_pending = false;
+        (app, dir)
     }
 
     /// One full app frame driven headlessly, exactly like eframe does it

@@ -349,6 +349,31 @@ pub fn record() -> Result<(), RecError> {
 /// Stop the current take and return the encoded WAV. Blocks briefly while the
 /// recorder thread hands the clip over; `None` when nothing was recording.
 pub fn stop() -> Option<RecordedClip> {
+    // The worker thread (once spawned by any take) stays alive for later
+    // recordings. Sending it Stop while idle would still finalize an empty
+    // take into a header-only WAV, so an idle Stop must be a real no-op.
+    // A freshly sent Start may not have flipped the state yet: give it a
+    // short window before declaring the recorder idle.
+    if !matches!(state(), RecState::Recording { .. }) {
+        let worker_alive = sender_slot()
+            .lock()
+            .ok()
+            .is_some_and(|slot| slot.is_some());
+        if !worker_alive {
+            return None;
+        }
+        let mut recording = false;
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            if matches!(state(), RecState::Recording { .. }) {
+                recording = true;
+                break;
+            }
+        }
+        if !recording {
+            return None;
+        }
+    }
     let tx = sender_slot().lock().ok().and_then(|slot| slot.clone())?;
     tx.send(Cmd::Stop).ok()?;
 
@@ -452,6 +477,11 @@ pub fn format_clock(total_secs: f64) -> String {
 mod tests {
     use super::*;
 
+    /// The recorder is process-global (`OnceLock` shared state + sender
+    /// slot); tests touching it must not run in parallel or one test's
+    /// `record()` makes another's `stop_when_idle` see an active take.
+    static RECORDER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn wav_is_valid_and_decodable() {
         // A 0.5 s sine at the default device-ish rate must survive the round
@@ -514,6 +544,7 @@ mod tests {
 
     #[test]
     fn stop_when_idle_is_a_noop() {
+        let _guard = RECORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // No thread was ever spawned here; stop() must return None and not
         // panic — deterministic on headless CI.
         assert!(stop().is_none());
@@ -524,6 +555,7 @@ mod tests {
 
     #[test]
     fn record_reports_missing_input_honestly() {
+        let _guard = RECORDER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         // On headless CI (no default input device) record() fails with
         // NoInput and the state stays Idle. On a machine with a mic the
         // probe succeeds; the take starts, and we stop it immediately.
