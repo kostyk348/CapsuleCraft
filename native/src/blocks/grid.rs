@@ -195,25 +195,203 @@ fn store_csv_cache(cid: &str, content: &str, table: &[Vec<String>]) {
     }
 }
 
-/// Split CSV into rows. Deliberately simple: no quoted fields, no embedded
-/// commas — the same limitation the web grid has.
+/// Split CSV into rows (RFC 4180-style quoting for legacy attachments).
+///
+/// - Quoted fields: `"a,b"`, doubled quotes `""` decode to a literal `"`,
+///   embedded `\n` / `\r\n` stay inside the cell; quotes only open a field
+///   at its start, so `a"b` is a plain cell.
+/// - Line endings: `\r\n`, `\n` and legacy `\r` (old `.lines()` missed CR).
+/// - Unquoted cells keep the historical whitespace trimming; quoted cells
+///   are preserved verbatim. Blank records (whitespace-only, no quotes) are
+///   skipped as before, so a trailing newline adds no empty row.
+/// - Unterminated quotes never panic: the remainder becomes the last cell.
+/// - Single linear pass, no extra dependencies.
 pub fn parse_csv(raw: &str) -> Vec<Vec<String>> {
-    raw.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| {
-            line.split(',')
-                .map(|cell| cell.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .collect()
+    fn push_field(row: &mut Vec<String>, field: &mut String, quoted: bool) {
+        let value = if quoted {
+            std::mem::take(field)
+        } else {
+            let trimmed = field.trim().to_string();
+            field.clear();
+            trimmed
+        };
+        row.push(value);
+    }
+
+    fn end_record(
+        rows: &mut Vec<Vec<String>>,
+        row: &mut Vec<String>,
+        field: &mut String,
+        quoted: bool,
+        record_has_quotes: bool,
+    ) {
+        push_field(row, field, quoted);
+        let blank = !record_has_quotes && row.len() == 1 && row[0].is_empty();
+        if blank {
+            row.clear();
+        } else {
+            rows.push(std::mem::take(row));
+        }
+    }
+
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut field = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut in_quotes = false;
+    // A quoted field just closed; the next delimiter/whitespace is consumed.
+    let mut after_quote = false;
+    // Current field opened with a quote (so it is not trimmed).
+    let mut field_quoted = false;
+    // Any character (incl. quotes/commas) seen in the current field.
+    let mut field_started = false;
+    // Any character (incl. commas/quotes) seen in the current record.
+    let mut record_started = false;
+    let mut record_has_quotes = false;
+
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                    after_quote = true;
+                }
+            } else {
+                field.push(ch);
+            }
+            continue;
+        }
+        if after_quote {
+            if ch == ',' {
+                push_field(&mut row, &mut field, true);
+                field_quoted = false;
+                field_started = false;
+                after_quote = false;
+                continue;
+            }
+            if ch == '\r' || ch == '\n' {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                end_record(&mut rows, &mut row, &mut field, true, record_has_quotes);
+                field_quoted = false;
+                field_started = false;
+                after_quote = false;
+                record_started = false;
+                record_has_quotes = false;
+                continue;
+            }
+            if ch.is_whitespace() {
+                // Spaces between a closing quote and the delimiter are ignored.
+                continue;
+            }
+            // Stray text after a closing quote: keep it literally.
+            after_quote = false;
+            field.push(ch);
+            continue;
+        }
+        match ch {
+            ',' => {
+                push_field(&mut row, &mut field, field_quoted);
+                field_quoted = false;
+                field_started = false;
+                record_started = true;
+            }
+            '\r' | '\n' => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if record_started {
+                    end_record(
+                        &mut rows,
+                        &mut row,
+                        &mut field,
+                        field_quoted,
+                        record_has_quotes,
+                    );
+                } else {
+                    field.clear();
+                }
+                field_quoted = false;
+                field_started = false;
+                record_started = false;
+                record_has_quotes = false;
+            }
+            '"' if !field_started => {
+                in_quotes = true;
+                field_quoted = true;
+                field_started = true;
+                record_started = true;
+                record_has_quotes = true;
+            }
+            _ => {
+                field.push(ch);
+                field_started = true;
+                record_started = true;
+            }
+        }
+    }
+
+    // Flush the last record when the input did not end with a newline
+    // (including an unterminated quote: the remainder is the last cell).
+    if in_quotes || after_quote || record_started || field_started || !field.is_empty() {
+        end_record(
+            &mut rows,
+            &mut row,
+            &mut field,
+            field_quoted || after_quote,
+            record_has_quotes,
+        );
+    }
+    rows
 }
 
+/// True when a cell must be wrapped in quotes on write: it contains a
+/// delimiter (`comma`), a double quote, any line break, or leading/trailing
+/// whitespace that an unquoted roundtrip would trim away.
+fn csv_field_needs_quotes(field: &str) -> bool {
+    field.starts_with(char::is_whitespace)
+        || field.ends_with(char::is_whitespace)
+        || field
+            .bytes()
+            .any(|byte| matches!(byte, b',' | b'"' | b'\r' | b'\n'))
+}
+
+/// Serialise a table to CSV. Fields are quoted only when needed (comma,
+/// quote, CR/LF, or surrounding whitespace), internal quotes are doubled;
+/// plain fields are emitted unchanged. Rows are joined with `\n`.
 pub fn to_csv(table: &[Vec<String>]) -> String {
-    table
+    let estimated: usize = table
         .iter()
-        .map(|row| row.join(","))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .map(|row| row.iter().map(String::len).sum::<usize>() + row.len() + 1)
+        .sum();
+    let mut out = String::with_capacity(estimated);
+    for (row_index, row) in table.iter().enumerate() {
+        if row_index > 0 {
+            out.push('\n');
+        }
+        for (column_index, field) in row.iter().enumerate() {
+            if column_index > 0 {
+                out.push(',');
+            }
+            if csv_field_needs_quotes(field) {
+                out.push('"');
+                for ch in field.chars() {
+                    if ch == '"' {
+                        out.push('"');
+                    }
+                    out.push(ch);
+                }
+                out.push('"');
+            } else {
+                out.push_str(field);
+            }
+        }
+    }
+    out
 }
 
 /// One cell of an imported `data.rows` table as text: JSON strings stay as
@@ -879,6 +1057,149 @@ mod tests {
         assert_eq!(table[1], vec!["1", "2", "3"]);
         let serialized = to_csv(&table);
         assert_eq!(serialized, "a,b,c\n1,2,3");
+    }
+
+    #[test]
+    fn csv_quoted_field_with_comma() {
+        let table = parse_csv("name,\"city, state\",age\nAnn,\"Paris, TX\",31");
+        assert_eq!(
+            table,
+            vec![
+                vec!["name".to_string(), "city, state".to_string(), "age".to_string()],
+                vec!["Ann".to_string(), "Paris, TX".to_string(), "31".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn csv_escaped_quotes_decode_to_literal_quote() {
+        let table = parse_csv("\"say \"\"hi\"\"\",plain\n\"\"\"quoted\"\"\",x");
+        assert_eq!(table[0], vec!["say \"hi\"".to_string(), "plain".to_string()]);
+        assert_eq!(table[1], vec!["\"quoted\"".to_string(), "x".to_string()]);
+        // A quote inside an unquoted field stays literal.
+        assert_eq!(parse_csv("a\"b,c")[0], vec!["a\"b".to_string(), "c".to_string()]);
+    }
+
+    #[test]
+    fn csv_newline_inside_quoted_cell() {
+        let raw = "\"line1\nline2\",b\nc,d";
+        let table = parse_csv(raw);
+        assert_eq!(table.len(), 2);
+        assert_eq!(table[0], vec!["line1\nline2".to_string(), "b".to_string()]);
+        assert_eq!(table[1], vec!["c".to_string(), "d".to_string()]);
+
+        // CRLF inside quotes is preserved verbatim and does not split rows.
+        let table = parse_csv("\"a\r\nb\",c");
+        assert_eq!(table, vec![vec!["a\r\nb".to_string(), "c".to_string()]]);
+    }
+
+    #[test]
+    fn csv_handles_crlf_lf_and_cr_line_endings_and_trailing_newline() {
+        for raw in [
+            "a,b\r\n1,2\r\n",
+            "a,b\n1,2\n",
+            "a,b\r1,2\r",
+            "a,b\r\n1,2",
+            "a,b\n1,2",
+            "a,b\r1,2",
+        ] {
+            let table = parse_csv(raw);
+            assert_eq!(
+                table,
+                vec![
+                    vec!["a".to_string(), "b".to_string()],
+                    vec!["1".to_string(), "2".to_string()],
+                ],
+                "input {raw:?}"
+            );
+        }
+        // Legacy blank-line skipping still applies; empty input stays empty.
+        assert!(parse_csv("").is_empty());
+        assert!(parse_csv("   \r\n\t\n").is_empty());
+        assert_eq!(parse_csv("a,b\n\n   \n1,2"), parse_csv("a,b\n1,2"));
+    }
+
+    #[test]
+    fn csv_empty_fields_and_ragged_rows() {
+        assert_eq!(
+            parse_csv("a,,c\n,,"),
+            vec![
+                vec!["a".to_string(), String::new(), "c".to_string()],
+                vec![String::new(), String::new(), String::new()],
+            ]
+        );
+        assert_eq!(
+            parse_csv("a,\n,b"),
+            vec![
+                vec!["a".to_string(), String::new()],
+                vec![String::new(), "b".to_string()],
+            ]
+        );
+        // A quoted empty string is a real signal cell, kept as one empty cell.
+        assert_eq!(parse_csv("\"\"\nx,y"), vec![vec![String::new()], vec!["x".to_string(), "y".to_string()]]);
+    }
+
+    #[test]
+    fn csv_unterminated_quote_takes_remainder() {
+        assert_eq!(
+            parse_csv("a,\"unterminated, value"),
+            vec![vec!["a".to_string(), "unterminated, value".to_string()]]
+        );
+        assert_eq!(
+            parse_csv("\"only, field"),
+            vec![vec!["only, field".to_string()]]
+        );
+        assert_eq!(
+            parse_csv("\"a\"\"b"),
+            vec![vec!["a\"b".to_string()]]
+        );
+    }
+
+    #[test]
+    fn csv_to_csv_quotes_only_when_needed() {
+        let row = vec![
+            "plain".to_string(),
+            "with,comma".to_string(),
+            "with \"quote\"".to_string(),
+            "with\nnewline".to_string(),
+            " leading".to_string(),
+            "trailing ".to_string(),
+            String::new(),
+        ];
+        assert_eq!(
+            to_csv(&[row]),
+            "plain,\"with,comma\",\"with \"\"quote\"\"\",\"with\nnewline\",\" leading\",\"trailing \","
+        );
+        // Plain fields and row joining are unchanged.
+        let rows = vec![
+            vec!["Item".to_string(), "Qty".to_string()],
+            vec!["Bolt".to_string(), "12".to_string()],
+        ];
+        assert_eq!(to_csv(&rows), "Item,Qty\nBolt,12");
+        assert_eq!(to_csv(&[]), "");
+    }
+
+    #[test]
+    fn csv_roundtrip_with_tricky_cells() {
+        let rows = vec![
+            vec![
+                "comma,cell".to_string(),
+                "quote \"here\"".to_string(),
+                "multi\nline".to_string(),
+                "crlf\r\ncell".to_string(),
+            ],
+            vec![
+                "  padded  ".to_string(),
+                String::new(),
+                "plain".to_string(),
+                "\"full\"".to_string(),
+            ],
+            vec!["a,b".to_string(), "c\"d".to_string(), "e f".to_string(), "g".to_string()],
+        ];
+        let csv = to_csv(&rows);
+        assert_eq!(parse_csv(&csv), rows);
+        // And a second roundtrip is byte-identical (stable serialisation).
+        assert_eq!(to_csv(&parse_csv(&csv)), csv);
     }
 
     #[test]
