@@ -15,7 +15,7 @@ Built for everyday use: press `Ctrl+Shift+T` for today's Hobonichi-style day pag
 capture into today with `Ctrl+Shift+I`, OCR a screenshot into a page with `Ctrl+Shift+O`, dictate a voice note into today with `Ctrl+Shift+V` (local Whisper transcript when the model is installed, honest audio-only otherwise), lock a page inside the vault as `.eml.asc`, get reminded before deadlines (recurring tasks and snooze included), import your Obsidian vault, and export everything
 back to Markdown with one command. Your files stay readable without the app.
 
-[![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
+[![CI](docs/badge-ci.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
 [![native tests](docs/badge-tests.svg)](native/)
 [![License: MITPA-1.3](docs/badge-license.svg)](LICENSE)
 [![No DB](docs/badge-database.svg)](#why-eml)
