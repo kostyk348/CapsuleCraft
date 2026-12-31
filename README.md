@@ -2,7 +2,7 @@
 
 <div align="center">
 
-<img src="screenshots/banner.png" alt="CapsuleCraft — your knowledge base is a folder of emails" width="760">
+<img src="docs/banner.svg" alt="CapsuleCraft — your knowledge base is a folder of emails" width="100%">
 
 # CapsuleCraft
 
@@ -20,8 +20,8 @@ back to Markdown with one command. Your files stay readable without the app.
 [![License: MITPA-1.3](docs/badge-license.svg)](LICENSE)
 [![No DB](docs/badge-database.svg)](#why-eml)
 [![Offline](docs/badge-offline.svg)](#strengths)
-[![Listed on Remade](https://remade.wiki/badges/listed-on-remade.svg)](https://remade.wiki/projects/capsulecraft/)
-[![I did my own Obsidian](https://idmo.app/badge/capsulecraft)](https://idmo.app/p/capsulecraft)
+[![listed on remade](docs/badge-remade.svg)](https://remade.wiki/projects/capsulecraft/)
+[![i did my own](docs/badge-idmo.svg)](https://idmo.app/p/capsulecraft)
 **English** · [Русский](README.ru.md)
 
 </div>
