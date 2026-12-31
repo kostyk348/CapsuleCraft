@@ -1,8 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 156 28" width="156" height="28" role="img" aria-label="database: none">
-<rect width="156" height="28" rx="6" fill="#0d141c"/>
-<path d="M104 0 L150 0 Q156 0 156 6 L156 22 Q156 28 150 28 L104 28 Z" fill="#ffb347"/>
-<rect x="0.5" y="0.5" width="155" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
-<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M32 6 L56 19 L56 45 L32 58 L8 45 L8 19 Z"/><path d="M8 19 L32 32 L56 19 M32 32 L32 58"/></g></g>
-<text x="63" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">database</text>
-<text x="130" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">none</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 215 34" width="215" height="34" role="img" aria-label="database: none">
+<title>database: none</title>
+<defs>
+<pattern id="haz" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="12" height="12" fill="#0a0d11"/><rect width="6" height="12" fill="#ff8a1f"/></pattern>
+<linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#232b34"/><stop offset="0.5" stop-color="#1a2028"/><stop offset="1" stop-color="#0a0d11"/></linearGradient>
+<linearGradient id="bevel" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/></linearGradient>
+</defs>
+<rect width="215" height="34" rx="3" fill="url(#plate)"/>
+<rect width="215" height="34" rx="3" fill="none" stroke="#3a4552" stroke-width="1"/>
+<rect x="1" y="1" width="213" height="14" rx="2" fill="url(#bevel)"/>
+<rect x="0" y="0" width="10" height="34" fill="url(#haz)"/>
+<path d="M10 0 V34" stroke="#ff8a1f" stroke-width="1.5" opacity="0.9"/>
+<circle cx="15" cy="5" r="1.3" fill="#0a0d11" stroke="#4a5665" stroke-width="0.6"/>
+<circle cx="210" cy="5" r="1.3" fill="#0a0d11" stroke="#4a5665" stroke-width="0.6"/>
+<circle cx="15" cy="29" r="1.3" fill="#0a0d11" stroke="#4a5665" stroke-width="0.6"/>
+<circle cx="210" cy="29" r="1.3" fill="#0a0d11" stroke="#4a5665" stroke-width="0.6"/>
+<rect x="18" y="8" width="18" height="18" rx="2" fill="#0a0d11" stroke="#ff8a1f" stroke-width="1"/>
+<g transform="translate(19 9) scale(0.25)"><g fill="none" stroke="#5fd7ff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M32 9 L52 20 V44 L32 55 L12 44 V20 Z"/><path d="M12 20 L32 31 L52 20 M32 31 V55"/></g></g>
+<text x="50" y="23" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="1.6" fill="#e2ddd2">DATABASE</text>
+<path d="M137 6 L139 6 L137 28 L135 28 Z" fill="#ff8a1f" opacity="0.85"/>
+<text x="151" y="23" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#ff8a1f">none</text>
+<path d="M201 26 H209 M204 29 H209" stroke="#ff8a1f" stroke-width="1.2" opacity="0.5"/>
 </svg>
