@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 140 28" width="140" height="28" role="img" aria-label="license: MIT">
+<rect width="140" height="28" rx="6" fill="#0d141c"/>
+<path d="M97 0 L134 0 Q140 0 140 6 L140 22 Q140 28 134 28 L97 28 Z" fill="#46f2a0"/>
+<rect x="0.5" y="0.5" width="139" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
+<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#5fd7ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M32 6 L54 14 L54 32 C 54 46, 44 54, 32 58 C 20 54, 10 46, 10 32 L10 14 Z"/><path d="M22 32 L30 40 L44 24"/></g></g>
+<text x="59" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">license</text>
+<text x="118" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">MIT</text>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 246 28" width="246" height="28" role="img" aria-label="tests: 429 native passing">
+<rect width="246" height="28" rx="6" fill="#0d141c"/>
+<path d="M81 0 L240 0 Q246 0 246 6 L246 22 Q246 28 240 28 L81 28 Z" fill="#46f2a0"/>
+<rect x="0.5" y="0.5" width="245" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
+<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#46f2a0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="32" r="24"/><circle cx="32" cy="32" r="14" opacity="0.7"/><path d="M32 32 L52 18"/><circle cx="46" cy="24" r="3" fill="#ff5f6d" stroke="none"/><circle cx="22" cy="40" r="3" fill="#5fd7ff" stroke="none"/></g></g>
+<text x="51" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">tests</text>
+<text x="163" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">429 native passing</text>
+</svg>

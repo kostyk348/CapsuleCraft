@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 157 28" width="157" height="28" role="img" aria-label="offline: first">
+<rect width="157" height="28" rx="6" fill="#0d141c"/>
+<path d="M97 0 L151 0 Q157 0 157 6 L157 22 Q157 28 151 28 L97 28 Z" fill="#5fd7ff"/>
+<rect x="0.5" y="0.5" width="156" height="27" rx="5.5" fill="none" stroke="#1c2a38" stroke-width="1"/>
+<g transform="translate(7 5) scale(0.28)"><g fill="none" stroke="#ffb347" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M38 6 L16 36 L30 36 L26 58 L48 28 L34 28 Z"/></g></g>
+<text x="59" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" fill="#e8f1f2">offline</text>
+<text x="127" y="19" text-anchor="middle" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#070b10">first</text>
+</svg>
