@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="CapsuleCraft icon"></p>
+
 <div align="center">
 
 <img src="screenshots/banner.png" alt="CapsuleCraft — your knowledge base is a folder of emails" width="760">
@@ -15,11 +17,10 @@ back to Markdown with one command. Your files stay readable without the app.
 
 [![Release](https://img.shields.io/github/v/release/kostyk348/CapsuleCraft?sort=semver&color=0ea5e9&label=release)](https://github.com/kostyk348/CapsuleCraft/releases)
 [![CI](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml/badge.svg)](https://github.com/kostyk348/CapsuleCraft/actions/workflows/ci.yml)
-[![native tests](https://img.shields.io/badge/native%20tests-686%20passing-22c55e)](native/)
-[![License: MITPA-1.3](https://img.shields.io/badge/license-MITPA--1.3-red.svg)](LICENSE)
+[![native tests](docs/badge-tests.svg)](native/)
+[![License: MITPA-1.3](docs/badge-license.svg)](LICENSE)
 [![No DB](docs/badge-database.svg)](#why-eml)
 [![Offline](docs/badge-offline.svg)](#strengths)
-[![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
 [![Listed on Remade](https://remade.wiki/badges/listed-on-remade.svg)](https://remade.wiki/projects/capsulecraft/)
 [![I did my own Obsidian](https://idmo.app/badge/capsulecraft)](https://idmo.app/p/capsulecraft)
 **English** · [Русский](README.ru.md)
