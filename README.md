@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/icon.svg" width="88" height="88" alt="CapsuleCraft icon"></p>
+<p align="center"><img src="docs/icon.png" width="128" height="128" alt="CapsuleCraft icon"></p>
 
 <div align="center">
 
