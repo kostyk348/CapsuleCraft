@@ -252,6 +252,16 @@ strings! {
     BlockParagraph => ("Абзац", "Paragraph"),
     BlockTodo => ("Список задач", "Task list"),
     BlockCallout => ("Врезка", "Callout"),
+    BlockQuote => ("Цитата", "Quote"),
+    BlockDivider => ("Разделитель", "Divider"),
+    CalloutEmpty => (
+        "Пустая врезка — нажмите, чтобы написать",
+        "Empty callout — click to write"
+    ),
+    CalloutPlaceholder => ("Текст врезки…", "Callout text…"),
+    CalloutTitlePlaceholder => ("Заголовок", "Title"),
+    CalloutTitleHint => ("Заголовок врезки", "Callout title"),
+    CalloutToneHint => ("Цвет врезки", "Callout tone"),
     BlockCode => ("Код", "Code"),
     BlockGrid => ("Таблица данных", "Data table"),
     BlockAudio => ("Аудиозаметка", "Audio note"),

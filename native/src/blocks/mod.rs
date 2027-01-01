@@ -58,7 +58,22 @@ pub enum BlockOp {
     Delete,
     SetLevel(u8),
     TransformTo(BlockKind),
+    /// Turn the block into a heading of exactly this level (the generic
+    /// `TransformTo(Heading)` always resets to level 2).
+    TransformHeading(u8),
     InsertBelow(BlockKind, String),
+    /// Enter in a text block: the current block keeps `before`, the text after
+    /// the caret becomes the new block below (`next_kind`) and asks for focus.
+    EnterSplit {
+        before: String,
+        after: String,
+        next_kind: BlockKind,
+    },
+    /// Backspace at the very start of a text block: delete it and append its
+    /// text to the previous text block (caret lands at the join point).
+    MergeWithPrev {
+        current_text: String,
+    },
     SplitParagraph {
         before: String,
         target_kind: BlockKind,
@@ -179,6 +194,21 @@ pub fn transform_block(block: &mut Value, target: BlockKind, locale: Locale) {
                 "tone": "emerald"
             }
         }),
+        BlockKind::Quote => json!({
+            "id": id,
+            "type": "callout",
+            "data": {
+                "title": "",
+                "content": text,
+                "icon": "quote",
+                "tone": "blue"
+            }
+        }),
+        BlockKind::Divider => json!({
+            "id": id,
+            "type": "divider",
+            "data": {}
+        }),
         BlockKind::Code => json!({
             "id": id,
             "type": "code_repl",
@@ -207,6 +237,8 @@ pub enum BlockKind {
     Heading,
     Tasks,
     Callout,
+    Quote,
+    Divider,
     Code,
     Grid,
     Audio,
@@ -245,6 +277,21 @@ impl BlockKind {
                     "icon": "info",
                     "tone": "blue"
                 }
+            }),
+            BlockKind::Quote => json!({
+                "id": new_block_id("callout"),
+                "type": "callout",
+                "data": {
+                    "title": "",
+                    "content": "",
+                    "icon": "quote",
+                    "tone": "blue"
+                }
+            }),
+            BlockKind::Divider => json!({
+                "id": new_block_id("divider"),
+                "type": "divider",
+                "data": {}
             }),
             BlockKind::Code => json!({
                 "id": new_block_id("code_repl"),
@@ -302,12 +349,14 @@ impl BlockKind {
 
 /// The ordered palette of block kinds offered by the bottom "+" button, the
 /// grip menu's insert-below list, the gutter "+" button and the slash menu.
-pub fn block_kind_items() -> [(Icon, Key, BlockKind); 13] {
+pub fn block_kind_items() -> [(Icon, Key, BlockKind); 15] {
     [
         (Icon::Doc, Key::BlockParagraph, BlockKind::Text),
         (Icon::Doc, Key::BlockHeading, BlockKind::Heading),
         (Icon::Check, Key::BlockTodo, BlockKind::Tasks),
         (Icon::Info, Key::BlockCallout, BlockKind::Callout),
+        (Icon::Pen, Key::BlockQuote, BlockKind::Quote),
+        (Icon::Minus, Key::BlockDivider, BlockKind::Divider),
         (Icon::Code, Key::BlockCode, BlockKind::Code),
         (Icon::Table, Key::BlockGrid, BlockKind::Grid),
         (Icon::Audio, Key::BlockAudio, BlockKind::Audio),
@@ -333,6 +382,11 @@ fn slash_aliases(kind: BlockKind) -> (&'static str, &'static str) {
         BlockKind::Math => (
             "math latex formula equation tex",
             "формула математика latex уравнение",
+        ),
+        BlockKind::Quote => ("quote blockquote citation block", "цитата блок цитата"),
+        BlockKind::Divider => (
+            "divider hr horizontal line separator rule",
+            "разделитель линия черта правило",
         ),
         _ => ("", ""),
     }
@@ -994,522 +1048,42 @@ pub fn draw_block_content(
                 2 => 21.0,
                 _ => 17.0,
             };
-            let mut text = block_data_text(block);
-            let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
-                links::layout(ui, buffer.as_str(), size, wrap)
-            };
-            let output = TextEdit::multiline(&mut text)
-                .font(FontId::new(size, theme::display()))
-                .text_color(theme::ink())
-                .frame(Frame::NONE)
-                .margin(Margin::same(0))
-                .desired_width(f32::INFINITY)
-                .desired_rows(1)
-                .layouter(&mut layouter)
-                .hint_text(t(locale, Key::PlaceholderHeading))
-                .show(ui);
-            let response = output.response.response;
-
-            // Enter key split: text before newline stays in heading, text after becomes new paragraph below
-            if text.contains('\n') || text.contains('\r') {
-                let mut lines = text.splitn(2, |c| c == '\n' || c == '\r');
-                let first = lines.next().unwrap_or("").to_string();
-                let rest = lines.next().unwrap_or("").to_string();
-                set_block_text(block, first);
-                *op = Some(BlockOp::InsertBelow(BlockKind::Text, rest));
-                return true;
-            }
-
-            let has_focus = response.has_focus();
-            let sel_key = response.id.with("saved-selection");
-
-            if has_focus {
-                if let Some(cursor_range) = output.cursor_range {
-                    let p_idx = cursor_range.primary.index;
-                    let s_idx = cursor_range.secondary.index;
-                    if p_idx != s_idx {
-                        let c_min: usize = p_idx.min(s_idx).into();
-                        let c_max: usize = p_idx.max(s_idx).into();
-                        let (b_start, b_end) =
-                            crate::rich_text::char_range_to_byte_range(&text, c_min, c_max);
-                        if b_start < b_end && b_end <= text.len() {
-                            let r1 = output.galley.pos_from_cursor(cursor_range.primary);
-                            let r2 = output.galley.pos_from_cursor(cursor_range.secondary);
-                            let sel_rect = r1.union(r2).translate(output.galley_pos.to_vec2());
-                            ui.data_mut(|d| {
-                                d.insert_temp(
-                                    sel_key,
-                                    crate::rich_text::SavedSelection::new(sel_rect, b_start, b_end),
-                                );
-                            });
-                        }
-                    } else {
-                        ui.data_mut(|d| d.remove_temp::<crate::rich_text::SavedSelection>(sel_key));
-                    }
-                }
-            }
-
-            let saved_selection =
-                ui.data(|d| d.get_temp::<crate::rich_text::SavedSelection>(sel_key));
-            let bubble_id = response.id.with("floating-bubble-menu");
-            let bubble_rect = crate::rich_text::toolbar_rect(ui, bubble_id);
-
-            if has_focus {
-                if let Some(sel) = saved_selection {
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
-                        let (s, e) = crate::rich_text::toggle_wrap(
-                            &mut text,
-                            sel.b_start,
-                            sel.b_end,
-                            "**",
-                            "**",
-                        );
-                        set_block_text(block, text);
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                sel_key,
-                                crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                            )
-                        });
-                        return true;
-                    }
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::I)) {
-                        let (s, e) = crate::rich_text::toggle_wrap(
-                            &mut text,
-                            sel.b_start,
-                            sel.b_end,
-                            "_",
-                            "_",
-                        );
-                        set_block_text(block, text);
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                sel_key,
-                                crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                            )
-                        });
-                        return true;
-                    }
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-                        let (s, e) = crate::rich_text::toggle_wrap(
-                            &mut text,
-                            sel.b_start,
-                            sel.b_end,
-                            "[[",
-                            "]]",
-                        );
-                        set_block_text(block, text);
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                sel_key,
-                                crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                            )
-                        });
-                        return true;
-                    }
-                }
-            }
-
-            if let Some(sel) = saved_selection {
-                let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-                let hovering_bubble =
-                    pointer_pos.map_or(false, |p| bubble_rect.map_or(false, |r| r.contains(p)));
-
-                if has_focus || hovering_bubble {
-                    if let Some(bubble_action) =
-                        crate::rich_text::draw_bubble_toolbar(ui, bubble_id, sel.rect(), locale)
-                    {
-                        match bubble_action {
-                            crate::rich_text::BubbleAction::ToggleBold => {
-                                let (s, e) = crate::rich_text::toggle_wrap(
-                                    &mut text,
-                                    sel.b_start,
-                                    sel.b_end,
-                                    "**",
-                                    "**",
-                                );
-                                set_block_text(block, text);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        sel_key,
-                                        crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                                    )
-                                });
-                                return true;
-                            }
-                            crate::rich_text::BubbleAction::ToggleItalic => {
-                                let (s, e) = crate::rich_text::toggle_wrap(
-                                    &mut text,
-                                    sel.b_start,
-                                    sel.b_end,
-                                    "_",
-                                    "_",
-                                );
-                                set_block_text(block, text);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        sel_key,
-                                        crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                                    )
-                                });
-                                return true;
-                            }
-                            crate::rich_text::BubbleAction::ToggleWikiLink => {
-                                let (s, e) = crate::rich_text::toggle_wrap(
-                                    &mut text,
-                                    sel.b_start,
-                                    sel.b_end,
-                                    "[[",
-                                    "]]",
-                                );
-                                set_block_text(block, text);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        sel_key,
-                                        crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                                    )
-                                });
-                                return true;
-                            }
-                            crate::rich_text::BubbleAction::TransformBlock(t_name) => {
-                                let target = match t_name {
-                                    "heading_1" => BlockKind::Heading,
-                                    "heading_2" => BlockKind::Heading,
-                                    "heading_3" => BlockKind::Heading,
-                                    "todo_list" => BlockKind::Tasks,
-                                    "callout" => BlockKind::Callout,
-                                    "code_repl" => BlockKind::Code,
-                                    _ => BlockKind::Text,
-                                };
-                                let target_level = match t_name {
-                                    "heading_1" => Some(1),
-                                    "heading_2" => Some(2),
-                                    "heading_3" => Some(3),
-                                    _ => None,
-                                };
-                                *op = Some(BlockOp::TransformTo(target));
-                                if let Some(lvl) = target_level {
-                                    block["data"]["level"] = json!(lvl);
-                                }
-                                ui.data_mut(|d| {
-                                    d.remove_temp::<crate::rich_text::SavedSelection>(sel_key)
-                                });
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if response.changed() {
-                set_block_text(block, text);
-                true
-            } else {
-                false
-            }
+            draw_text_block(
+                ui,
+                block,
+                op,
+                locale,
+                TextBlockSpec {
+                    size,
+                    family: theme::display(),
+                    color: theme::ink(),
+                    placeholder: t(locale, Key::PlaceholderHeading).to_string(),
+                    wrap_body,
+                    next_kind: BlockKind::Text,
+                    rich_preview: false,
+                    markdown_shortcuts: false,
+                },
+            )
         }
-        "paragraph" => {
-            // Rich paragraphs (inline `$…$` math, `[[wiki]]` or `[label](url)`
-            // links) render a read-only preview while unfocused; clicking the
-            // preview enters edit mode on the raw source `TextEdit`. Plain
-            // paragraphs keep the original always-editable path untouched.
-            let para_id = block
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or("blk")
-                .to_string();
-            let editing_key = ui.scope_id().with(("paragraph-editing", para_id.as_str()));
-            let editor_id = ui.scope_id().with(("paragraph-editor", para_id.as_str()));
-            let source = block_data_text(block);
-            let rich = inline::has_rich_content(&source);
-            if rich {
-                let editing: bool = ui.data(|d| d.get_temp(editing_key).unwrap_or(false));
-                if !editing {
-                    if inline::draw_preview(ui, &source, 15.5, wrap_body)
-                        == inline::PreviewAction::Clicked
-                    {
-                        ui.data_mut(|d| d.insert_temp(editing_key, true));
-                        ui.memory_mut(|m| m.request_focus(editor_id));
-                    }
-                    return false;
-                }
-            }
-            let mut text = source;
-            let rows = text.lines().count().max(1);
-            let mut layouter = move |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
-                // "Word wrap off": every paragraph becomes one long line with
-                // a horizontal strip inside its own editor (prose-code style).
-                let wrap = if wrap_body { wrap } else { f32::INFINITY };
-                links::layout(ui, buffer.as_str(), 15.5, wrap)
-            };
-            let mut editor = TextEdit::multiline(&mut text)
-                .font(FontId::new(15.5, FontFamily::Proportional))
-                .text_color(theme::ink())
-                .frame(Frame::NONE)
-                .margin(Margin::same(0))
-                .desired_width(f32::INFINITY)
-                .desired_rows(rows)
-                .layouter(&mut layouter)
-                .hint_text(t(locale, Key::PlaceholderParagraph));
-            if rich {
-                editor = editor.id(editor_id);
-            }
-            let output = editor.show(ui);
-            let response = output.response.response;
-
-            // Smart markdown prefix transform check:
-            if let Some(transform) = crate::rich_text::detect_smart_transform(&text) {
-                match transform {
-                    crate::rich_text::SmartTransform::Heading(level, rest) => {
-                        block["type"] = json!("heading");
-                        block["data"] = json!({ "level": level, "text": rest });
-                        return true;
-                    }
-                    crate::rich_text::SmartTransform::Tasks(rest) => {
-                        block["type"] = json!("todo_list");
-                        block["data"] = json!({
-                            "title": "",
-                            "items": [
-                                { "id": crate::mime::new_block_id("task"), "text": rest, "done": false, "status": "todo" }
-                            ]
-                        });
-                        return true;
-                    }
-                    crate::rich_text::SmartTransform::Callout(rest) => {
-                        block["type"] = json!("callout");
-                        block["data"] = json!({
-                            "title": t(locale, Key::BlockCallout),
-                            "content": rest,
-                            "tone": "emerald"
-                        });
-                        return true;
-                    }
-                    crate::rich_text::SmartTransform::Code(rest) => {
-                        block["type"] = json!("code_repl");
-                        block["data"] = json!({ "language": "text", "code": rest });
-                        return true;
-                    }
-                }
-            }
-
-            let has_focus = response.has_focus();
-            let sel_key = response.id.with("saved-selection");
-
-            if has_focus {
-                if let Some(cursor_range) = output.cursor_range {
-                    let p_idx = cursor_range.primary.index;
-                    let s_idx = cursor_range.secondary.index;
-                    if p_idx != s_idx {
-                        let c_min: usize = p_idx.min(s_idx).into();
-                        let c_max: usize = p_idx.max(s_idx).into();
-                        let (b_start, b_end) =
-                            crate::rich_text::char_range_to_byte_range(&text, c_min, c_max);
-                        if b_start < b_end && b_end <= text.len() {
-                            let r1 = output.galley.pos_from_cursor(cursor_range.primary);
-                            let r2 = output.galley.pos_from_cursor(cursor_range.secondary);
-                            let sel_rect = r1.union(r2).translate(output.galley_pos.to_vec2());
-                            ui.data_mut(|d| {
-                                d.insert_temp(
-                                    sel_key,
-                                    crate::rich_text::SavedSelection::new(sel_rect, b_start, b_end),
-                                );
-                            });
-                        }
-                    } else {
-                        ui.data_mut(|d| d.remove_temp::<crate::rich_text::SavedSelection>(sel_key));
-                    }
-                }
-            }
-
-            let saved_selection =
-                ui.data(|d| d.get_temp::<crate::rich_text::SavedSelection>(sel_key));
-            let bubble_id = response.id.with("floating-bubble-menu");
-            let bubble_rect = crate::rich_text::toolbar_rect(ui, bubble_id);
-
-            if has_focus {
-                if let Some(sel) = saved_selection {
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B)) {
-                        let (s, e) = crate::rich_text::toggle_wrap(
-                            &mut text,
-                            sel.b_start,
-                            sel.b_end,
-                            "**",
-                            "**",
-                        );
-                        set_block_text(block, text);
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                sel_key,
-                                crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                            )
-                        });
-                        return true;
-                    }
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::I)) {
-                        let (s, e) = crate::rich_text::toggle_wrap(
-                            &mut text,
-                            sel.b_start,
-                            sel.b_end,
-                            "_",
-                            "_",
-                        );
-                        set_block_text(block, text);
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                sel_key,
-                                crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                            )
-                        });
-                        return true;
-                    }
-                    if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
-                        let (s, e) = crate::rich_text::toggle_wrap(
-                            &mut text,
-                            sel.b_start,
-                            sel.b_end,
-                            "[[",
-                            "]]",
-                        );
-                        set_block_text(block, text);
-                        ui.data_mut(|d| {
-                            d.insert_temp(
-                                sel_key,
-                                crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                            )
-                        });
-                        return true;
-                    }
-                }
-            }
-
-            if let Some(sel) = saved_selection {
-                let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-                let hovering_bubble =
-                    pointer_pos.map_or(false, |p| bubble_rect.map_or(false, |r| r.contains(p)));
-
-                if has_focus || hovering_bubble {
-                    if let Some(bubble_action) =
-                        crate::rich_text::draw_bubble_toolbar(ui, bubble_id, sel.rect(), locale)
-                    {
-                        match bubble_action {
-                            crate::rich_text::BubbleAction::ToggleBold => {
-                                let (s, e) = crate::rich_text::toggle_wrap(
-                                    &mut text,
-                                    sel.b_start,
-                                    sel.b_end,
-                                    "**",
-                                    "**",
-                                );
-                                set_block_text(block, text);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        sel_key,
-                                        crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                                    )
-                                });
-                                return true;
-                            }
-                            crate::rich_text::BubbleAction::ToggleItalic => {
-                                let (s, e) = crate::rich_text::toggle_wrap(
-                                    &mut text,
-                                    sel.b_start,
-                                    sel.b_end,
-                                    "_",
-                                    "_",
-                                );
-                                set_block_text(block, text);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        sel_key,
-                                        crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                                    )
-                                });
-                                return true;
-                            }
-                            crate::rich_text::BubbleAction::ToggleWikiLink => {
-                                let (s, e) = crate::rich_text::toggle_wrap(
-                                    &mut text,
-                                    sel.b_start,
-                                    sel.b_end,
-                                    "[[",
-                                    "]]",
-                                );
-                                set_block_text(block, text);
-                                ui.data_mut(|d| {
-                                    d.insert_temp(
-                                        sel_key,
-                                        crate::rich_text::SavedSelection::new(sel.rect(), s, e),
-                                    )
-                                });
-                                return true;
-                            }
-                            crate::rich_text::BubbleAction::TransformBlock(t_name) => {
-                                let target = match t_name {
-                                    "heading_1" => BlockKind::Heading,
-                                    "heading_2" => BlockKind::Heading,
-                                    "heading_3" => BlockKind::Heading,
-                                    "todo_list" => BlockKind::Tasks,
-                                    "callout" => BlockKind::Callout,
-                                    "code_repl" => BlockKind::Code,
-                                    _ => BlockKind::Text,
-                                };
-                                let target_level = match t_name {
-                                    "heading_1" => Some(1),
-                                    "heading_2" => Some(2),
-                                    "heading_3" => Some(3),
-                                    _ => None,
-                                };
-
-                                let before = text[..sel.b_start].trim_end().to_string();
-                                let target_text = text[sel.b_start..sel.b_end].trim().to_string();
-                                let after = text[sel.b_end..].trim_start().to_string();
-
-                                if before.is_empty() && after.is_empty() {
-                                    *op = Some(BlockOp::TransformTo(target));
-                                    if let Some(lvl) = target_level {
-                                        block["data"]["level"] = json!(lvl);
-                                    }
-                                } else {
-                                    *op = Some(BlockOp::SplitParagraph {
-                                        before,
-                                        target_kind: target,
-                                        target_level,
-                                        target_text,
-                                        after,
-                                    });
-                                }
-                                ui.data_mut(|d| {
-                                    d.remove_temp::<crate::rich_text::SavedSelection>(sel_key)
-                                });
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Slash menu: "/" opens the block palette, filtered by whatever
-            // is typed after the slash — the hint under the page keeps its
-            // promise now.
-            if has_focus && text.starts_with('/') && !text.contains('\n') {
-                if let Some(kind) = slash_menu(ui, response.id, response.rect, &text, locale) {
-                    set_block_text(block, String::new());
-                    *op = Some(BlockOp::TransformTo(kind));
-                    return true;
-                }
-            }
-
-            let changed = if response.changed() {
-                set_block_text(block, text);
-                true
-            } else {
-                false
-            };
-            // Leaving focus returns a rich paragraph to its read-only preview.
-            if rich && response.lost_focus() {
-                ui.data_mut(|d| d.insert_temp(editing_key, false));
-            }
-            changed
+        "paragraph" => draw_text_block(
+            ui,
+            block,
+            op,
+            locale,
+            TextBlockSpec {
+                size: 15.5,
+                family: FontFamily::Proportional,
+                color: theme::ink(),
+                placeholder: t(locale, Key::PlaceholderParagraph).to_string(),
+                wrap_body,
+                next_kind: BlockKind::Text,
+                rich_preview: true,
+                markdown_shortcuts: true,
+            },
+        ),
+        "divider" => {
+            draw_divider_block(ui);
+            false
         }
         "todo_list" => draw_todo_block(ui, block, locale),
         "callout" => draw_callout_block(ui, block, locale),
@@ -1559,6 +1133,473 @@ pub fn draw_block_content(
     }
 }
 
+
+/// Per-block look & behaviour of a text-editor block (heading or paragraph).
+struct TextBlockSpec {
+    size: f32,
+    family: FontFamily,
+    color: egui::Color32,
+    placeholder: String,
+    wrap_body: bool,
+    next_kind: BlockKind,
+    rich_preview: bool,
+    markdown_shortcuts: bool,
+}
+
+/// Byte index of a char offset inside `text` (clamped to the end).
+pub(crate) fn char_to_byte(text: &str, char_index: usize) -> usize {
+    text.char_indices()
+        .nth(char_index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
+
+/// Char offset of a byte index inside `text`.
+pub(crate) fn byte_to_char(text: &str, byte_index: usize) -> usize {
+    text[..byte_index.min(text.len())].chars().count()
+}
+
+/// Selection after `toggle_wrap`: when the span is wrapped in delimiters the
+/// inner text is selected (typing continues in the style), otherwise the
+/// selection is what toggle_wrap returned.
+fn inner_selection(text: &str, start: usize, end: usize, prefix: &str, suffix: &str) -> (usize, usize) {
+    if end <= text.len()
+        && start + prefix.len() + suffix.len() <= end
+        && text[start..end].starts_with(prefix)
+        && text[start..end].ends_with(suffix)
+    {
+        (start + prefix.len(), end - suffix.len())
+    } else {
+        (start.min(text.len()), end.min(text.len()))
+    }
+}
+
+fn editor_char_range(ctx: &egui::Context, id: egui::Id) -> Option<(usize, usize)> {
+    let state = egui::text_edit::TextEditState::load(ctx, id)?;
+    let range = state.cursor.char_range()?;
+    let a = usize::from(range.primary.index).min(usize::from(range.secondary.index));
+    let b = usize::from(range.primary.index).max(usize::from(range.secondary.index));
+    Some((a, b))
+}
+
+/// Put keyboard focus on a block editor and place the caret at `char_index`
+/// (clamped inside the text the editor shows).
+pub(crate) fn request_editor_focus(ctx: &egui::Context, id: egui::Id, char_index: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+        egui::text::CCursor::new(char_index),
+    )));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+fn store_editor_selection(ctx: &egui::Context, id: egui::Id, start: usize, end: usize) {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+        egui::text::CCursor::new(start),
+        egui::text::CCursor::new(end),
+    )));
+    state.store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+}
+
+/// Ask for keyboard focus on the block with this id on its next frame.
+pub fn request_block_focus(ui: &Ui, block_id: &str, caret: Option<usize>) {
+    ui.data_mut(|d| {
+        d.insert_temp(egui::Id::new("focus-block-id"), block_id.to_string());
+        d.insert_temp(egui::Id::new("focus-block-caret"), caret);
+    });
+}
+
+/// Consume a pending focus request for `block_id`: returns `Some(caret)`
+/// (caret = None means "at the end").
+fn take_block_focus_request(ui: &Ui, block_id: &str) -> Option<Option<usize>> {
+    ui.data_mut(|d| {
+        if d.get_temp::<String>(egui::Id::new("focus-block-id")).as_deref() == Some(block_id) {
+            d.remove_temp::<String>(egui::Id::new("focus-block-id"));
+            let caret = d
+                .remove_temp::<Option<usize>>(egui::Id::new("focus-block-caret"))
+                .flatten();
+            Some(caret)
+        } else {
+            None
+        }
+    })
+}
+
+/// Same, exposed for block renderers outside this module (callout/quote).
+pub(crate) fn take_block_focus_request_for(ui: &Ui, block_id: &str) -> Option<Option<usize>> {
+    take_block_focus_request(ui, block_id)
+}
+
+fn draw_divider_block(ui: &mut Ui) {
+    ui.add_space(8.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::hover());
+    let y = rect.center().y;
+    let cx = rect.center().x;
+    let gap = 16.0;
+    let stroke = Stroke::new(1.0, theme::line_strong());
+    ui.painter()
+        .line_segment([pos2(rect.left(), y), pos2(cx - gap, y)], stroke);
+    ui.painter()
+        .line_segment([pos2(cx + gap, y), pos2(rect.right(), y)], stroke);
+    let d = 3.5;
+    ui.painter().add(egui::Shape::convex_polygon(
+        vec![
+            pos2(cx, y - d),
+            pos2(cx + d, y),
+            pos2(cx, y + d),
+            pos2(cx - d, y),
+        ],
+        theme::muted(),
+        Stroke::NONE,
+    ));
+    ui.add_space(8.0);
+}
+
+/// Apply a "Turn into…" bubble action to the current block.
+fn handle_transform_action(
+    ui: &Ui,
+    text: &str,
+    b_start: usize,
+    b_end: usize,
+    t_name: &str,
+    op: &mut Option<BlockOp>,
+) {
+    let _ = ui;
+    let (target, target_level) = match t_name {
+        "heading_1" => (BlockKind::Heading, Some(1)),
+        "heading_2" => (BlockKind::Heading, Some(2)),
+        "heading_3" => (BlockKind::Heading, Some(3)),
+        "todo_list" => (BlockKind::Tasks, None),
+        "callout" => (BlockKind::Callout, None),
+        "quote" => (BlockKind::Quote, None),
+        "divider" => (BlockKind::Divider, None),
+        "code_repl" => (BlockKind::Code, None),
+        _ => (BlockKind::Text, None),
+    };
+    let start = b_start.min(text.len());
+    let end = b_end.min(text.len()).max(start);
+    let before = text[..start].trim_end().to_string();
+    let target_text = text[start..end].trim().to_string();
+    let after = text[end..].trim_start().to_string();
+    if before.is_empty() && after.is_empty() {
+        match target_level {
+            Some(level) => *op = Some(BlockOp::TransformHeading(level)),
+            None => *op = Some(BlockOp::TransformTo(target)),
+        }
+    } else {
+        *op = Some(BlockOp::SplitParagraph {
+            before,
+            target_kind: target,
+            target_level,
+            target_text,
+            after,
+        });
+    }
+}
+
+/// One editable rich-text block (heading or paragraph): keyboard shortcuts
+/// (`Ctrl+B/I/U/K/E`, `Ctrl+Shift+X/H`), Enter-to-split, Backspace-to-merge,
+/// caret-preserving style toggles, the floating bubble toolbar and the
+/// read-only preview for inline math/link paragraphs.
+fn draw_text_block(
+    ui: &mut Ui,
+    block: &mut Value,
+    op: &mut Option<BlockOp>,
+    locale: Locale,
+    spec: TextBlockSpec,
+) -> bool {
+    let block_id = block
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or("blk")
+        .to_string();
+    let editor_id = egui::Id::new(("block-editor", block_id.as_str()));
+    let editing_key = egui::Id::new(("rich-preview-editing", block_id.as_str()));
+    let source = block_data_text(block);
+    let rich = spec.rich_preview && inline::has_rich_content(&source);
+    if rich {
+        let editing: bool = ui.data(|d| d.get_temp(editing_key).unwrap_or(false));
+        if !editing {
+            if inline::draw_preview(ui, &source, spec.size, spec.wrap_body)
+                == inline::PreviewAction::Clicked
+            {
+                ui.data_mut(|d| d.insert_temp(editing_key, true));
+                request_editor_focus(ui.ctx(), editor_id, source.chars().count());
+            }
+            return false;
+        }
+    }
+
+    let ctx = ui.ctx().clone();
+    let mut text = source;
+
+    // Pending focus request (new block from Enter / menu / merge).
+    if let Some(caret) = take_block_focus_request(ui, &block_id) {
+        let caret = caret.unwrap_or_else(|| text.chars().count());
+        request_editor_focus(&ctx, editor_id, caret);
+    }
+
+    let mut changed_locally = false;
+    let has_focus_before = ui.memory(|m| m.has_focus(editor_id));
+    let mut sel_before: Option<(usize, usize)> = None;
+    let mut caret_chars = (text.chars().count(), text.chars().count());
+    if let Some((cmin, cmax)) = editor_char_range(&ctx, editor_id) {
+        caret_chars = (cmin, cmax);
+        if cmin != cmax {
+            let (s, e) = crate::rich_text::char_range_to_byte_range(&text, cmin, cmax);
+            sel_before = Some((s, e));
+        }
+    }
+
+    if has_focus_before && !changed_locally {
+        // Inline style shortcuts. Handled before the TextEdit sees the key so
+        // the selection stays inside the mark and the caret keeps its place.
+        let shift_cmd = egui::Modifiers {
+            command: true,
+            shift: true,
+            ..Default::default()
+        };
+        let shortcuts: [(egui::Modifiers, egui::Key, &'static str, &'static str); 7] = [
+            (egui::Modifiers::COMMAND, egui::Key::B, "**", "**"),
+            (egui::Modifiers::COMMAND, egui::Key::I, "_", "_"),
+            (egui::Modifiers::COMMAND, egui::Key::U, "++", "++"),
+            (shift_cmd, egui::Key::X, "~~", "~~"),
+            (shift_cmd, egui::Key::H, "==", "=="),
+            (egui::Modifiers::COMMAND, egui::Key::E, "`", "`"),
+            (egui::Modifiers::COMMAND, egui::Key::K, "[[", "]]"),
+        ];
+        for (mods, key, prefix, suffix) in shortcuts {
+            let allowed = ui.input(|i| {
+                !i.modifiers.alt && (mods.shift || !i.modifiers.shift)
+            });
+            if !allowed {
+                continue;
+            }
+            if ui.input_mut(|i| i.consume_key(mods, key)) {
+                if let Some((bs, be)) = sel_before {
+                    let (s, e) =
+                        crate::rich_text::toggle_wrap(&mut text, bs, be, prefix, suffix);
+                    let inner = inner_selection(&text, s, e, prefix, suffix);
+                    store_editor_selection(
+                        &ctx,
+                        editor_id,
+                        byte_to_char(&text, inner.0),
+                        byte_to_char(&text, inner.1),
+                    );
+                    set_block_text(block, text.clone());
+                    changed_locally = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if has_focus_before && !changed_locally {
+        let plain_enter = ui.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::Enter));
+        if plain_enter {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+            });
+            let (cmin, cmax) = caret_chars;
+            let b0 = char_to_byte(&text, cmin);
+            let b1 = char_to_byte(&text, cmax);
+            let before = text[..b0].to_string();
+            let after = text[b1..].to_string();
+            // `---` / `***` / `___` + Enter turns the block into a divider and
+            // starts a fresh paragraph right below it.
+            if spec.markdown_shortcuts
+                && after.trim().is_empty()
+                && matches!(before.trim(), "---" | "***" | "___")
+            {
+                *block = BlockKind::Divider.block(locale);
+                *op = Some(BlockOp::InsertBelow(BlockKind::Text, String::new()));
+                return true;
+            }
+            set_block_text(block, before.clone());
+            *op = Some(BlockOp::EnterSplit {
+                before,
+                after,
+                next_kind: spec.next_kind,
+            });
+            return true;
+        }
+        let plain_backspace =
+            ui.input(|i| !i.modifiers.any() && i.key_pressed(egui::Key::Backspace));
+        if plain_backspace && sel_before.is_none() && caret_chars.0 == 0 {
+            ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace);
+            });
+            *op = Some(BlockOp::MergeWithPrev {
+                current_text: text.clone(),
+            });
+            return true;
+        }
+    }
+
+    let rows = text.lines().count().max(1);
+    let size = spec.size;
+    let wrap_body = spec.wrap_body;
+    let mut layouter = move |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap: f32| {
+        // "Word wrap off": every paragraph becomes one long line with a
+        // horizontal strip inside its own editor (prose-code style).
+        let wrap = if wrap_body { wrap } else { f32::INFINITY };
+        links::layout(ui, buffer.as_str(), size, wrap)
+    };
+    let output = TextEdit::multiline(&mut text)
+        .id(editor_id)
+        .font(FontId::new(spec.size, spec.family.clone()))
+        .text_color(spec.color)
+        .frame(Frame::NONE)
+        .margin(Margin::same(0))
+        .desired_width(f32::INFINITY)
+        .desired_rows(rows)
+        .layouter(&mut layouter)
+        .hint_text(spec.placeholder.as_str())
+        .show(ui);
+    let response = output.response.response;
+
+    // Smart markdown prefix transform: `# `, `## `, `[] `, `> `, ` ``` ` at the
+    // start of a paragraph convert the block as you type.
+    if spec.markdown_shortcuts {
+        if let Some(transform) = crate::rich_text::detect_smart_transform(&text) {
+            match transform {
+                crate::rich_text::SmartTransform::Heading(level, rest) => {
+                    block["type"] = json!("heading");
+                    block["data"] = json!({ "level": level, "text": rest });
+                    return true;
+                }
+                crate::rich_text::SmartTransform::Tasks(rest) => {
+                    block["type"] = json!("todo_list");
+                    block["data"] = json!({
+                        "title": "",
+                        "items": [
+                            { "id": crate::mime::new_block_id("task"), "text": rest, "done": false, "status": "todo" }
+                        ]
+                    });
+                    return true;
+                }
+                crate::rich_text::SmartTransform::Callout(rest) => {
+                    block["type"] = json!("callout");
+                    block["data"] = json!({
+                        "title": t(locale, Key::BlockCallout),
+                        "content": rest,
+                        "tone": "emerald"
+                    });
+                    request_editor_focus(&ctx, editor_id, rest.chars().count());
+                    return true;
+                }
+                crate::rich_text::SmartTransform::Code(rest) => {
+                    block["type"] = json!("code_repl");
+                    block["data"] = json!({ "language": "text", "code": rest });
+                    return true;
+                }
+            }
+        }
+    }
+
+    let has_focus = response.has_focus();
+    let sel_key = editor_id.with("saved-selection");
+    if has_focus {
+        if let Some(cursor_range) = output.cursor_range {
+            let p_idx = cursor_range.primary.index;
+            let s_idx = cursor_range.secondary.index;
+            if p_idx != s_idx {
+                let c_min = usize::from(p_idx.min(s_idx));
+                let c_max = usize::from(p_idx.max(s_idx));
+                let (b_start, b_end) =
+                    crate::rich_text::char_range_to_byte_range(&text, c_min, c_max);
+                if b_start < b_end && b_end <= text.len() {
+                    let r1 = output.galley.pos_from_cursor(cursor_range.primary);
+                    let r2 = output.galley.pos_from_cursor(cursor_range.secondary);
+                    let sel_rect = r1.union(r2).translate(output.galley_pos.to_vec2());
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            sel_key,
+                            crate::rich_text::SavedSelection::new(sel_rect, b_start, b_end),
+                        );
+                    });
+                }
+            } else {
+                ui.data_mut(|d| d.remove_temp::<crate::rich_text::SavedSelection>(sel_key));
+            }
+        }
+    }
+    let saved_selection = ui.data(|d| d.get_temp::<crate::rich_text::SavedSelection>(sel_key));
+    let bubble_id = editor_id.with("floating-bubble-menu");
+    let bubble_rect = crate::rich_text::toolbar_rect(ui, bubble_id);
+
+    if let Some(sel) = saved_selection {
+        let pointer_pos = ui.input(|i| i.pointer.hover_pos());
+        let hovering_bubble =
+            pointer_pos.map_or(false, |p| bubble_rect.map_or(false, |r| r.contains(p)));
+        if has_focus || hovering_bubble {
+            if let Some(bubble_action) =
+                crate::rich_text::draw_bubble_toolbar(ui, bubble_id, sel.rect(), locale)
+            {
+                if let Some((prefix, suffix)) = crate::rich_text::style_delims(bubble_action) {
+                    let (s, e) = crate::rich_text::toggle_wrap(
+                        &mut text,
+                        sel.b_start,
+                        sel.b_end,
+                        prefix,
+                        suffix,
+                    );
+                    let inner = inner_selection(&text, s, e, prefix, suffix);
+                    store_editor_selection(
+                        &ctx,
+                        editor_id,
+                        byte_to_char(&text, inner.0),
+                        byte_to_char(&text, inner.1),
+                    );
+                    ui.data_mut(|d| {
+                        d.insert_temp(
+                            sel_key,
+                            crate::rich_text::SavedSelection::new(sel.rect(), inner.0, inner.1),
+                        )
+                    });
+                    set_block_text(block, text);
+                    return true;
+                }
+                if let crate::rich_text::BubbleAction::TransformBlock(t_name) = bubble_action {
+                    handle_transform_action(ui, &text, sel.b_start, sel.b_end, t_name, op);
+                    ui.data_mut(|d| {
+                        d.remove_temp::<crate::rich_text::SavedSelection>(sel_key)
+                    });
+                    return true;
+                }
+            }
+        }
+    }
+
+    // Slash menu: "/" opens the block palette, filtered by whatever
+    // is typed after the slash — the hint under the page keeps its
+    // promise now.
+    if spec.markdown_shortcuts
+        && has_focus
+        && text.starts_with('/')
+        && !text.contains('\n')
+    {
+        if let Some(kind) = slash_menu(ui, response.id, response.rect, &text, locale) {
+            set_block_text(block, String::new());
+            *op = Some(BlockOp::TransformTo(kind));
+            return true;
+        }
+    }
+
+    let changed_in_text = if response.changed() {
+        set_block_text(block, text);
+        true
+    } else {
+        false
+    };
+    // Leaving focus returns a rich paragraph to its read-only preview.
+    if rich && response.lost_focus() {
+        ui.data_mut(|d| d.insert_temp(editing_key, false));
+    }
+    changed_locally || changed_in_text
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1598,7 +1639,7 @@ mod tests {
 
     #[test]
     fn test_slash_matches() {
-        assert_eq!(slash_matches("", Locale::En).len(), 13);
+        assert_eq!(slash_matches("", Locale::En).len(), 15);
         let ru = slash_matches("загол", Locale::Ru);
         assert_eq!(ru, vec![BlockKind::Heading]);
         // The English label is a fallback inside the Russian locale too.
@@ -2180,5 +2221,341 @@ mod drag_reorder_tests {
             text.contains("$x^2$"),
             "raw source must stay intact, got {text:?}"
         );
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn draw_block_frame(
+        ctx: &egui::Context,
+        block: &mut Value,
+        kind: &str,
+        events: Vec<egui::Event>,
+    ) -> (bool, Option<BlockOp>, egui::FullOutput) {
+        let mut op = None;
+        let mut changed = false;
+        let mut out = ctx.run_ui(paragraph_raw(events), |ui| {
+            changed = draw_block_content(
+                ui,
+                block,
+                kind,
+                &mut [],
+                Locale::En,
+                &mut op,
+                true,
+                None,
+            );
+        });
+        out.textures_delta.clear();
+        (changed, op, out)
+    }
+
+    /// The complaint that started this: a Callout could only be produced by
+    /// converting another block and never edited. One click now opens it and
+    /// typing writes straight into `data.content`.
+    #[test]
+    fn callout_single_click_edits_content() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "c-edit",
+            "type": "callout",
+            "data": { "title": "Note", "content": "hello", "tone": "emerald", "icon": "info" }
+        });
+        let _ = draw_block_frame(&ctx, &mut block, "callout", Vec::new());
+        let click = pos2(40.0, 32.0);
+        let _ = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![egui::Event::PointerMoved(click)],
+        );
+        let _ = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![pointer_button(click, true)],
+        );
+        let _ = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![pointer_button(click, false)],
+        );
+        let (changed, _, _) = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![egui::Event::Text("!".to_string())],
+        );
+        assert!(changed, "typing into the callout must report a change");
+        assert_eq!(block["type"], "callout");
+        let content = block["data"]["content"].as_str().unwrap_or("");
+        assert!(
+            content.contains('!'),
+            "single-click editing must append typed text, got {content:?}"
+        );
+        assert_eq!(block["data"]["title"], "Note");
+    }
+
+    /// An empty callout is still a one-click editing target (no double click).
+    #[test]
+    fn empty_callout_single_click_opens_editor() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "c-empty",
+            "type": "callout",
+            "data": { "title": "", "content": "", "tone": "blue", "icon": "info" }
+        });
+        let _ = draw_block_frame(&ctx, &mut block, "callout", Vec::new());
+        let click = pos2(40.0, 20.0);
+        let _ = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![egui::Event::PointerMoved(click)],
+        );
+        let _ = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![pointer_button(click, true)],
+        );
+        let _ = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![pointer_button(click, false)],
+        );
+        let (changed, _, _) = draw_block_frame(
+            &ctx,
+            &mut block,
+            "callout",
+            vec![egui::Event::Text("note".to_string())],
+        );
+        assert!(changed);
+        assert_eq!(block["data"]["content"], "note");
+    }
+
+    /// Enter in a paragraph splits at the caret and emits EnterSplit.
+    #[test]
+    fn enter_splits_paragraph_at_caret() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-enter",
+            "type": "paragraph",
+            "data": { "text": "hello world" }
+        });
+        let editor_id = egui::Id::new(("block-editor", "p-enter"));
+        let mut state = egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(5),
+        )));
+        state.store(&ctx, editor_id);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        let (changed, op, _) = draw_block_frame(
+            &ctx,
+            &mut block,
+            "paragraph",
+            vec![key_event(egui::Key::Enter, egui::Modifiers::NONE)],
+        );
+        assert!(changed);
+        match op {
+            Some(BlockOp::EnterSplit {
+                before,
+                after,
+                next_kind,
+            }) => {
+                assert_eq!(before, "hello");
+                assert_eq!(after, " world");
+                assert_eq!(next_kind, BlockKind::Text);
+            }
+            other => panic!("expected EnterSplit, got {other:?}"),
+        }
+        assert_eq!(block["data"]["text"], "hello");
+    }
+
+    /// Backspace at the very start asks to merge into the previous block.
+    #[test]
+    fn backspace_at_start_merges_with_previous() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-merge",
+            "type": "paragraph",
+            "data": { "text": "second" }
+        });
+        let editor_id = egui::Id::new(("block-editor", "p-merge"));
+        let mut state = egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+            egui::text::CCursor::new(0),
+        )));
+        state.store(&ctx, editor_id);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        let (_, op, _) = draw_block_frame(
+            &ctx,
+            &mut block,
+            "paragraph",
+            vec![key_event(egui::Key::Backspace, egui::Modifiers::NONE)],
+        );
+        match op {
+            Some(BlockOp::MergeWithPrev { current_text }) => {
+                assert_eq!(current_text, "second");
+            }
+            other => panic!("expected MergeWithPrev, got {other:?}"),
+        }
+    }
+
+    /// Ctrl+B wraps the keyboard selection and leaves the inner text selected
+    /// so typing continues in the mark (caret did not jump back to index 0).
+    #[test]
+    fn ctrl_b_wraps_selection_and_keeps_inner_selection() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-bold",
+            "type": "paragraph",
+            "data": { "text": "hello world" }
+        });
+        let editor_id = egui::Id::new(("block-editor", "p-bold"));
+        let mut state = egui::text_edit::TextEditState::default();
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+            egui::text::CCursor::new(0),
+            egui::text::CCursor::new(5),
+        )));
+        state.store(&ctx, editor_id);
+        ctx.memory_mut(|m| m.request_focus(editor_id));
+        let cmd = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        let (changed, op, _) = draw_block_frame(
+            &ctx,
+            &mut block,
+            "paragraph",
+            vec![key_event(egui::Key::B, cmd)],
+        );
+        assert!(changed);
+        assert!(op.is_none());
+        assert_eq!(block["data"]["text"], "**hello** world");
+        let stored = egui::text_edit::TextEditState::load(&ctx, editor_id).expect("state");
+        let range = stored.cursor.char_range().expect("cursor range");
+        let min = usize::from(range.primary.index.min(range.secondary.index));
+        let max = usize::from(range.primary.index.max(range.secondary.index));
+        assert_eq!((min, max), (2, 7), "inner `hello` stays selected");
+        assert!(
+            ctx.memory(|m| m.has_focus(editor_id)),
+            "editor keeps focus after Ctrl+B"
+        );
+    }
+
+    /// Ctrl+Shift+H and Ctrl+E wrap in highlight / inline code marks.
+    #[test]
+    fn ctrl_shortcuts_cover_highlight_and_code() {
+        for (mods, key, expected) in [
+            (
+                egui::Modifiers {
+                    command: true,
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                egui::Key::H,
+                "==hi== there",
+            ),
+            (
+                egui::Modifiers {
+                    command: true,
+                    ctrl: true,
+                    ..Default::default()
+                },
+                egui::Key::E,
+                "`hi` there",
+            ),
+        ] {
+            let ctx = egui::Context::default();
+            let mut block = json!({
+                "id": "p-shortcut",
+                "type": "paragraph",
+                "data": { "text": "hi there" }
+            });
+            let editor_id = egui::Id::new(("block-editor", "p-shortcut"));
+            let mut state = egui::text_edit::TextEditState::default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(2),
+            )));
+            state.store(&ctx, editor_id);
+            ctx.memory_mut(|m| m.request_focus(editor_id));
+            let (changed, _, _) = draw_block_frame(
+                &ctx,
+                &mut block,
+                "paragraph",
+                vec![key_event(key, mods)],
+            );
+            assert!(changed);
+            assert_eq!(block["data"]["text"], expected);
+        }
+    }
+
+    /// A pending focus request lands on the new block: it owns the keyboard
+    /// and the caret waits at the end of its text.
+    #[test]
+    fn focus_request_lands_on_new_block_editor() {
+        let ctx = egui::Context::default();
+        let mut block = json!({
+            "id": "p-new",
+            "type": "paragraph",
+            "data": { "text": "hello" }
+        });
+        let setup = ctx.run_ui(paragraph_raw(Vec::new()), |ui| {
+            egui::Area::new(egui::Id::new("focus-harness"))
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    request_block_focus(ui, "p-new", None);
+                });
+        });
+        let mut setup = setup;
+        setup.textures_delta.clear();
+        let _ = draw_block_frame(&ctx, &mut block, "paragraph", Vec::new());
+        let editor_id = egui::Id::new(("block-editor", "p-new"));
+        assert!(
+            ctx.memory(|m| m.has_focus(editor_id)),
+            "inserted block editor must take focus"
+        );
+        let state = egui::text_edit::TextEditState::load(&ctx, editor_id).expect("state");
+        let range = state.cursor.char_range().expect("cursor range");
+        assert_eq!(
+            usize::from(range.primary.index),
+            5,
+            "caret waits at the end of the new block"
+        );
+    }
+
+    #[test]
+    fn quote_and_divider_blocks_are_created_and_transform() {
+        let quote = BlockKind::Quote.block(Locale::En);
+        assert_eq!(quote["type"], "callout");
+        assert_eq!(quote["data"]["icon"], "quote");
+        let divider = BlockKind::Divider.block(Locale::En);
+        assert_eq!(divider["type"], "divider");
+
+        let mut block = json!({
+            "id": "b-q",
+            "type": "paragraph",
+            "data": { "text": "wisdom" }
+        });
+        transform_block(&mut block, BlockKind::Quote, Locale::En);
+        assert_eq!(block["type"], "callout");
+        assert_eq!(block["data"]["icon"], "quote");
+        assert_eq!(block["data"]["content"], "wisdom");
+
+        transform_block(&mut block, BlockKind::Divider, Locale::En);
+        assert_eq!(block["type"], "divider");
     }
 }

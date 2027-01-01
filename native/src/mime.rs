@@ -474,6 +474,39 @@ pub fn assemble_eml(capsule: &Capsule) -> String {
     };
     let canvas_json = serde_json::to_string_pretty(&canvas).unwrap_or_else(|_| "{}".to_string());
     let html = generate_html(capsule);
+    // Pictures referenced by the note ship inline inside a multipart/related
+    // HTML part (Content-ID + cid: URLs): the letter opens with its images in
+    // place, and the loose attachment list keeps only the non-inline files.
+    let inline_images = collect_inline_images(capsule);
+    let related_boundary = format!(
+        "BOUNDARY_RELATED_{}",
+        stable_hash(&format!("{seed}|related"))
+    );
+    let html_part = if inline_images.is_empty() {
+        format!(
+            "--{payload_boundary}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Disposition: inline\r\n\r\n{html}"
+        )
+    } else {
+        let mut related = format!(
+            "--{related_boundary}\r\nContent-Type: text/html; charset=\"utf-8\"\r\nContent-Disposition: inline\r\n\r\n{html}"
+        );
+        for image in &inline_images {
+            let (encoding, payload) = attachment_payload(image.attachment);
+            related.push_str(&format!(
+                "\r\n--{related_boundary}\r\nContent-Type: {}; name=\"{}\"\r\nContent-ID: <{}>\r\nContent-Disposition: inline; filename=\"{}\"\r\nContent-Transfer-Encoding: {}\r\n\r\n{}",
+                clean_header(&image.attachment.mime_type),
+                clean_header(&image.attachment.name),
+                clean_header(&image.cid),
+                clean_header(&image.attachment.name),
+                encoding,
+                payload
+            ));
+        }
+        related.push_str(&format!("\r\n--{related_boundary}--"));
+        format!(
+            "--{payload_boundary}\r\nContent-Type: multipart/related; boundary=\"{related_boundary}\"; type=\"text/html\"\r\n\r\n{related}"
+        )
+    };
 
     let alternative = [
         format!("--{root_boundary}"),
@@ -485,11 +518,7 @@ pub fn assemble_eml(capsule: &Capsule) -> String {
         String::new(),
         canvas_json,
         String::new(),
-        format!("--{payload_boundary}"),
-        "Content-Type: text/html; charset=\"utf-8\"".to_string(),
-        "Content-Disposition: inline".to_string(),
-        String::new(),
-        html,
+        html_part,
         String::new(),
         format!("--{payload_boundary}--"),
     ]
@@ -514,20 +543,14 @@ pub fn assemble_eml(capsule: &Capsule) -> String {
         );
     }
 
+    let inlined_cids: Vec<String> = inline_images.iter().map(|img| img.cid.clone()).collect();
     for attachment in &capsule.attachments {
-        let cid = attachment
-            .cid
-            .trim_start_matches('<')
-            .trim_end_matches('>')
-            .trim_start_matches("cid:");
-        let (encoding, payload) = match &attachment.raw_b64 {
-            Some(raw) => ("base64".to_string(), raw.trim().to_string()),
-            None if needs_base64(&attachment.content) => (
-                "base64".to_string(),
-                BASE64.encode(attachment.content.as_bytes()),
-            ),
-            None => ("8bit".to_string(), attachment.content.clone()),
-        };
+        let cid = clean_cid(&attachment.cid);
+        if inlined_cids.iter().any(|inlined| inlined == &cid) {
+            // Already embedded inline in the HTML part above.
+            continue;
+        }
+        let (encoding, payload) = attachment_payload(attachment);
         parts.push(
             [
                 format!("--{root_boundary}"),
@@ -536,7 +559,7 @@ pub fn assemble_eml(capsule: &Capsule) -> String {
                     clean_header(&attachment.mime_type),
                     clean_header(&attachment.name)
                 ),
-                format!("Content-ID: <{}>", clean_header(cid)),
+                format!("Content-ID: <{}>", clean_header(&cid)),
                 format!(
                     "Content-Disposition: attachment; filename=\"{}\"",
                     clean_header(&attachment.name)
@@ -553,69 +576,373 @@ pub fn assemble_eml(capsule: &Capsule) -> String {
     format!("{}\r\n\r\n{}", headers.join("\r\n"), parts.join("\r\n"))
 }
 
+/// Transfer encoding + payload text for one attachment part.
+fn attachment_payload(attachment: &Attachment) -> (String, String) {
+    match &attachment.raw_b64 {
+        Some(raw) => ("base64".to_string(), raw.trim().to_string()),
+        None if needs_base64(&attachment.content) => (
+            "base64".to_string(),
+            BASE64.encode(attachment.content.as_bytes()),
+        ),
+        None => ("8bit".to_string(), attachment.content.clone()),
+    }
+}
+
+/// One image the note embeds. It ships inline inside the HTML part
+/// (`multipart/related` + `Content-ID` + `cid:` URL) instead of as a loose
+/// attachment, so a mail client shows the picture in place.
+struct InlineImage<'a> {
+    attachment: &'a Attachment,
+    cid: String,
+    caption: String,
+    width: Option<u32>,
+}
+
+fn clean_cid(raw: &str) -> String {
+    raw.trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim_start_matches("cid:")
+        .trim()
+        .to_string()
+}
+
+/// Scan `![alt](target)` tokens in a text.
+fn markdown_images(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(open) = text[cursor..].find("![") {
+        let start = cursor + open + 2;
+        let Some(mid) = text[start..].find("](") else {
+            break;
+        };
+        let alt_end = start + mid;
+        let target_start = alt_end + 2;
+        let Some(close) = text[target_start..].find(')') else {
+            break;
+        };
+        let target_end = target_start + close;
+        let alt = &text[start..alt_end];
+        let target = &text[target_start..target_end];
+        if !alt.contains('\n') && !target.contains('\n') && !target.trim().is_empty() {
+            out.push((alt.to_string(), target.trim().to_string()));
+        }
+        cursor = target_end + 1;
+        if cursor >= text.len() {
+            break;
+        }
+    }
+    out
+}
+
+/// Images the note embeds: image blocks plus inline `![alt](cid:…)` mentions
+/// in any text. Only attachments that actually exist are returned.
+fn collect_inline_images(capsule: &Capsule) -> Vec<InlineImage<'_>> {
+    let mut out: Vec<InlineImage<'_>> = Vec::new();
+    let mut add = |raw_cid: &str, caption: &str, width: Option<u32>| {
+        let clean = clean_cid(raw_cid);
+        if clean.is_empty() || out.iter().any(|img| img.cid == clean) {
+            return;
+        }
+        let Some(attachment) = capsule.attachments.iter().find(|att| {
+            clean_cid(&att.cid) == clean || att.name.eq_ignore_ascii_case(&clean)
+        }) else {
+            return;
+        };
+        out.push(InlineImage {
+            attachment,
+            cid: clean,
+            caption: caption.to_string(),
+            width,
+        });
+    };
+
+    for block in &capsule.blocks {
+        let kind = block_type(block);
+        let Some(data) = block.get("data") else {
+            continue;
+        };
+        if kind == "image" {
+            let cid = data.get("cid").and_then(Value::as_str).unwrap_or("");
+            let caption = data.get("caption").and_then(Value::as_str).unwrap_or("");
+            let width = data
+                .get("width")
+                .and_then(Value::as_u64)
+                .filter(|w| (1..100).contains(w))
+                .map(|w| w as u32);
+            add(cid, caption, width);
+        }
+        for key in ["text", "content", "code", "caption", "transcript"] {
+            if let Some(text) = data.get(key).and_then(Value::as_str) {
+                for (alt, target) in markdown_images(text) {
+                    add(&target, &alt, None);
+                }
+            }
+        }
+        if let Some(items) = data.get("items").and_then(Value::as_array) {
+            for item in items {
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    for (alt, target) in markdown_images(text) {
+                        add(&target, &alt, None);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+const LETTER_STYLE: &str = r#"
+:root { color-scheme: light dark; --bg:#f6f2ea; --paper:#fffdf8; --ink:#23201c; --muted:#7a7266; --rule:#e4dccd; --accent:#1f6feb; --code:#f1ede4; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg:#14161a; --paper:#1b1e24; --ink:#e9e5dc; --muted:#9a948a; --rule:#2c313a; --accent:#8ab4ff; --code:#232830; }
+}
+body { margin:0; background:var(--bg); color:var(--ink); font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Book Antiqua", serif; font-size:17px; line-height:1.65; }
+.letter { max-width: 720px; margin: 0 auto; padding: 48px 40px 64px; background: var(--paper); border-left: 1px solid var(--rule); border-right: 1px solid var(--rule); }
+h1.title { font-size: 2.1em; line-height: 1.18; margin: 0 0 6px; letter-spacing: -0.01em; }
+.meta { color: var(--muted); font-size: 0.82em; margin: 0 0 28px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+h1,h2,h3 { line-height: 1.25; margin: 1.5em 0 0.5em; letter-spacing: -0.01em; }
+h1 { font-size: 1.65em; } h2 { font-size: 1.35em; } h3 { font-size: 1.12em; }
+p { margin: 0.7em 0; }
+a { color: var(--accent); }
+.wikilink { color: var(--accent); text-decoration: underline; text-decoration-style: dotted; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.86em; background: var(--code); padding: 1px 4px; border-radius: 4px; }
+pre { background: var(--code); border: 1px solid var(--rule); border-radius: 8px; padding: 14px 16px; overflow-x: auto; line-height: 1.5; }
+pre code { background: transparent; padding: 0; }
+blockquote { margin: 1.1em 0; padding: 10px 16px; border-left: 4px solid var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent); border-radius: 0 8px 8px 0; }
+blockquote p { margin: 0.25em 0; }
+.callout-title { font-weight: 700; }
+.callout-emerald { border-left-color: #10b981; } .callout-amber { border-left-color: #f59e0b; }
+.callout-purple { border-left-color: #a78bfa; } .callout-rose { border-left-color: #fb7185; }
+blockquote.quote { border-left-color: var(--muted); background: transparent; font-style: italic; font-size: 1.05em; }
+hr.divider { border: 0; border-top: 1px solid var(--rule); width: 55%; margin: 2.2em auto; }
+mark { background: #fde68a; color: #23201c; padding: 0 2px; border-radius: 3px; }
+figure { margin: 1.4em 0; text-align: center; }
+figure img { max-width: 100%; height: auto; border-radius: 6px; border: 1px solid var(--rule); }
+figcaption { color: var(--muted); font-size: 0.85em; margin-top: 6px; font-style: italic; }
+ul.tasks { list-style: none; padding-left: 0.2em; }
+ul.tasks li { margin: 0.3em 0; }
+table { border-collapse: collapse; width: 100%; font-size: 0.92em; margin: 1em 0; }
+th, td { border: 1px solid var(--rule); padding: 6px 9px; text-align: left; }
+th { background: var(--code); }
+.math-block { text-align: center; font-family: "Cambria Math", "STIX Two Math", Georgia, serif; font-size: 1.15em; margin: 1em 0; }
+.embed-note { color: var(--muted); font-size: 0.86em; }
+footer { color: var(--muted); font-size: 0.78em; margin-top: 36px; border-top: 1px solid var(--rule); padding-top: 10px; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+"#;
+
+/// The letter as a self-contained book-like HTML page: headings, formatted
+/// prose, callouts/quotes, dividers, tasks, code, tables, math source and
+/// inline images (`cid:` references resolved by the MIME structure).
 fn generate_html(capsule: &Capsule) -> String {
     let mut body = String::new();
+    let inline_images = collect_inline_images(capsule);
+
     for block in &capsule.blocks {
-        match block_type(block) {
+        let kind = block_type(block);
+        let data = block.get("data").cloned().unwrap_or(Value::Null);
+        let data_str = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or("");
+        match kind {
             "heading" => {
-                let level = block
-                    .get("data")
-                    .and_then(|d| d.get("level"))
+                let level = data
+                    .get("level")
                     .and_then(Value::as_u64)
                     .unwrap_or(1)
                     .clamp(1, 3);
                 body.push_str(&format!(
-                    "<h{level}>{}</h{level}>",
-                    escape_html(&block_data_text(block))
+                    "<h{level}>{}</h{level}>\n",
+                    crate::export::inline_html(data_str("text").trim())
                 ));
             }
             "paragraph" => {
-                body.push_str(&format!(
-                    "<p>{}</p>",
-                    escape_html(&block_data_text(block)).replace('\n', "<br>")
-                ));
+                let text = data_str("text").trim();
+                if !text.is_empty() {
+                    body.push_str(&format!(
+                        "<p>{}</p>\n",
+                        crate::export::inline_html(text)
+                    ));
+                }
             }
+            "callout" => {
+                let tone = match data_str("tone").trim() {
+                    "emerald" => "emerald",
+                    "amber" => "amber",
+                    "purple" => "purple",
+                    "rose" => "rose",
+                    _ => "blue",
+                };
+                let is_quote = data_str("icon").trim() == "quote";
+                let title = data_str("title").trim();
+                let mut content = data_str("content");
+                if content.trim().is_empty() {
+                    content = data_str("text");
+                }
+                if is_quote {
+                    body.push_str("<blockquote class=\"quote\">\n");
+                } else {
+                    body.push_str(&format!("<blockquote class=\"callout callout-{tone}\">\n"));
+                }
+                if !title.is_empty() {
+                    body.push_str(&format!(
+                        "<p class=\"callout-title\">{}</p>\n",
+                        crate::export::inline_html(title)
+                    ));
+                }
+                for para in content.trim().split("\n\n") {
+                    let para = para.trim();
+                    if !para.is_empty() {
+                        body.push_str(&format!(
+                            "<p>{}</p>\n",
+                            crate::export::inline_html(para).replace('\n', "<br>\n")
+                        ));
+                    }
+                }
+                body.push_str("</blockquote>\n");
+            }
+            "divider" => body.push_str("<hr class=\"divider\">\n"),
             "todo_list" => {
-                let title = block
-                    .get("data")
-                    .and_then(|d| d.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("Tasks");
-                body.push_str(&format!("<h3>{}</h3><ul>", escape_html(title)));
-                if let Some(items) = block
-                    .get("data")
-                    .and_then(|d| d.get("items"))
-                    .and_then(Value::as_array)
-                {
+                let title = data_str("title").trim();
+                if !title.is_empty() {
+                    body.push_str(&format!(
+                        "<h3>{}</h3>\n",
+                        crate::export::inline_html(title)
+                    ));
+                }
+                body.push_str("<ul class=\"tasks\">\n");
+                if let Some(items) = data.get("items").and_then(Value::as_array) {
                     for item in items {
                         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
                         let done = item
                             .get("status")
                             .and_then(Value::as_str)
-                            .map(|s| s == "done")
+                            .map(|status| status == "done")
                             .or_else(|| item.get("done").and_then(Value::as_bool))
                             .unwrap_or(false);
                         body.push_str(&format!(
-                            "<li>{} {}</li>",
+                            "<li>{} {}</li>\n",
                             if done { "☑" } else { "☐" },
-                            escape_html(text)
+                            crate::export::inline_html(text)
                         ));
                     }
                 }
-                body.push_str("</ul>");
+                body.push_str("</ul>\n");
+            }
+            "code_repl" | "code" => {
+                let language = data_str("language").trim();
+                body.push_str(&format!(
+                    "<pre><code class=\"language-{}\">{}</code></pre>\n",
+                    escape_html(language),
+                    escape_html(data_str("code"))
+                ));
+            }
+            "data_grid_view" => {
+                if let Some(rows) = data.get("rows").and_then(Value::as_array) {
+                    if !rows.is_empty() {
+                        body.push_str("<table>\n");
+                        for (row_index, row) in rows.iter().enumerate() {
+                            let cells = row.as_array().cloned().unwrap_or_default();
+                            if cells.is_empty() {
+                                continue;
+                            }
+                            body.push_str("<tr>");
+                            for cell in cells {
+                                let text = match cell {
+                                    Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                                let tag = if row_index == 0 { "th" } else { "td" };
+                                body.push_str(&format!(
+                                    "<{tag}>{}</{tag}>",
+                                    escape_html(text.as_str())
+                                ));
+                            }
+                            body.push_str("</tr>\n");
+                        }
+                        body.push_str("</table>\n");
+                    }
+                }
+            }
+            "math" => {
+                let source = data_str("content").trim();
+                if !source.is_empty() {
+                    body.push_str(&format!(
+                        "<p class=\"math-block\"><code>{}</code></p>\n",
+                        escape_html(source)
+                    ));
+                }
+            }
+            "image" => {
+                let cid = clean_cid(data_str("cid"));
+                let caption = data_str("caption").trim();
+                let known = !cid.is_empty()
+                    && capsule.attachments.iter().any(|att| {
+                        clean_cid(&att.cid) == cid || att.name.eq_ignore_ascii_case(&cid)
+                    });
+                if known {
+                    let width = data
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .filter(|w| (1..100).contains(w))
+                        .map(|w| format!(" width=\"{w}%\""))
+                        .unwrap_or_default();
+                    body.push_str(&format!(
+                        "<figure><img src=\"cid:{}\" alt=\"{}\"{}>",
+                        escape_html(&cid),
+                        escape_html(caption),
+                        width
+                    ));
+                    if !caption.is_empty() {
+                        body.push_str(&format!(
+                            "<figcaption>{}</figcaption>",
+                            crate::export::inline_html(caption)
+                        ));
+                    }
+                    body.push_str("</figure>\n");
+                } else {
+                    body.push_str(
+                        "<p class=\"embed-note\">[image block — no attachment]</p>\n",
+                    );
+                }
+            }
+            "audio_note" => {
+                let transcript = data_str("transcript").trim();
+                body.push_str("<p class=\"embed-note\">🎧 Audio note</p>\n");
+                if !transcript.is_empty() {
+                    body.push_str(&format!(
+                        "<p>{}</p>\n",
+                        crate::export::inline_html(transcript)
+                    ));
+                }
+            }
+            "pdf_embed" => {
+                body.push_str(&format!(
+                    "<p class=\"embed-note\">📄 PDF: {}</p>\n",
+                    escape_html(data_str("caption").trim())
+                ));
+            }
+            "drawio" => {
+                body.push_str(&format!(
+                    "<p class=\"embed-note\">◇ Diagram: {}</p>\n",
+                    escape_html(data_str("caption").trim())
+                ));
             }
             other => {
                 body.push_str(&format!(
-                    "<p><em>[{other} block — open in CapsuleCraft web for its canvas]</em></p>"
+                    "<p class=\"embed-note\">[{other} block]</p>\n"
                 ));
             }
         }
     }
 
+    let _ = inline_images;
+    let meta = format!(
+        "<p class=\"meta\">{} · {}</p>",
+        escape_html(capsule.from.trim()),
+        escape_html(capsule.date.trim())
+    );
     format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"generator\" content=\"CapsuleCraft Native\"></head><body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;max-width:720px;margin:32px auto;line-height:1.55;color:#23201c;background:#faf8f4;\"><h1>{}</h1>{}<hr><p style=\"color:#8a8175;font-size:12px\">Exported from CapsuleCraft Native · {}</p></body></html>",
-        escape_html(&capsule.subject),
-        body,
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><meta name=\"generator\" content=\"CapsuleCraft Native\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title><style>{LETTER_STYLE}</style></head>\n<body><div class=\"letter\"><h1 class=\"title\">{}</h1>{meta}{body}<footer>Exported from CapsuleCraft Native · {}</footer></div></body></html>",
+        escape_html(capsule.subject.trim()),
+        escape_html(capsule.subject.trim()),
         escape_html(&capsule.message_id)
     )
 }
@@ -687,9 +1014,19 @@ fn extract_json_part(body: &str, filename: &str) -> Option<String> {
 }
 
 fn parse_attachments(boundary: Option<&str>, body: &str) -> Vec<Attachment> {
+    parse_attachments_depth(boundary, body, 0)
+}
+
+/// Nested multiparts (multipart/related for inline images, alternative for
+/// the HTML + canvas payload) are walked recursively: attachments inside them
+/// are the same attachments.
+fn parse_attachments_depth(boundary: Option<&str>, body: &str, depth: usize) -> Vec<Attachment> {
     let Some(boundary) = boundary else {
         return Vec::new();
     };
+    if depth > 8 {
+        return Vec::new();
+    }
     let delimiter = format!("--{boundary}");
     let mut result = Vec::new();
 
@@ -705,6 +1042,9 @@ fn parse_attachments(boundary: Option<&str>, body: &str) -> Vec<Attachment> {
             .cloned()
             .unwrap_or_else(|| "text/plain".to_string());
         if content_type.to_ascii_lowercase().contains("multipart/") {
+            if let Some(inner) = header_param(&content_type, "boundary") {
+                result.extend(parse_attachments_depth(Some(&inner), raw_body, depth + 1));
+            }
             continue;
         }
 
@@ -1297,5 +1637,125 @@ mod tests {
         let parsed = parse_eml(&assemble_eml(&capsule), "test.eml", 0);
         assert_eq!(parsed.attachments[0].content, "Привет");
         assert!(parsed.attachments[0].raw_b64.is_some());
+    }
+
+    fn png_attachment() -> Attachment {
+        // 1×1 transparent PNG.
+        let raw = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        Attachment {
+            name: "inline.png".to_string(),
+            cid: "cid:inline-pic".to_string(),
+            mime_type: "image/png".to_string(),
+            content: String::new(),
+            size_bytes: 70,
+            raw_b64: Some(raw.to_string()),
+        }
+    }
+
+    #[test]
+    fn image_blocks_ship_inline_in_the_eml_html_part() {
+        let mut capsule = sample();
+        capsule.attachments.push(png_attachment());
+        capsule.blocks.push(json!({
+            "id": "img1",
+            "type": "image",
+            "data": { "cid": "cid:inline-pic", "caption": "A tiny dot", "width": 60 }
+        }));
+        let raw = assemble_eml(&capsule);
+
+        // HTML body references the picture by cid: and shows the caption.
+        assert!(raw.contains("multipart/related; boundary=\""), "related part missing");
+        assert!(raw.contains("<img src=\"cid:inline-pic\" alt=\"A tiny dot\""), "inline img missing");
+        assert!(raw.contains("<figcaption>A tiny dot</figcaption>"));
+        // One inline MIME part with Content-ID, Content-Disposition: inline,
+        // base64 payload; NOT duplicated as a loose attachment.
+        assert_eq!(raw.matches("Content-ID: <inline-pic>").count(), 1);
+        assert!(raw.contains("Content-Disposition: inline; filename=\"inline.png\""));
+        assert!(raw.contains("Content-Transfer-Encoding: base64"));
+        assert!(!raw.contains("Content-Disposition: attachment; filename=\"inline.png\""));
+
+        // Round-trip: the parser walks the nested multipart/related and gets
+        // the attachment (and its bytes) back.
+        let parsed = parse_eml(&raw, "test.eml", 0);
+        let image = parsed
+            .attachments
+            .iter()
+            .find(|att| att.name == "inline.png")
+            .expect("inline image attachment must survive the round trip");
+        assert_eq!(image.mime_type, "image/png");
+        assert_eq!(image.cid, "inline-pic");
+        assert!(image.raw_b64.as_deref().is_some_and(|b| !b.is_empty()));
+    }
+
+    #[test]
+    fn markdown_images_in_text_are_inlined_too() {
+        let mut capsule = sample();
+        capsule.attachments.push(png_attachment());
+        capsule.blocks.push(json!({
+            "id": "p-img",
+            "type": "paragraph",
+            "data": { "text": "Look: ![dot](cid:inline-pic) and **bold** text" }
+        }));
+        let raw = assemble_eml(&capsule);
+        assert!(raw.contains("Content-ID: <inline-pic>"));
+        assert!(raw.contains("<img class=\"inline-img\" src=\"cid:inline-pic\" alt=\"dot\">"));
+        assert!(raw.contains("<strong>bold</strong>"));
+    }
+
+    /// Writes a demo vault page exercising the book formatting for
+    /// `--snapshot` verification:
+    ///   cargo test --lib write_book_demo_vault -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn write_book_demo_vault() {
+        let mut capsule = Capsule::blank(
+            "<book-demo@vault.local>".to_string(),
+            "book.eml".to_string(),
+            "Книга перемен — глава первая".to_string(),
+        );
+        capsule.from = "Автор <author@local>".to_string();
+        capsule.to = "Читатель <reader@local>".to_string();
+        capsule.date = "Fri, 01 Jan 2027 12:00:00 +0300".to_string();
+        capsule.attachments.push(png_attachment());
+        capsule.blocks = vec![
+            json!({"id":"h1","type":"heading","data":{"level":1,"text":"Глава первая. **Тени**"}}),
+            json!({"id":"p1","type":"paragraph","data":{"text":"Он открыл письмо и увидел ==выделение==, ~~зачёркнутый~~ текст, ++подчёркнутое++ и H^2^O, а ещё `код` и [ссылку](https://example.org)."}}),
+            json!({"id":"p2","type":"paragraph","data":{"text":"Второй абзац с **жирным _наклонным_** и картинкой: ![крошечная точка](cid:inline-pic)"}}),
+            json!({"id":"q1","type":"callout","data":{"title":"","content":"Цитата главы — глубокая мысль, выделенная в книге курсивом.","icon":"quote","tone":"blue"}}),
+            json!({"id":"h2","type":"heading","data":{"level":2,"text":"Заметки на полях"}}),
+            json!({"id":"c1","type":"callout","data":{"title":"Врезка","content":"**Важно:** врезку теперь можно редактировать одним кликом.\n- пункт первый\n- пункт второй","tone":"emerald","icon":"info"}}),
+            json!({"id":"d1","type":"divider","data":{}}),
+            json!({"id":"t1","type":"todo_list","data":{"title":"Задачи главы","items":[{"id":"i1","text":"Дописать сцену","done":true,"status":"done"},{"id":"i2","text":"Сверить цитаты","done":false,"status":"todo"}]}}),
+            json!({"id":"k1","type":"code_repl","data":{"language":"rust","code":"fn main() {\n    println!(\"hello, book\");\n}"}}),
+            json!({"id":"img1","type":"image","data":{"cid":"cid:inline-pic","caption":"Крошечная точка","width":40}}),
+        ];
+        let dir = std::path::PathBuf::from("/tmp/cc-book-vault");
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = assemble_eml(&capsule);
+        std::fs::write(dir.join("book.eml"), &raw).unwrap();
+        println!("wrote {}", dir.join("book.eml").display());
+        assert!(raw.contains("multipart/related"));
+    }
+
+    #[test]
+    fn letter_html_is_book_formatted_without_inline_images() {
+        let mut capsule = sample();
+        capsule.blocks = vec![
+            json!({"id":"h","type":"heading","data":{"level":2,"text":"Chapter **One**"}}),
+            json!({"id":"p","type":"paragraph","data":{"text":"It was ==bright== and ~~cold~~."}}),
+            json!({"id":"c","type":"callout","data":{"title":"Careful","content":"Note *this*","tone":"amber"}}),
+            json!({"id":"q","type":"callout","data":{"title":"","content":"Quoted line","icon":"quote","tone":"blue"}}),
+            json!({"id":"d","type":"divider","data":{}}),
+        ];
+        let raw = assemble_eml(&capsule);
+        assert!(!raw.contains("multipart/related"), "no inline images → plain html part");
+        assert!(raw.contains("<h2>Chapter <strong>One</strong></h2>"));
+        assert!(raw.contains("<mark>bright</mark>"));
+        assert!(raw.contains("<s>cold</s>"));
+        assert!(raw.contains("class=\"callout callout-amber\""));
+        assert!(raw.contains("class=\"quote\""));
+        assert!(raw.contains("<hr class=\"divider\">"));
+        assert!(raw.contains("font-family: Georgia"), "book typography style");
+        assert!(raw.contains("Exported from CapsuleCraft Native"));
     }
 }

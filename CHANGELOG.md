@@ -3,6 +3,26 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.18.0] — 2027-01-01 — Book formatting, inline images in `.eml`, editable callouts, real keyboard editing
+
+### Added
+- **HTML-like inline formatting v2** — `links.rs` now understands `~~strike~~`, `==highlight==`, `++underline++`, `^superscript^`/`<sup>`, `<sub>`, and the HTML tags `<b>/<strong>`, `<i>/<em>`, `<u>`, `<s>/<del>`, `<mark>`, `<code>`, plus `![alt](cid:…)` inline images. Styles nest (`**bold _italic_**`), the editor layouter keeps the text byte-identical for the caret (`layout_job`), the clean reading layouter strips every delimiter (`layout_clean_job`), and the bubble toolbar gained `U/S/H/<>` buttons with tooltips.
+- **Book blocks** — `Quote` (callout with `icon: quote`: italic serif blockquote, no title) and `Divider` (hairline with a centre diamond) are new block kinds in the block menu, slash menu and bubble "Turn into…"; `---`/`***`/`___` + Enter turns a paragraph into a divider and starts a new paragraph below. `mail_view` renders quote/code/math/divider natively.
+- **Editable Callout (one click)** — the callout is no longer a view-only box that could only be produced by converting another block: one click anywhere on it switches to edit mode (title + body + 5 tone dots), typing writes straight into `data.title`/`data.content`, clicking outside returns to the clean preview; empty callouts show a hint and are clickable too. Callout bodies support the same inline shortcuts (`Ctrl+B/I/U/K/E`, `Ctrl+Shift+X/H`) and the clean `# ` / `## ` / `- ` / `1. ` mini-markup preview.
+- **Images inline inside the `.eml`** — `assemble_eml` now wraps the HTML letter in `multipart/related` when the page embeds images (image blocks and `![alt](cid:…)` in text): each picture is an inline MIME part (`Content-ID`, `Content-Disposition: inline`, base64) referenced as `<img src="cid:…">` in the HTML `<figure>`/inline image, and no longer duplicated as a loose attachment. `parse_attachments` walks nested multiparts recursively so the round-trip keeps the image bytes.
+- **Book-style HTML letter** — `generate_html` now emits a self-contained book page (embedded CSS with light/dark scheme, Georgia body, 720 px measure): rich inline formatting via the shared `inline_html`, headings, callouts/quotes, dividers, tasks, code blocks, inline-row tables, math source, inline images with captions and audio transcripts.
+- **`export.rs` HTML** — `inline_html` renders the new marks and safe tags (`s/mark/u/sup/sub/b/i/code`, `![alt](cid:…)` → `<img>`), `render_html_block` handles `divider` and `icon: quote` callouts; CSS for `mark`, `u`, `s`, `sup/sub`, `hr.divider`, `img.inline-img`, `blockquote.quote`.
+
+### Fixed
+- **Keyboard editing** — Enter in a paragraph/heading now splits at the caret into a new block (focus + caret move into it), Backspace at the start merges into the previous text block (or removes an empty one), menu-inserted blocks receive focus immediately, `Ctrl+B/I/U/K/E` and `Ctrl+Shift+X/H` wrap/unwrap the selection with the caret restored **inside** the mark, and `Ctrl+K` / `Ctrl+E` are no longer stolen by the global command-palette / export handlers while a text field owns the keyboard.
+- **`rich_text::char_range_to_byte_range`** — collapsed ranges (caret, `start == end`) and ranges ending at the last character used to snap to the end of the string (the `>=` clamp); fixed to `>` so `Ctrl+B` wraps exactly the selection and Enter splits exactly at the caret.
+- **Mouse hit areas** — clicking anywhere on a callout (title, body, padding) opens it for editing; the bubble toolbar is clamped to the window so it stays clickable near the left edge.
+- **Ghost markers** — delimiters in the editor are now much fainter (25 % alpha), so a formatted page reads like a rendered document while editing.
+
+### Tests
+- `cargo test --manifest-path native/Cargo.toml`: **707 passed, 0 failed, 3 ignored** (was 686 at v2.17.1).
+- New coverage: inline kinds/HTML tags, nested bold+italic, clean text stripping, editor byte identity, mark/stroke/superscript format sections, image spans, toolbar delimiters, `char_range_to_byte_range` edges, callout single-click edit (full and empty), Enter split, Backspace merge, Ctrl+B selection, Ctrl+Shift+H/Ctrl+E shortcuts, focus request on new block, quote/divider creation, inline-image MIME structure + round-trip, markdown image inline, book-letter HTML, export inline HTML + divider/quote; plus an ignored `write_book_demo_vault` fixture used for the `--snapshot` check.
+
 ## [2.17.1] — 2026-12-25 — HTML import crash fix
 
 ### Fixed

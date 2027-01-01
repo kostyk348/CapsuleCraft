@@ -189,3 +189,97 @@ pub enum BlockOp {
      ```powershell
      cargo build --manifest-path native/Cargo.toml --release -j 1
      ```
+
+---
+
+## 5. Книжное форматирование, инлайн-картинки и редактируемый Callout (v2.18.0)
+
+### 5.1. Инлайн-разметка v2 (`links.rs`)
+
+`InlineKind` расширен: `Strike` (`~~…~~`), `Highlight` (`==…==`), `Underline`
+(`++…++`), `Superscript` (`^…^`), `Subscript` (`<sub>`), `Image { alt_len }`
+(`![alt](cid:…)`), плюс HTML-подобные теги из таблицы `INLINE_TAGS`:
+`<b>/<strong>`, `<i>/<em>`, `<u>`, `<s>/<del>`, `<mark>`, `<code>`, `<sup>`,
+`<sub>`.
+
+- Рендеринг — один рекурсивный проход `append_inline(job, text, size, style, ghost)`:
+  - `ghost = true` (редактор): разделители выводятся приглушённым моно
+    (25 % alpha) и **всё содержимое байт-в-байт совпадает с исходным текстом**
+    — курсор `TextEdit` не съезжает;
+  - `ghost = false` (чтение/письмо/экспорт): разделители удаляются, остаётся
+    только стилизованный текст;
+  - вложенные стили работают: внутренний текст спана рекурсивно сканируется
+    с накопленным `InlineStyle` (`**bold _italic_**` → semibold + italics).
+- `InlineStyle::apply` и `styled_format` задают `strikethrough: Stroke`,
+  `underline: Stroke`, `background` для `code`/`highlight`, `valign = TOP`
+  для superscript; `Image` в чистом режиме даёт `🖼 alt`.
+- `inline::scan` пропускает `![alt](target)` как обычный текст, чтобы абзац с
+  картинкой не уходил в preview-режим математики.
+
+### 5.2. Клавиатура и мышь в текстовых блоках (`blocks/mod.rs`)
+
+- `draw_text_block` — общий рендерер заголовков и абзацев:
+  - `Enter` (без модификаторов) при фокусе: делит текст по каретке и отдаёт
+    `BlockOp::EnterSplit { before, after, next_kind }` (каретка в новом блоке);
+    `---`/`***`/`___` + Enter → блок-разделитель + новый абзац;
+  - `Backspace` в самом начале: `BlockOp::MergeWithPrev { current_text }`;
+  - `Ctrl+B/I/U`, `Ctrl+E` (inline-код), `Ctrl+K` (wiki), `Ctrl+Shift+X/H`
+    (strike/highlight): обрабатываются **до** `TextEdit::show`, правится
+    `TextEditState` (выделение остаётся внутри марки) — курсор и фокус не
+    теряются;
+  - `request_block_focus(ui, block_id, caret)` / `take_block_focus_request`
+    — вставленный блок (через меню, Enter-сплит, merge) получает фокус на
+    следующем кадре;
+  - `char_range_to_byte_range` исправлен (`>` вместо `>=`), поэтому свёрнутый
+    диапазон (каретка) больше не улетает в конец строки.
+- Глобальные `Ctrl+K` (палитра) и `Ctrl+E` (экспорт страницы) в `main.rs`
+  срабатывают только когда ни одно текстовое поле не в фокусе.
+
+### 5.3. Callout / Quote / Divider
+
+- `blocks/callout.rs`: один клик по любому месту карточки (включая отступы и
+  заголовок) включает редактирование; в режиме правки — `TextEdit` заголовка,
+  `TextEdit` тела (с тем же `links::layout` и шорткатами) и 5 цветных точек
+  тона; клик снаружи возвращает чистое превью (`links::layout_clean` +
+  мини-разметка `# / ## / ###`, списки, нумерация). Пустой callout показывает
+  подсказку и тоже кликабелен.
+- `icon: quote` рисует тот же блок как книжную цитату (курсив, без заголовка).
+- `BlockKind::Divider` (`type: "divider"`) — горизонтальная линейка с ромбом,
+  рисуется `draw_divider_block`.
+
+### 5.4. Картинки инлайнятся в `.eml` (`mime.rs`)
+
+- `collect_inline_images(capsule)` собирает картинки из image-блоков и
+  `![alt](cid:…)` в текстах (только существующие вложения).
+- `assemble_eml` при наличии таких картинок оборачивает `text/html` в
+  `multipart/related` (boundary `BOUNDARY_RELATED_…`): HTML-часть + части
+  картинок (`Content-ID: <cid>`, `Content-Disposition: inline; filename=…`,
+  `Content-Transfer-Encoding: base64`); в root-цикле эти вложения
+  пропускаются (нет дублей).
+- HTML-письмо (`generate_html`) — самодостаточная книжная страница: встроенный
+  CSS (Georgia, ширина 720 px, светлая/тёмная схемы), заголовки/абзацы через
+  общий `export::inline_html`, callout/quote, `hr.divider`, списки задач, код,
+  таблицы из inline-`rows`, формулы, `<figure><img src="cid:…">` с подписью,
+  аудио-транскрипт.
+- `parse_attachments_depth` рекурсивно обходит вложенные multipart’ы, поэтому
+  round-trip возвращает inline-картинки в `capsule.attachments`.
+
+### 5.5. HTML-экспорт (`export.rs`)
+
+`inline_html` (pub(crate)) понимает новые маркеры, безопасные теги
+(`<b>/<i>/<u>/<s>/<del>/<mark>/<code>/<sup>/<sub>` — любые другие `<…>`
+остаются экранированными) и `![alt](safe-url)` → `<img class="inline-img">`
+(только `cid:`, `http(s)`, `data:image/`). `render_html_block` умеет
+`divider` и `icon: quote`; в `HTML_STYLE` добавлены `mark`, `u`, `s`, `sup/sub`,
+`hr.divider`, `img.inline-img`, `blockquote.quote`.
+
+### 5.6. Верификация
+
+- `cargo test --manifest-path native/Cargo.toml -j 1` → **707 passed, 0 failed,
+  3 ignored** (3 ignored: 2 старых + `write_book_demo_vault`).
+- Визуальная проверка: `cargo test --lib write_book_demo_vault -- --ignored`
+  пишет `/tmp/cc-book-vault/book.eml`, затем
+  `capsuleos-native --vault /tmp/cc-book-vault --snapshot /tmp/book-new.png --page 0 --locale ru`.
+- В `.eml` проверено: 1 вхождение `multipart/related`, 0 — `Content-Disposition:
+  attachment`, по одному inline-части с `Content-ID: <inline-pic>` и двумя
+  `cid:inline-pic` ссылками в HTML (`<figure>` и инлайн-абзац).

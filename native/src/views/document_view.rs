@@ -582,15 +582,83 @@ pub fn draw_document(
                                         action.changed = true;
                                     }
                                 }
+                                BlockOp::TransformHeading(level) => {
+                                    if let Some(block) = capsule.blocks.get_mut(index) {
+                                        crate::blocks::transform_block(
+                                            block,
+                                            BlockKind::Heading,
+                                            locale,
+                                        );
+                                        block["data"]["level"] = json!(level.clamp(1, 3));
+                                        action.changed = true;
+                                    }
+                                }
+                                BlockOp::EnterSplit {
+                                    before,
+                                    after,
+                                    next_kind,
+                                } => {
+                                    if let Some(block) = capsule.blocks.get_mut(index) {
+                                        crate::mime::set_block_text(block, before);
+                                    }
+                                    let mut next_block = next_kind.block(locale);
+                                    if !after.is_empty() {
+                                        crate::mime::set_block_text(&mut next_block, after);
+                                    }
+                                    let next_id = next_block["id"].as_str().unwrap_or("").to_string();
+                                    capsule.blocks.insert(index + 1, next_block);
+                                    // The caret starts in the brand-new block.
+                                    crate::blocks::request_block_focus(ui, &next_id, Some(0));
+                                    action.changed = true;
+                                }
+                                BlockOp::MergeWithPrev { current_text } => {
+                                    if index > 0 {
+                                        let prev_kind =
+                                            block_type(&capsule.blocks[index - 1]).to_string();
+                                        if matches!(prev_kind.as_str(), "paragraph" | "heading")
+                                        {
+                                            let prev_text =
+                                                crate::mime::block_data_text(&capsule.blocks[index - 1]);
+                                            let prev_id = capsule.blocks[index - 1]["id"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .to_string();
+                                            let join_char = prev_text.chars().count();
+                                            let merged = format!("{prev_text}{current_text}");
+                                            crate::mime::set_block_text(
+                                                &mut capsule.blocks[index - 1],
+                                                merged,
+                                            );
+                                            capsule.blocks.remove(index);
+                                            crate::blocks::request_block_focus(
+                                                ui,
+                                                &prev_id,
+                                                Some(join_char),
+                                            );
+                                            action.changed = true;
+                                        } else if current_text.is_empty() {
+                                            capsule.blocks.remove(index);
+                                            action.changed = true;
+                                        }
+                                    }
+                                }
                                 BlockOp::InsertBelow(kind, text) => {
                                     let mut new_b = kind.block(locale);
                                     if !text.is_empty() {
                                         crate::mime::set_block_text(&mut new_b, text);
                                     }
+                                    let new_id =
+                                        new_b["id"].as_str().unwrap_or("").to_string();
                                     if index + 1 <= capsule.blocks.len() {
                                         capsule.blocks.insert(index + 1, new_b);
                                     } else {
                                         capsule.blocks.push(new_b);
+                                    }
+                                    if matches!(
+                                        kind,
+                                        BlockKind::Text | BlockKind::Heading | BlockKind::Callout
+                                    ) {
+                                        crate::blocks::request_block_focus(ui, &new_id, None);
                                     }
                                     action.changed = true;
                                 }
@@ -729,10 +797,14 @@ pub fn draw_document(
                                         new_blocks.push(b_before);
                                     }
                                     let mut b_target = target_kind.block(locale);
-                                    crate::mime::set_block_text(&mut b_target, target_text);
+                                    if target_kind != BlockKind::Divider {
+                                        crate::mime::set_block_text(&mut b_target, target_text);
+                                    }
                                     if let Some(lvl) = target_level {
                                         b_target["data"]["level"] = json!(lvl);
                                     }
+                                    let target_id =
+                                        b_target["id"].as_str().unwrap_or("").to_string();
                                     new_blocks.push(b_target);
                                     if !after.is_empty() {
                                         let mut b_after = BlockKind::Text.block(locale);
@@ -740,6 +812,18 @@ pub fn draw_document(
                                         new_blocks.push(b_after);
                                     }
                                     capsule.blocks.splice(index..=index, new_blocks);
+                                    if matches!(
+                                        target_kind,
+                                        BlockKind::Text | BlockKind::Heading | BlockKind::Callout
+                                    ) {
+                                        // Splitting at the caret: the caret lands in the
+                                        // target block (the one created from the selection).
+                                        crate::blocks::request_block_focus(
+                                            ui,
+                                            &target_id,
+                                            None,
+                                        );
+                                    }
                                     action.changed = true;
                                 }
                                 _ => {}
@@ -777,7 +861,16 @@ pub fn draw_document(
                         ui.horizontal(|ui| {
                             ui.add_space(2.0);
                             if let Some(kind) = add_block_menu(ui, locale) {
-                                capsule.blocks.push(kind.block(locale));
+                                let new_block = kind.block(locale);
+                                let id = new_block["id"].as_str().unwrap_or("").to_string();
+                                capsule.blocks.push(new_block);
+                                if matches!(
+                                    kind,
+                                    BlockKind::Text | BlockKind::Heading | BlockKind::Callout
+                                ) {
+                                    // Insert a block and start typing in it right away.
+                                    crate::blocks::request_block_focus(ui, &id, None);
+                                }
                                 action.changed = true;
                             }
                             ui.add_space(4.0);

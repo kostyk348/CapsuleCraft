@@ -144,10 +144,10 @@ pub fn char_range_to_byte_range(s: &str, char_start: usize, char_end: usize) -> 
         char_count += 1;
     }
 
-    if char_start >= char_count {
+    if char_start > char_count {
         byte_start = s.len();
     }
-    if char_end >= char_count {
+    if char_end > char_count {
         byte_end = s.len();
     }
 
@@ -189,8 +189,28 @@ pub fn toolbar_rect(ui: &Ui, menu_id: egui::Id) -> Option<Rect> {
 pub enum BubbleAction {
     ToggleBold,
     ToggleItalic,
+    ToggleUnderline,
+    ToggleStrike,
+    ToggleHighlight,
+    ToggleInlineCode,
     ToggleWikiLink,
     TransformBlock(&'static str),
+}
+
+/// Delimiters for an inline style, in the Markdown/HTML-like dialect the
+/// editor understands (`**bold**`, `_italic_`, `++underline++`, `~~strike~~`,
+/// `==mark==`, `` `code` ``, `[[wiki]]`).
+pub fn style_delims(action: BubbleAction) -> Option<(&'static str, &'static str)> {
+    match action {
+        BubbleAction::ToggleBold => Some(("**", "**")),
+        BubbleAction::ToggleItalic => Some(("_", "_")),
+        BubbleAction::ToggleUnderline => Some(("++", "++")),
+        BubbleAction::ToggleStrike => Some(("~~", "~~")),
+        BubbleAction::ToggleHighlight => Some(("==", "==")),
+        BubbleAction::ToggleInlineCode => Some(("`", "`")),
+        BubbleAction::ToggleWikiLink => Some(("[[", "]]")),
+        BubbleAction::TransformBlock(_) => None,
+    }
 }
 
 /// Draw a floating Notion-style bubble toolbar above `selection_rect`.
@@ -202,10 +222,11 @@ pub fn draw_bubble_toolbar(
 ) -> Option<BubbleAction> {
     let mut action = None;
 
-    let bubble_pos = pos2(
-        selection_rect.center().x - 120.0,
-        selection_rect.min.y - 42.0,
-    );
+    let bubble_width = 286.0;
+    let screen = ui.ctx().content_rect();
+    let bubble_x = (selection_rect.center().x - bubble_width / 2.0)
+        .clamp(screen.left() + 4.0, (screen.right() - bubble_width - 4.0).max(4.0));
+    let bubble_pos = pos2(bubble_x, selection_rect.min.y - 42.0);
 
     let area_resp = Area::new(menu_id)
         .order(Order::Foreground)
@@ -218,52 +239,47 @@ pub fn draw_bubble_toolbar(
                 .shadow(theme::shadow())
                 .inner_margin(Margin::symmetric(6, 4))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
-                    let bubble_width = 240.0;
+                    ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                     ui.set_width(bubble_width);
 
                     ui.horizontal(|ui| {
-                        // Bold button
-                        let bold_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("B")
-                                    .font(egui::FontId::new(13.0, theme::semibold()))
-                                    .color(theme::ink()),
-                            )
-                            .min_size(vec2(26.0, 24.0))
-                            .fill(Color32::TRANSPARENT),
-                        );
-                        if bold_btn.clicked() {
-                            action = Some(BubbleAction::ToggleBold);
-                        }
-
-                        // Italic button
-                        let italic_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("I")
-                                    .italics()
-                                    .font(egui::FontId::new(13.0, egui::FontFamily::Proportional))
-                                    .color(theme::ink()),
-                            )
-                            .min_size(vec2(26.0, 24.0))
-                            .fill(Color32::TRANSPARENT),
-                        );
-                        if italic_btn.clicked() {
-                            action = Some(BubbleAction::ToggleItalic);
-                        }
-
-                        // Link button
-                        let link_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("[[ ]]")
-                                    .font(egui::FontId::new(11.0, theme::mono()))
-                                    .color(theme::accent_ink()),
-                            )
-                            .min_size(vec2(32.0, 24.0))
-                            .fill(Color32::TRANSPARENT),
-                        );
-                        if link_btn.clicked() {
-                            action = Some(BubbleAction::ToggleWikiLink);
+                        let buttons: [(&str, BubbleAction, &str); 7] = [
+                            ("B", BubbleAction::ToggleBold, "Bold (Ctrl+B)"),
+                            ("I", BubbleAction::ToggleItalic, "Italic (Ctrl+I)"),
+                            ("U", BubbleAction::ToggleUnderline, "Underline (Ctrl+U)"),
+                            ("S", BubbleAction::ToggleStrike, "Strikethrough (Ctrl+Shift+X)"),
+                            ("H", BubbleAction::ToggleHighlight, "Highlight (Ctrl+Shift+H)"),
+                            ("<>", BubbleAction::ToggleInlineCode, "Inline code (Ctrl+E)"),
+                            ("[[ ]]", BubbleAction::ToggleWikiLink, "Wiki link (Ctrl+K)"),
+                        ];
+                        for (label, act, hint) in buttons {
+                            let mut rich = RichText::new(label)
+                                .font(egui::FontId::new(
+                                    if label.len() > 1 { 10.5 } else { 13.0 },
+                                    theme::medium(),
+                                ))
+                                .color(theme::ink());
+                            if label == "I" {
+                                rich = rich.italics();
+                            }
+                            if label == "U" {
+                                rich = rich.underline();
+                            }
+                            if label == "S" {
+                                rich = rich.strikethrough();
+                            }
+                            if label == "[[ ]]" {
+                                rich = rich.color(theme::accent_ink());
+                            }
+                            let btn = ui.add(
+                                egui::Button::new(rich)
+                                    .min_size(vec2(if label.len() > 1 { 34.0 } else { 24.0 }, 24.0))
+                                    .fill(Color32::TRANSPARENT),
+                            );
+                            let btn = btn.on_hover_text(hint);
+                            if btn.clicked() {
+                                action = Some(act);
+                            }
                         }
 
                         ui.add_space(2.0);
@@ -312,35 +328,23 @@ pub fn draw_bubble_toolbar(
 
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
-                                if menu_item(ui, "H1", "Heading 1") {
-                                    action = Some(BubbleAction::TransformBlock("heading_1"));
-                                    dropdown_open = false;
-                                    ui.data_mut(|d| d.insert_temp(dropdown_key, false));
-                                }
-                                if menu_item(ui, "H2", "Heading 2") {
-                                    action = Some(BubbleAction::TransformBlock("heading_2"));
-                                    dropdown_open = false;
-                                    ui.data_mut(|d| d.insert_temp(dropdown_key, false));
-                                }
-                                if menu_item(ui, "H3", "Heading 3") {
-                                    action = Some(BubbleAction::TransformBlock("heading_3"));
-                                    dropdown_open = false;
-                                    ui.data_mut(|d| d.insert_temp(dropdown_key, false));
-                                }
-                                if menu_item(ui, "[ ]", "To-Do List") {
-                                    action = Some(BubbleAction::TransformBlock("todo_list"));
-                                    dropdown_open = false;
-                                    ui.data_mut(|d| d.insert_temp(dropdown_key, false));
-                                }
-                                if menu_item(ui, "[!]", "Callout Note") {
-                                    action = Some(BubbleAction::TransformBlock("callout"));
-                                    dropdown_open = false;
-                                    ui.data_mut(|d| d.insert_temp(dropdown_key, false));
-                                }
-                                if menu_item(ui, "{}", "Code Snippet") {
-                                    action = Some(BubbleAction::TransformBlock("code_repl"));
-                                    dropdown_open = false;
-                                    ui.data_mut(|d| d.insert_temp(dropdown_key, false));
+                                let items: [(&str, &str, &str); 9] = [
+                                    ("¶", "Paragraph", "paragraph"),
+                                    ("H1", "Heading 1", "heading_1"),
+                                    ("H2", "Heading 2", "heading_2"),
+                                    ("H3", "Heading 3", "heading_3"),
+                                    ("[ ]", "To-Do List", "todo_list"),
+                                    ("[!]", "Callout Note", "callout"),
+                                    ("\"", "Quote", "quote"),
+                                    ("{}", "Code Snippet", "code_repl"),
+                                    ("---", "Divider", "divider"),
+                                ];
+                                for (badge, label, target) in items {
+                                    if menu_item(ui, badge, label) {
+                                        action = Some(BubbleAction::TransformBlock(target));
+                                        dropdown_open = false;
+                                        ui.data_mut(|d| d.insert_temp(dropdown_key, false));
+                                    }
                                 }
                             });
                         }
@@ -450,5 +454,38 @@ mod tests {
         let (s2, e2) = toggle_wrap(&mut text, s, e, "**", "**");
         assert_eq!(text, "привет мир");
         assert_eq!(&text[s2..e2], "мир");
+    }
+
+    #[test]
+    fn char_range_to_byte_range_handles_collapsed_and_boundary_ranges() {
+        // ASCII: collapsed caret at 5 is byte 5 (used to snap to the end!).
+        assert_eq!(char_range_to_byte_range("hello world", 5, 5), (5, 5));
+        assert_eq!(char_range_to_byte_range("hello world", 0, 5), (0, 5));
+        assert_eq!(char_range_to_byte_range("hello world", 0, 11), (0, 11));
+        assert_eq!(char_range_to_byte_range("hello world", 11, 11), (11, 11));
+        // Cyrillic: chars are 2 bytes.
+        let text = "привет мир";
+        assert_eq!(char_range_to_byte_range(text, 7, 7), (13, 13));
+        assert_eq!(char_range_to_byte_range(text, 0, 6), (0, 12));
+        // Beyond-the-end clamps to len.
+        assert_eq!(char_range_to_byte_range("hi", 9, 9), (2, 2));
+    }
+
+    #[test]
+    fn new_style_delimiters_toggle_cleanly() {
+        for (action, prefix, suffix) in [
+            (BubbleAction::ToggleUnderline, "++", "++"),
+            (BubbleAction::ToggleStrike, "~~", "~~"),
+            (BubbleAction::ToggleHighlight, "==", "=="),
+            (BubbleAction::ToggleInlineCode, "`", "`"),
+        ] {
+            assert_eq!(style_delims(action), Some((prefix, suffix)));
+            let mut text = "hello world".to_string();
+            let (s, e) = toggle_wrap(&mut text, 6, 11, prefix, suffix);
+            assert_eq!(text, format!("hello {prefix}world{suffix}"));
+            let (s, e) = toggle_wrap(&mut text, s, e, prefix, suffix);
+            assert_eq!(text, "hello world");
+            assert_eq!(&text[s..e], "world");
+        }
     }
 }

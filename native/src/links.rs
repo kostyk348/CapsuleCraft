@@ -29,7 +29,36 @@ pub enum InlineKind {
     Code,
     WikiLink,
     ExternalLink { label_len: usize },
+    /// `~~text~~` or `<s>`/`<del>` — strikethrough.
+    Strike,
+    /// `==text==` or `<mark>` — highlighter marker.
+    Highlight,
+    /// `++text++` or `<u>` — underline.
+    Underline,
+    /// `^text^` or `<sup>` — superscript.
+    Superscript,
+    /// `<sub>` — subscript.
+    Subscript,
+    /// `![alt](cid:…)` — inline image (alt text is shown, HTML renderers get
+    /// the real `<img>`).
+    Image { alt_len: usize },
 }
+
+/// HTML-like inline tags the editor understands on top of Markdown tokens.
+/// Each entry is `(open, close, kind)`; the inner text may nest other styles.
+const INLINE_TAGS: [(&str, &str, InlineKind); 11] = [
+    ("<strong>", "</strong>", InlineKind::Bold),
+    ("<b>", "</b>", InlineKind::Bold),
+    ("<em>", "</em>", InlineKind::Italic),
+    ("<i>", "</i>", InlineKind::Italic),
+    ("<u>", "</u>", InlineKind::Underline),
+    ("<del>", "</del>", InlineKind::Strike),
+    ("<s>", "</s>", InlineKind::Strike),
+    ("<mark>", "</mark>", InlineKind::Highlight),
+    ("<code>", "</code>", InlineKind::Code),
+    ("<sup>", "</sup>", InlineKind::Superscript),
+    ("<sub>", "</sub>", InlineKind::Subscript),
+];
 
 /// One parsed inline formatting token: byte range, delimiter lengths, and token kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +80,35 @@ pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
     while i < len {
         let tail = &text[i..];
 
+        // 0. Inline image: ![alt](target) — the alt text is styled, the raw
+        // syntax stays ghosted in the editor / stripped in the clean view.
+        if bytes[i] == b'!' && text[i..].starts_with("![") {
+            if let Some(mid) = text[i + 2..].find("](") {
+                let alt_len = mid;
+                let close_start = i + 2 + mid + 2;
+                if let Some(close) = text[close_start..].find(')') {
+                    let end = close_start + close + 1;
+                    let alt = &text[i + 2..i + 2 + alt_len];
+                    let target = &text[close_start..end - 1];
+                    if !alt.is_empty()
+                        && !alt.contains('\n')
+                        && !target.trim().is_empty()
+                        && !target.contains('\n')
+                    {
+                        spans.push(InlineSpan {
+                            start: i,
+                            end,
+                            delim_start_len: 2,
+                            delim_end_len: end - (i + 2 + alt_len),
+                            kind: InlineKind::Image { alt_len },
+                        });
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // 1. Wikilink: [[...]]
         if tail.starts_with("[[") {
             if let Some(close) = text[i + 2..].find("]]") {
@@ -66,6 +124,32 @@ pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
                     });
                     i = end;
                     continue;
+                }
+            }
+        }
+
+        // 1b. HTML-like tags: <b>, <i>, <u>, <s>/<del>, <mark>, <code>, <sup>, <sub>.
+        if bytes[i] == b'<' {
+            if let Some((open, close, kind)) = INLINE_TAGS
+                .iter()
+                .find(|(open, _, _)| tail.starts_with(open))
+            {
+                let inner_start = i + open.len();
+                if let Some(rel) = text[inner_start..].find(close) {
+                    let inner_end = inner_start + rel;
+                    let end = inner_end + close.len();
+                    let inner = &text[inner_start..inner_end];
+                    if !inner.is_empty() && !inner.contains('\n') {
+                        spans.push(InlineSpan {
+                            start: i,
+                            end,
+                            delim_start_len: open.len(),
+                            delim_end_len: close.len(),
+                            kind: kind.clone(),
+                        });
+                        i = end;
+                        continue;
+                    }
                 }
             }
         }
@@ -160,6 +244,92 @@ pub fn inline_spans(text: &str) -> Vec<InlineSpan> {
                     });
                     i = end;
                     continue;
+                }
+            }
+        }
+
+        // 5b. Strikethrough: ~~...~~
+        if tail.starts_with("~~") {
+            if let Some(close) = text[i + 2..].find("~~") {
+                let end = i + 2 + close + 2;
+                let inner = &text[i + 2..i + 2 + close];
+                if !inner.is_empty() && !inner.trim().is_empty() && !inner.contains('\n') {
+                    spans.push(InlineSpan {
+                        start: i,
+                        end,
+                        delim_start_len: 2,
+                        delim_end_len: 2,
+                        kind: InlineKind::Strike,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 5c. Highlight: ==...==
+        if tail.starts_with("==") {
+            if let Some(close) = text[i + 2..].find("==") {
+                let end = i + 2 + close + 2;
+                let inner = &text[i + 2..i + 2 + close];
+                if !inner.is_empty() && !inner.trim().is_empty() && !inner.contains('\n') {
+                    spans.push(InlineSpan {
+                        start: i,
+                        end,
+                        delim_start_len: 2,
+                        delim_end_len: 2,
+                        kind: InlineKind::Highlight,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 5d. Underline: ++...++
+        if tail.starts_with("++") {
+            if let Some(close) = text[i + 2..].find("++") {
+                let end = i + 2 + close + 2;
+                let inner = &text[i + 2..i + 2 + close];
+                if !inner.is_empty() && !inner.trim().is_empty() && !inner.contains('\n') {
+                    spans.push(InlineSpan {
+                        start: i,
+                        end,
+                        delim_start_len: 2,
+                        delim_end_len: 2,
+                        kind: InlineKind::Underline,
+                    });
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        // 5e. Superscript: ^...^ (tight, single line, no caret inside).
+        if bytes[i] == b'^' {
+            if i + 1 < len
+                && bytes[i + 1] != b' '
+                && bytes[i + 1] != b'^'
+                && !tail.starts_with("^^")
+            {
+                if let Some(close) = text[i + 1..].find('^') {
+                    let end = i + 1 + close + 1;
+                    let inner = &text[i + 1..i + 1 + close];
+                    if !inner.is_empty()
+                        && !inner.ends_with(' ')
+                        && !inner.contains('\n')
+                        && !inner.contains('^')
+                    {
+                        spans.push(InlineSpan {
+                            start: i,
+                            end,
+                            delim_start_len: 1,
+                            delim_end_len: 1,
+                            kind: InlineKind::Superscript,
+                        });
+                        i = end;
+                        continue;
+                    }
                 }
             }
         }
@@ -393,345 +563,224 @@ pub fn backlinks(capsules: &[Capsule], index: usize) -> Vec<usize> {
     found
 }
 
-/// Create a LayoutJob with inline formatting tokens (bold, italic, code,
-/// wikilinks, urls) formatted in place with ghosted delimiters.
-pub fn layout_job(text: &str, size: f32, wrap: f32) -> egui::text::LayoutJob {
-    let font = egui::FontId::new(size, egui::FontFamily::Proportional);
-    let bold_font = egui::FontId::new(size, theme::semibold());
-    let ghost_delim_font = egui::FontId::new(size * 0.9, theme::mono());
-    let ghost_color = theme::fade(theme::faint(), 0.45);
+/// Inline style accumulated while walking (possibly nested) spans.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InlineStyle {
+    bold: bool,
+    italic: bool,
+    code: bool,
+    strike: bool,
+    highlight: bool,
+    underline: bool,
+    sup: bool,
+    sub: bool,
+}
 
-    let mut job = egui::text::LayoutJob::default();
-    job.wrap.max_width = wrap;
+impl InlineStyle {
+    fn apply(self, kind: &InlineKind) -> InlineStyle {
+        let mut next = self;
+        match kind {
+            InlineKind::Bold => next.bold = true,
+            InlineKind::Italic => next.italic = true,
+            InlineKind::BoldItalic => {
+                next.bold = true;
+                next.italic = true;
+            }
+            InlineKind::Code => next.code = true,
+            InlineKind::Strike => next.strike = true,
+            InlineKind::Highlight => next.highlight = true,
+            InlineKind::Underline => next.underline = true,
+            InlineKind::Superscript => next.sup = true,
+            InlineKind::Subscript => next.sub = true,
+            InlineKind::WikiLink
+            | InlineKind::ExternalLink { .. }
+            | InlineKind::Image { .. } => {}
+        }
+        next
+    }
+}
+
+/// Background for `==highlight==` / `<mark>`. Tinted warmly in both themes so
+/// the marked words read as a highlighter pass, not as selection.
+fn highlight_fill() -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(250, 204, 21, 72)
+}
+
+fn styled_format(size: f32, style: InlineStyle) -> egui::TextFormat {
+    let mut font_size = size;
+    if style.sup || style.sub {
+        font_size = size * 0.78;
+    }
+    let font = if style.code {
+        egui::FontId::new(font_size * 0.9, theme::mono())
+    } else if style.bold {
+        egui::FontId::new(font_size, theme::semibold())
+    } else {
+        egui::FontId::new(font_size, egui::FontFamily::Proportional)
+    };
+    let color = if style.code {
+        theme::accent_ink()
+    } else {
+        theme::ink()
+    };
+    let mut format = egui::TextFormat {
+        font_id: font,
+        color,
+        ..Default::default()
+    };
+    format.italics = style.italic;
+    if style.code {
+        format.background = theme::sunken();
+    }
+    if style.highlight {
+        format.background = highlight_fill();
+    }
+    if style.underline {
+        format.underline = egui::Stroke::new(1.2, color);
+    }
+    if style.strike {
+        format.strikethrough = egui::Stroke::new(1.2, color);
+    }
+    if style.sup {
+        // Raised text: a smaller font aligned to the top of the row.
+        format.valign = egui::Align::TOP;
+    } else if style.sub {
+        format.valign = egui::Align::BOTTOM;
+    }
+    format
+}
+
+fn link_format(size: f32) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: egui::FontId::new(size, egui::FontFamily::Proportional),
+        color: theme::accent_ink(),
+        underline: egui::Stroke::new(1.0, theme::accent()),
+        ..Default::default()
+    }
+}
+
+fn ghost_format(size: f32, color: egui::Color32) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: egui::FontId::new(size * 0.86, theme::mono()),
+        color,
+        ..Default::default()
+    }
+}
+
+/// Append `text` to `job`, styled by `style`, scanning nested inline markers.
+/// With `ghost == true` every delimiter is emitted verbatim (the editor's
+/// Typora-style view: total characters == input bytes); with `ghost == false`
+/// delimiters vanish and only styled content remains.
+fn append_inline(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    size: f32,
+    style: InlineStyle,
+    ghost: bool,
+) {
+    let ghost_color = theme::fade(theme::faint(), 0.25);
+    let link_ghost = theme::fade(theme::accent(), 0.25);
+    let url_ghost = theme::fade(theme::faint(), 0.3);
     let mut cursor = 0usize;
 
     for span in inline_spans(text) {
         if span.start > cursor {
-            job.append(&text[cursor..span.start], 0.0, plain(&font));
+            job.append(&text[cursor..span.start], 0.0, styled_format(size, style));
         }
+        let open = &text[span.start..span.start + span.delim_start_len];
+        let inner = &text[span.start + span.delim_start_len..span.end - span.delim_end_len];
+        let close = &text[span.end - span.delim_end_len..span.end];
 
-        match span.kind {
+        match &span.kind {
             InlineKind::WikiLink => {
-                job.append(
-                    &text[span.start..span.start + span.delim_start_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: theme::fade(theme::accent(), 0.4),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.start + span.delim_start_len..span.end - span.delim_end_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: theme::accent_ink(),
-                        underline: egui::Stroke::new(1.0, theme::accent()),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.end - span.delim_end_len..span.end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: theme::fade(theme::accent(), 0.4),
-                        ..Default::default()
-                    },
-                );
+                if ghost {
+                    job.append(open, 0.0, ghost_format(size, link_ghost));
+                }
+                job.append(inner, 0.0, link_format(size));
+                if ghost {
+                    job.append(close, 0.0, ghost_format(size, link_ghost));
+                }
             }
-            InlineKind::Bold => {
-                job.append(
-                    &text[span.start..span.start + span.delim_start_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.start + span.delim_start_len..span.end - span.delim_end_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: bold_font.clone(),
-                        color: theme::ink(),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.end - span.delim_end_len..span.end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::Italic => {
-                job.append(
-                    &text[span.start..span.start + span.delim_start_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.start + span.delim_start_len..span.end - span.delim_end_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        italics: true,
-                        color: theme::ink(),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.end - span.delim_end_len..span.end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::BoldItalic => {
-                job.append(
-                    &text[span.start..span.start + span.delim_start_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.start + span.delim_start_len..span.end - span.delim_end_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: bold_font.clone(),
-                        italics: true,
-                        color: theme::ink(),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.end - span.delim_end_len..span.end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
+            InlineKind::ExternalLink { .. } => {
+                if ghost {
+                    job.append(open, 0.0, ghost_format(size, ghost_color));
+                }
+                job.append(inner, 0.0, link_format(size));
+                if ghost {
+                    // `](url)` stays as one quiet mono chunk.
+                    job.append(close, 0.0, ghost_format(size, url_ghost));
+                }
             }
             InlineKind::Code => {
-                job.append(
-                    &text[span.start..span.start + span.delim_start_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::new(size * 0.85, theme::mono()),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.start + span.delim_start_len..span.end - span.delim_end_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::new(size * 0.9, theme::mono()),
-                        color: theme::accent_ink(),
-                        background: theme::sunken(),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.end - span.delim_end_len..span.end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::new(size * 0.85, theme::mono()),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
+                let inner_style = style.apply(&span.kind);
+                if ghost {
+                    job.append(open, 0.0, ghost_format(size, ghost_color));
+                }
+                job.append(inner, 0.0, styled_format(size, inner_style));
+                if ghost {
+                    job.append(close, 0.0, ghost_format(size, ghost_color));
+                }
             }
-            InlineKind::ExternalLink { label_len } => {
-                job.append(
-                    &text[span.start..span.start + 1],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.start + 1..span.start + 1 + label_len],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: theme::accent_ink(),
-                        underline: egui::Stroke::new(1.0, theme::accent()),
-                        ..Default::default()
-                    },
-                );
-                let mid_start = span.start + 1 + label_len;
-                job.append(
-                    &text[mid_start..mid_start + 2],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[mid_start + 2..span.end - 1],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::new(size * 0.85, theme::mono()),
-                        color: theme::fade(theme::faint(), 0.5),
-                        ..Default::default()
-                    },
-                );
-                job.append(
-                    &text[span.end - 1..span.end],
-                    0.0,
-                    egui::TextFormat {
-                        font_id: ghost_delim_font.clone(),
-                        color: ghost_color,
-                        ..Default::default()
-                    },
-                );
+            InlineKind::Image { .. } => {
+                if ghost {
+                    job.append(open, 0.0, ghost_format(size, ghost_color));
+                    job.append(inner, 0.0, link_format(size));
+                    job.append(close, 0.0, ghost_format(size, url_ghost));
+                } else {
+                    job.append("🖼 ", 0.0, styled_format(size, style));
+                    job.append(inner, 0.0, link_format(size));
+                }
+            }
+            _ => {
+                let inner_style = style.apply(&span.kind);
+                if ghost {
+                    job.append(open, 0.0, ghost_format(size, ghost_color));
+                }
+                // Inner text can hold nested styles (`**bold _italic_**`).
+                append_inline(job, inner, size, inner_style, ghost);
+                if ghost {
+                    job.append(close, 0.0, ghost_format(size, ghost_color));
+                }
             }
         }
         cursor = span.end;
     }
     if cursor < text.len() || text.is_empty() {
-        job.append(&text[cursor.min(text.len())..], 0.0, plain(&font));
+        job.append(&text[cursor..], 0.0, styled_format(size, style));
     }
+}
+
+/// Create a LayoutJob with inline formatting tokens (bold, italic, code,
+/// wikilinks, urls, strike, highlight, underline, ^sup^, `<sub>` and the
+/// HTML-like tags) formatted in place with ghosted delimiters. The total job
+/// text always equals `text` byte-for-byte, so the `TextEdit` cursor mapping
+/// stays exact.
+pub fn layout_job(text: &str, size: f32, wrap: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap;
+    append_inline(&mut job, text, size, InlineStyle::default(), true);
     job
 }
 
-/// Lay out paragraph text with inline formatting tokens (bold, italic, code,
-/// wikilinks, urls) formatted in place. Used as the `TextEdit` layouter:
-/// delimiters are styled in a quiet ghost color, while formatted content is styled
-/// visually (Typora-style inline preview).
+/// Lay out paragraph text with inline formatting tokens formatted in place.
+/// Used as the `TextEdit` layouter: delimiters are styled in a quiet ghost
+/// color, while formatted content is styled visually (Typora-style preview).
 pub fn layout(ui: &egui::Ui, text: &str, size: f32, wrap: f32) -> std::sync::Arc<egui::Galley> {
     ui.painter().layout_job(layout_job(text, size, wrap))
 }
 
-/// Create a clean LayoutJob with 0% raw markdown delimiters.
-/// Delimiters (`**`, `_`, `*`, ``` ` ```, `[[`, `]]`, `[label](url)`) are stripped entirely,
-/// leaving only the formatted content for emails, callouts, and read-only views.
+/// Create a clean LayoutJob with 0% raw delimiters: `**bold**`, `_italic_`,
+/// `` `code` ``, `[[wiki]]`, `[label](url)`, `~~strike~~`, `==mark==`,
+/// `++underline++`, `^sup^` and `<u>…</u>`-style tags are stripped entirely,
+/// leaving only the formatted content for emails, callouts and read-only views.
 pub fn layout_clean_job(text: &str, size: f32, wrap: f32) -> egui::text::LayoutJob {
-    let font = egui::FontId::new(size, egui::FontFamily::Proportional);
-    let bold_font = egui::FontId::new(size, theme::semibold());
-
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap;
-    let mut cursor = 0usize;
-
-    for span in inline_spans(text) {
-        if span.start > cursor {
-            job.append(&text[cursor..span.start], 0.0, plain(&font));
-        }
-
-        match span.kind {
-            InlineKind::WikiLink => {
-                let inner = &text[span.start + span.delim_start_len..span.end - span.delim_end_len];
-                job.append(
-                    inner,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: theme::accent_ink(),
-                        underline: egui::Stroke::new(1.0, theme::accent()),
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::Bold => {
-                let inner = &text[span.start + span.delim_start_len..span.end - span.delim_end_len];
-                job.append(
-                    inner,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: bold_font.clone(),
-                        color: theme::ink(),
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::Italic => {
-                let inner = &text[span.start + span.delim_start_len..span.end - span.delim_end_len];
-                job.append(
-                    inner,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        italics: true,
-                        color: theme::ink(),
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::BoldItalic => {
-                let inner = &text[span.start + span.delim_start_len..span.end - span.delim_end_len];
-                job.append(
-                    inner,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: bold_font.clone(),
-                        italics: true,
-                        color: theme::ink(),
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::Code => {
-                let inner = &text[span.start + span.delim_start_len..span.end - span.delim_end_len];
-                job.append(
-                    inner,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: egui::FontId::new(size * 0.9, theme::mono()),
-                        color: theme::accent_ink(),
-                        background: theme::sunken(),
-                        ..Default::default()
-                    },
-                );
-            }
-            InlineKind::ExternalLink { label_len } => {
-                let label = &text[span.start + 1..span.start + 1 + label_len];
-                job.append(
-                    label,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: font.clone(),
-                        color: theme::accent_ink(),
-                        underline: egui::Stroke::new(1.0, theme::accent()),
-                        ..Default::default()
-                    },
-                );
-            }
-        }
-        cursor = span.end;
-    }
-    if cursor < text.len() || text.is_empty() {
-        job.append(&text[cursor.min(text.len())..], 0.0, plain(&font));
-    }
+    append_inline(&mut job, text, size, InlineStyle::default(), false);
     job
 }
 
-/// Clean reading/viewing layout with 0% raw markdown delimiters.
-/// Delimiters (`**`, `_`, `*`, ``` ` ```, `[[`, `]]`, `[label](url)`) are stripped entirely,
-/// leaving only the formatted content for emails, callouts, and read-only views.
+/// Clean reading/viewing layout with 0% raw delimiters.
 pub fn layout_clean(
     ui: &egui::Ui,
     text: &str,
@@ -740,6 +789,7 @@ pub fn layout_clean(
 ) -> std::sync::Arc<egui::Galley> {
     ui.painter().layout_job(layout_clean_job(text, size, wrap))
 }
+
 
 fn plain(font: &egui::FontId) -> egui::TextFormat {
     egui::TextFormat {
@@ -1094,5 +1144,105 @@ mod tests {
         assert!(!rendered.contains("[["));
         assert!(!rendered.contains("]]"));
         assert!(!rendered.contains("https://"));
+    }
+
+    #[test]
+    fn new_markup_kinds_and_html_like_tags_are_detected() {
+        let text = "~~old~~ ==mark== ++under++ x^2^ <u>u</u> <mark>m</mark> <sub>i</sub> <sup>p</sup> <b>b</b>";
+        let spans = inline_spans(text);
+        let kinds: Vec<InlineKind> = spans.iter().map(|s| s.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                InlineKind::Strike,
+                InlineKind::Highlight,
+                InlineKind::Underline,
+                InlineKind::Superscript,
+                InlineKind::Underline,
+                InlineKind::Highlight,
+                InlineKind::Subscript,
+                InlineKind::Superscript,
+                InlineKind::Bold,
+            ]
+        );
+        let strike = &spans[0];
+        assert_eq!(&text[strike.start..strike.end], "~~old~~");
+        assert_eq!(strike.delim_start_len, 2);
+        let html_u = &spans[4];
+        assert_eq!(&text[html_u.start..html_u.end], "<u>u</u>");
+        assert_eq!(html_u.delim_start_len, 3);
+        assert_eq!(html_u.delim_end_len, 4);
+    }
+
+    #[test]
+    fn clean_layout_strips_new_markers_and_tags() {
+        let text = "a ~~old~~ ==new== ++u++ H^2^ <u>x</u> <sub>i</sub> <mark>m</mark> <b>b</b>";
+        let job = layout_clean_job(text, 14.0, 500.0);
+        assert_eq!(job.text, "a old new u H2 x i m b");
+        for marker in ["~~", "==", "++", "<u>", "</u>", "<mark>", "<b>", "^"] {
+            assert!(!job.text.contains(marker), "clean text leaked {marker}");
+        }
+    }
+
+    #[test]
+    fn editor_layout_keeps_every_byte_for_cursor_mapping() {
+        for text in [
+            "plain paragraph",
+            "**bold _nested italic_** tail",
+            "~~strike~~ ==mark== ++under++ H^2^",
+            "<u>tag</u> <b>bold</b> [[Wiki]] [l](https://x.test)",
+            "",
+        ] {
+            let job = layout_job(text, 14.0, 400.0);
+            assert_eq!(job.text, text, "layout_job must not drop or add characters");
+        }
+    }
+
+    #[test]
+    fn nested_span_inside_bold_is_styled_bold_italic() {
+        let job = layout_clean_job("**bold _and italic_**", 14.0, 500.0);
+        assert_eq!(job.text, "bold and italic");
+        // The inner "_and italic_" section is both italic and semibold.
+        let section_text = |s: &egui::text::LayoutSection| {
+            &job.text[s.byte_range.start.0..s.byte_range.end.0]
+        };
+        let italic_section = job
+            .sections
+            .iter()
+            .find(|s| section_text(s) == "and italic")
+            .expect("inner italic section");
+        assert!(italic_section.format.italics);
+        assert_eq!(italic_section.format.font_id.family, theme::semibold());
+    }
+
+    #[test]
+    fn highlight_strike_and_underline_formats_have_visual_strokes() {
+        let job = layout_clean_job("~~s~~ ==h== ++u++ ^p^", 14.0, 500.0);
+        assert_eq!(job.text, "s h u p");
+        let section_text = |s: &egui::text::LayoutSection| {
+            &job.text[s.byte_range.start.0..s.byte_range.end.0]
+        };
+        let section = |needle: &str| {
+            job.sections
+                .iter()
+                .find(|s| section_text(s) == needle)
+                .unwrap()
+        };
+        assert_ne!(section("h").format.background, egui::Color32::TRANSPARENT);
+        assert_ne!(section("s").format.strikethrough.width, 0.0);
+        assert_ne!(section("u").format.underline.width, 0.0);
+        assert_eq!(section("p").format.valign, egui::Align::TOP);
+        assert!(section("p").format.font_id.size < 14.0);
+    }
+
+    #[test]
+    fn inline_markdown_image_is_one_span_and_clean_text_keeps_alt() {
+        let text = "see ![dot](cid:pic) here";
+        let spans = inline_spans(text);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, InlineKind::Image { alt_len: 3 });
+        assert_eq!(&text[spans[0].start..spans[0].end], "![dot](cid:pic)");
+        assert_eq!(layout_job(text, 14.0, 400.0).text, text);
+        assert_eq!(layout_clean_job(text, 14.0, 400.0).text, "see 🖼 dot here");
     }
 }

@@ -593,6 +593,49 @@ fn native_body(ui: &mut Ui, capsule: &Capsule, locale: Locale) {
                 }
                 ui.add_space(9.0);
             }
+            "divider" => {
+                ui.add_space(12.0);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .hline(rect.x_range(), rect.center().y, egui::Stroke::new(1.0, theme::line_strong()));
+                ui.add_space(12.0);
+            }
+            "code_repl" => {
+                let code = block
+                    .get("data")
+                    .and_then(|d| d.get("code"))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
+                Frame::new()
+                    .fill(theme::sunken())
+                    .corner_radius(theme::RADIUS)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(code)
+                                    .font(egui::FontId::new(12.0, theme::mono()))
+                                    .color(theme::ink()),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(9.0);
+            }
+            "math" => {
+                let source = block
+                    .get("data")
+                    .and_then(|d| d.get("content"))
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("");
+                ui.label(
+                    RichText::new(source)
+                        .font(egui::FontId::new(13.0, theme::mono()))
+                        .color(theme::accent_ink()),
+                );
+                ui.add_space(9.0);
+            }
             kind => {
                 ui.label(
                     RichText::new(format!("[{kind}]"))

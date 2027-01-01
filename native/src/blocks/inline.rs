@@ -112,6 +112,22 @@ pub fn scan(text: &str) -> Vec<InlineSegment> {
     let mut i = 0usize;
 
     while i < len {
+        // 0. Markdown image ![alt](target): stays a plain text run here (the
+        // paragraph inline layer renders/strips it; no link/math inside).
+        if bytes[i] == b'!' && text[i..].starts_with("![") {
+            if let Some(mid) = text[i + 2..].find("](") {
+                let close_start = i + 2 + mid + 2;
+                if let Some(close) = text[close_start..].find(')') {
+                    let end = close_start + close + 1;
+                    let alt = &text[i + 2..i + 2 + mid];
+                    if !alt.contains('\n') && !text[close_start..end - 1].contains('\n') {
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
         // 1. Backtick code span: skip verbatim so `$` inside is not math.
         if bytes[i] == b'`' {
             if let Some(close) = text[i + 1..].find('`') {

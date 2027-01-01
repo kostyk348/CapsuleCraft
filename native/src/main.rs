@@ -5303,7 +5303,7 @@ impl NativeApp {
                 self.confirm_delete = true;
             }
         }
-        if cmd && ctx.input(|i| i.key_pressed(egui::Key::K)) {
+        if cmd && ctx.input(|i| i.key_pressed(egui::Key::K)) && ctx.memory(|m| m.focused().is_none()) {
             self.palette.open = !self.palette.open;
             self.palette.just_opened = self.palette.open;
             self.palette.query.clear();
@@ -5320,7 +5320,12 @@ impl NativeApp {
             if cmd && ctx.input(|i| i.key_pressed(egui::Key::Y)) {
                 self.redo();
             }
-            if cmd && ctx.input(|i| i.key_pressed(egui::Key::E)) {
+            // Ctrl+E exports the page — unless a text field owns the keyboard,
+            // where the chord is inline-code (`code`) in the rich editor.
+            if cmd
+                && ctx.memory(|m| m.focused().is_none())
+                && ctx.input(|i| i.key_pressed(egui::Key::E))
+            {
                 self.export_page();
             }
             if ctx.input(|i| i.modifiers.alt) {

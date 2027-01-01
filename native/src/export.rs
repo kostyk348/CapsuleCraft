@@ -271,7 +271,14 @@ blockquote {
   background: var(--accent-soft);
 }
 blockquote p { margin: 0.25em 0; }
+blockquote.quote { border-left-color: var(--faint); background: transparent; font-style: italic; font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif; }
 .callout-title { margin-top: 0; font-weight: 700; }
+mark { background: #fde68a; color: #1b2027; padding: 0 2px; border-radius: 3px; }
+u { text-decoration: underline; text-decoration-thickness: 1.5px; text-underline-offset: 2px; }
+s, del { text-decoration-thickness: 1.5px; }
+sup, sub { font-size: 0.72em; line-height: 0; }
+hr.divider { margin: 2em auto; width: 60%; border: 0; border-top: 1px solid var(--border); position: relative; }
+img.inline-img { max-width: 100%; height: auto; border-radius: 4px; vertical-align: middle; }
 .callout-emerald { border-left-color: #10b981; }
 .callout-amber { border-left-color: #f59e0b; }
 .callout-purple { border-left-color: #a78bfa; }
@@ -358,13 +365,42 @@ fn data_str<'a>(data: &'a Value, key: &str) -> &'a str {
 
 /// Minimal inline rich-text rendering: escapes everything first and turns
 /// `[[wiki]]` into a visible wikilink span, `` `code` `` into `<code>`,
-/// `**bold**` into `<strong>` and `_italic_`/`*italic*` into `<em>`.
-/// Newlines become `<br>`. No raw HTML from the page ever passes through.
-fn inline_html(text: &str) -> String {
+/// `**bold**` into `<strong>`, `_italic_`/`*italic*` into `<em>`,
+/// `~~strike~~`/`<s>`/`<del>` into `<s>`, `==mark==`/`<mark>` into `<mark>`,
+/// `++u++`/`<u>` into `<u>`, `^sup^`/`<sup>` into `<sup>`, `<sub>` into
+/// `<sub>`, `<b>`/`<i>`/`<code>` into their HTML tags and `![alt](cid:…)`
+/// into an inline `<img>`. Newlines become `<br>`. No other raw HTML from
+/// the page ever passes through.
+pub(crate) fn inline_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 8);
     let mut i = 0usize;
     while i < text.len() {
         let tail = &text[i..];
+
+        // Inline image: ![alt](target) — cid:, http(s) and data:image only.
+        if tail.starts_with("![") {
+            if let Some(end) = tail[2..].find("](") {
+                let alt = &tail[2..2 + end];
+                let after = &tail[2 + end + 2..];
+                if let Some(close) = after.find(')') {
+                    let target = &after[..close];
+                    let lower = target.to_ascii_lowercase();
+                    let safe = lower.starts_with("cid:")
+                        || lower.starts_with("https://")
+                        || lower.starts_with("http://")
+                        || lower.starts_with("data:image/");
+                    if safe && !alt.contains('\n') && !target.contains('\n') {
+                        out.push_str("<img class=\"inline-img\" src=\"");
+                        out.push_str(&html_escape(target.trim()));
+                        out.push_str("\" alt=\"");
+                        out.push_str(&html_escape(alt));
+                        out.push_str("\">");
+                        i += 2 + end + 2 + close + 1;
+                        continue;
+                    }
+                }
+            }
+        }
 
         if tail.starts_with("[[") {
             if let Some(end) = tail[2..].find("]]") {
@@ -405,6 +441,91 @@ fn inline_html(text: &str) -> String {
             }
         }
 
+        // Markdown extras: ~~strike~~, ==mark==, ++underline++.
+        let extras: [(&str, &str); 3] = [("~~", "s"), ("==", "mark"), ("++", "u")];
+        let mut handled_extra = false;
+        for (open, tag) in extras {
+            if tail.starts_with(open) {
+                if let Some(end) = tail[open.len()..].find(open) {
+                    let inner = &tail[open.len()..open.len() + end];
+                    if !inner.is_empty() && !inner.contains('\n') {
+                        out.push('<');
+                        out.push_str(tag);
+                        out.push('>');
+                        out.push_str(&inline_html(inner));
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                        i += open.len() * 2 + end;
+                        handled_extra = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if handled_extra {
+            continue;
+        }
+        if tail.starts_with('^') {
+            if let Some(end) = tail[1..].find('^') {
+                let inner = &tail[1..1 + end];
+                if !inner.is_empty()
+                    && !inner.contains('\n')
+                    && !inner.trim().is_empty()
+                    && !inner.contains('^')
+                {
+                    out.push_str("<sup>");
+                    out.push_str(&inline_html(inner));
+                    out.push_str("</sup>");
+                    i += 1 + end + 1;
+                    continue;
+                }
+            }
+        }
+
+        // Safe inline HTML tags: <b>, <strong>, <i>, <em>, <u>, <s>, <del>,
+        // <mark>, <code>, <sup>, <sub>. Unknown/unescaped `<` stays literal.
+        let tags: [(&str, &str, &str); 11] = [
+            ("<strong>", "</strong>", "strong"),
+            ("<b>", "</b>", "b"),
+            ("<em>", "</em>", "em"),
+            ("<i>", "</i>", "i"),
+            ("<u>", "</u>", "u"),
+            ("<del>", "</del>", "del"),
+            ("<s>", "</s>", "s"),
+            ("<mark>", "</mark>", "mark"),
+            ("<code>", "</code>", "code"),
+            ("<sup>", "</sup>", "sup"),
+            ("<sub>", "</sub>", "sub"),
+        ];
+        let mut handled_tag = false;
+        for (open, close, tag) in tags {
+            if tail.starts_with(open) {
+                if let Some(end) = tail[open.len()..].find(close) {
+                    let inner = &tail[open.len()..open.len() + end];
+                    if !inner.is_empty() && !inner.contains('\n') {
+                        out.push('<');
+                        out.push_str(tag);
+                        out.push('>');
+                        if tag == "code" {
+                            out.push_str(&html_escape(inner));
+                        } else {
+                            out.push_str(&inline_html(inner));
+                        }
+                        out.push_str("</");
+                        out.push_str(tag);
+                        out.push('>');
+                        i += open.len() + end + close.len();
+                        handled_tag = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if handled_tag {
+            continue;
+        }
+
         let marker = tail.chars().next().unwrap_or('\0');
         if (marker == '_' || marker == '*')
             && !tail.starts_with("**")
@@ -437,6 +558,7 @@ fn inline_html(text: &str) -> String {
     }
     out
 }
+
 
 /// Resolve a block's `cid`/`source_cid` (with or without `cid:` / `<…>`) to
 /// an attachment, matching the same tolerance as the grid and image blocks.
@@ -628,11 +750,16 @@ pub(crate) fn render_html_block(block: &Value, attachments: &[Attachment], out: 
                 _ => "blue",
             };
             let title = data_str(&data, "title").trim();
+            let is_quote = data_str(&data, "icon").trim() == "quote";
             let mut content = data_str(&data, "content");
             if content.trim().is_empty() {
                 content = data_str(&data, "text");
             }
-            out.push_str(&format!("<blockquote class=\"callout callout-{tone}\">\n"));
+            if is_quote {
+                out.push_str("<blockquote class=\"quote\">\n");
+            } else {
+                out.push_str(&format!("<blockquote class=\"callout callout-{tone}\">\n"));
+            }
             if !title.is_empty() {
                 out.push_str(&format!(
                     "<p class=\"callout-title\">{}</p>\n",
@@ -643,6 +770,9 @@ pub(crate) fn render_html_block(block: &Value, attachments: &[Attachment], out: 
                 out.push_str(&format!("<p>{}</p>\n", inline_html(content.trim())));
             }
             out.push_str("</blockquote>\n");
+        }
+        "divider" => {
+            out.push_str("<hr class=\"divider\">\n");
         }
         "code_repl" | "code" => {
             let language = data_str(&data, "language").trim();
@@ -1658,6 +1788,37 @@ mod tests {
         assert!(html.contains("<span class=\"element-kind\">sticky</span>: Note &lt;x&gt;"));
         assert!(html.contains("<p class=\"claim\"><strong>Claim:</strong> Claim &lt;x&gt;</p>"));
         assert!(html.contains("<blockquote class=\"criticism\">Weak &lt;y&gt;</blockquote>"));
+    }
+
+    #[test]
+    fn inline_html_renders_new_marks_and_safe_tags() {
+        assert_eq!(
+            inline_html("~~old~~ ==new== ++u++ H^2^ <u>x</u> <mark>m</mark> <sub>i</sub> <sup>p</sup> <b>b</b>"),
+            "<s>old</s> <mark>new</mark> <u>u</u> H<sup>2</sup> <u>x</u> <mark>m</mark> <sub>i</sub> <sup>p</sup> <b>b</b>"
+        );
+        // Unsupported raw HTML stays escaped.
+        assert_eq!(inline_html("<script>alert(1)</script>"), "&lt;script&gt;alert(1)&lt;/script&gt;");
+        // Inline markdown image with a cid / https target becomes an <img>.
+        assert_eq!(
+            inline_html("![dot](cid:pic)"),
+            "<img class=\"inline-img\" src=\"cid:pic\" alt=\"dot\">"
+        );
+        assert_eq!(
+            inline_html("![x](javascript:alert(1))"),
+            "![x](javascript:alert(1))"
+        );
+    }
+
+    #[test]
+    fn page_html_renders_divider_and_quote_block() {
+        let page = capsule(vec![
+            json!({"id":"q","type":"callout","data":{"title":"","content":"Deep truth","icon":"quote","tone":"blue"}}),
+            json!({"id":"d","type":"divider","data":{}}),
+        ]);
+        let html = page_html(&page);
+        assert!(html.contains("<blockquote class=\"quote\">"));
+        assert!(html.contains("<p>Deep truth</p>"));
+        assert!(html.contains("<hr class=\"divider\">"));
     }
 }
 
