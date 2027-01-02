@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 223 34" width="223" height="34" role="img" aria-label="VERSION: 2.18.0">
-<title>VERSION: 2.18.0</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 223 34" width="223" height="34" role="img" aria-label="VERSION: 2.19.0">
+<title>VERSION: 2.19.0</title>
 <defs>
 <pattern id="haz" width="12" height="12" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="12" height="12" fill="#0a0d11"/><rect width="6" height="12" fill="#ff8a1f"/></pattern>
 <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#232b34"/><stop offset="0.5" stop-color="#1a2028"/><stop offset="1" stop-color="#0a0d11"/></linearGradient>
@@ -18,6 +18,6 @@
 <g transform="translate(19 9) scale(0.25)"><defs><linearGradient id="bvbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#121e2a"/><stop offset="1" stop-color="#070b10"/></linearGradient><radialGradient id="bvgl" cx="0.5" cy="0.42" r="0.6"><stop offset="0" stop-color="#ff5f6d" stop-opacity="0.26"/><stop offset="1" stop-color="#ff5f6d" stop-opacity="0"/></radialGradient></defs><rect width="64" height="64" rx="14" fill="url(#bvbg)"/><rect width="64" height="64" rx="14" fill="url(#bvgl)"/><path d="M7 12 Q7 7 12 7 H52 Q57 7 57 12" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.2"/><g fill="none" stroke="#ff5f6d" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 48 C 22 14, 42 50, 52 16"/><path d="M12 48 L24 22 M52 16 L40 42" stroke-dasharray="2 3" opacity="0.5"/><rect x="8" y="44" width="8" height="8" rx="2" fill="#ff5f6d" stroke="none"/><rect x="48" y="12" width="8" height="8" rx="2" fill="#ff5f6d" stroke="none"/><circle cx="24" cy="22" r="3" fill="#5fd7ff" stroke="none"/><circle cx="40" cy="42" r="3" fill="#5fd7ff" stroke="none"/></g></g>
 <text x="50" y="23" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" letter-spacing="1.6" fill="#e2ddd2">VERSION</text>
 <path d="M127 6 L129 6 L127 28 L125 28 Z" fill="#ff8a1f" opacity="0.85"/>
-<text x="141" y="23" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#ff8a1f">2.18.0</text>
+<text x="141" y="23" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" font-weight="700" fill="#ff8a1f">2.19.0</text>
 <path d="M209 26 H217 M212 29 H217" stroke="#ff8a1f" stroke-width="1.2" opacity="0.5"/>
 </svg>

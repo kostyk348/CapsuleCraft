@@ -3,6 +3,29 @@
 All notable changes to CapsuleCraft are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), versions follow [SemVer](https://semver.org/).
 
+## [2.19.0] — 2027-01-02 — LaTeX rendering fix (#82), note encryption UX (#83), git/GitHub vault sync (#84)
+
+### Fixed
+- **#82 — broken/jagged LaTeX formulas** (standalone and inline, incl. LLM paste):
+  - `blocks/math.rs` now software-rasterises `latex_rust` output with **4×4 supersampling** into a premultiplied RGBA `ColorImage` at device resolution (`em_px = em_pt * ppp`) and paints it as an egui texture (linear), giving real anti-aliasing instead of raw non-feathered triangle meshes (before: strictly 2-colour pixels, no AA); supports `Mesh`/`Rect`/`LineSegment`/`Vec` shapes, caches rasters (`CACHE_CAPACITY=256`, ppp in the key), caps raster size (8192 px / 16 Mpx → error fallback, no OOM);
+  - nicer typography: display em 17 → 19 pt, `PAD` 6 → 11, centring by layout box, over-wide display formulas scaled to fit; inline math now baseline-aligned (`MathRaster::baseline_px`) with 2.5 pt side bearings and matches the surrounding text size;
+  - `importers/paste.rs` normalises LLM LaTeX delimiters: `\( … \)`, `\[ … \]`, inline `$$ … $$` → `$…$`; display environments `equation(+*)`, `displaymath`, `align(+*)`, `gather(+*)`, `multline(+*)`, `eqnarray(+*)` (single/multi-line) → `math` blocks with `display: true` and `latex-rust`-compatible wrappers; code fences and existing `$…$` untouched; `inline.rs` scanner also recognises `\( … \)` as inline math.
+
+### Added
+- **#83 — encrypt notes (full UX)**:
+  - core: `crypto::wipe_secret`, `crypto::seal_and_verify` (encrypt → decrypt proof byte-for-byte before deleting plaintext); `vault::LockedPage`, `scan_locked_pages`, `lock_page_file`, `unlock_page_file`, `lock_all_pages` (collision-safe names, `.asc` rollback on failure, wrong password never touches the `.asc`), `capture::is_locked_name`; `finish_lock_page` encrypts the on-disk bytes (not a re-assembled `.eml`), wipes undo/snapshot state;
+  - discoverability: palette entries «Зашифровать страницу… (пароль)» / «Зашифровать все страницы хранилища…» / «Расшифровать страницу» / export/import `.eml.asc` with broad keywords (encrypt/password/note/page/зашифровать/пароль/заметка), page context-menu «Зашифровать страницу…», modal password dialog with confirmation, `validate_passphrase`, «пароль не восстановить» warning, focus/Enter/Escape and secret wiping;
+  - sidebar section «Зашифрованные страницы · N» with lock icon + «ЗАШИФРОВАНО» badge (click → password dialog), cached `locked_pages`; folder sync and watcher now see `.asc` files;
+  - leak tests: lock → scan → unlock from subfolders, wrong password, unique names, empty password, bulk encrypt + partial errors, plaintext absent from search/Markdown/site export/raw `.asc`, app restart, UI modal/palette/context menu/sidebar.
+- **#84 — sync vault to github/git**:
+  - `git_sync.rs` engine (std + `git` binary): validated remote URL (`https`/`ssh`/scp-like/local path, option-injection guarded), `set_remote`, auto `git init`; `commit_only` with fallback identity and `commit.gpgsign=false`; offline `sync_status` (branch, remote, ahead/behind, dirty, last sync); `sync_vault` = commit → `ls-remote` → fetch → safe merge (ff-only when not behind, otherwise `merge --allow-unrelated-histories`, no rebase) → `push -u`; on conflict collects paths, `merge --abort`/`reset --merge`, writes `CAPSULECRAFT_SYNC_REPORT.txt`, keeps the local commit and files; errors for missing remote/fetch/push;
+  - UI: git sync modal (remote URL field, Save remote / Sync now / Close, branch · ahead/behind · dirty/clean · remote · last sync, token-storage warning), palette `Git: Sync vault` (id `sync_vault`, `Ctrl+Shift+G`) and `Git: Commit vault`, sidebar status line (`git: main ↑1 ↓2 dirty` / `no remote` / `no repo` / `error: …`, 5 s cache, click opens modal), shortcut cheat-sheet entry, i18n ru/en;
+  - tests: 10 new (bare repo in tempdir, two "devices", pull/push, conflict abort + recovery, missing remote and URL validation, idempotency, `commit_only`, fetch failure keeps local commit, offline status, palette metadata, i18n).
+
+### Tests
+- `cargo test --manifest-path native/Cargo.toml -j 1`: **769 passed, 0 failed, 3 ignored** (branch baselines: #82 727, #83 738, #84 718; merged main 769; was 707 at v2.18.0).
+- Delivered via the TFW subagent tree in TADD windows (see `docs/releases/v2.19.0.md`): recursive children per issue in isolated git worktrees, file ownership gates, verify commands and merges.
+
 ## [2.18.0] — 2027-01-01 — Book formatting, inline images in `.eml`, editable callouts, real keyboard editing
 
 ### Added
