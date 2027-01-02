@@ -121,6 +121,8 @@ pub enum Command {
     SaveAsTemplate,
     NewUserTemplate(usize),
     CommitVault,
+    /// #84: one-click commit + fetch + merge + push to the git remote.
+    SyncVault,
 }
 
 /// Static palette commands plus one dynamic entry per user template from the
@@ -255,6 +257,7 @@ impl Command {
             Command::SaveAsTemplate => "save_as_template",
             Command::NewUserTemplate(_) => "new_user_template",
             Command::CommitVault => "commit_vault",
+            Command::SyncVault => "sync_vault",
         }
     }
 }
@@ -1302,6 +1305,30 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
             },
         ),
         (
+            Command::SyncVault,
+            PaletteCommand {
+                id: "sync_vault".into(),
+                title: t(locale, Key::CommandSyncVault).into(),
+                hint: t(locale, Key::CommandSyncVaultHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &[
+                        "git", "sync", "pull", "push", "fetch", "merge", "github", "remote",
+                        "vault",
+                    ],
+                    &[
+                        "git",
+                        "синхронизация",
+                        "синхронизировать",
+                        "хранилище",
+                        "github",
+                        "удалённый",
+                    ],
+                ),
+                shortcut: Some("Ctrl Shift G".into()),
+            },
+        ),
+        (
             Command::SortPages(crate::ui_state::PageSort::Newest),
             PaletteCommand {
                 id: "sort_newest".into(),
@@ -2087,6 +2114,7 @@ mod tests {
 
     #[test]
     fn encrypt_commands_are_listed_and_searchable() {
+
         for locale in [Locale::En, Locale::Ru] {
             let all = commands(locale);
             for id in [
@@ -2140,6 +2168,134 @@ mod tests {
             .collect();
         for kw in ["encrypt", "password", "note", "page", "зашифровать", "шифровать", "пароль", "заметка"] {
             assert!(ru_kw.iter().any(|k| k == kw), "RU keyword {kw} missing");
+        }
+    }
+
+    #[test]
+    fn git_sync_commands_are_listed_with_expected_metadata() {
+
+        // #84: commit/sync entries exist in both locales with stable ids,
+        // localized titles/hints, full sync keywords and the Ctrl Shift G chord.
+        assert_eq!(Command::CommitVault.key(), "commit_vault");
+        assert_eq!(Command::SyncVault.key(), "sync_vault");
+        assert_eq!(
+            t(Locale::En, Key::CommandCommitVault),
+            "Git: Commit vault"
+        );
+        assert_eq!(
+            t(Locale::Ru, Key::CommandCommitVault),
+            "Git: закоммитить хранилище"
+        );
+        assert_eq!(t(Locale::En, Key::CommandSyncVault), "Git: Sync vault");
+        assert_eq!(
+            t(Locale::Ru, Key::CommandSyncVault),
+            "Git: синхронизировать хранилище"
+        );
+
+        for locale in [Locale::En, Locale::Ru] {
+            let list = commands(locale);
+            let (_, commit) = list
+                .iter()
+                .find(|(command, _)| *command == Command::CommitVault)
+                .expect("CommitVault must be listed in the palette");
+            assert_eq!(commit.id, "commit_vault");
+            assert_eq!(commit.title, t(locale, Key::CommandCommitVault));
+            assert_eq!(commit.hint, t(locale, Key::CommandCommitVaultHint));
+            assert_eq!(commit.group, t(locale, Key::PaletteActions));
+            assert_eq!(commit.shortcut, None);
+            for keyword in ["git", "commit", "vault"] {
+                assert!(
+                    commit.keywords.iter().any(|k| k == keyword),
+                    "{locale:?} commit_vault keyword {keyword}"
+                );
+            }
+
+            let (_, sync) = list
+                .iter()
+                .find(|(command, _)| *command == Command::SyncVault)
+                .expect("SyncVault must be listed in the palette");
+            assert_eq!(sync.id, "sync_vault");
+            assert_eq!(sync.title, t(locale, Key::CommandSyncVault));
+            assert_eq!(sync.hint, t(locale, Key::CommandSyncVaultHint));
+            assert_eq!(sync.group, t(locale, Key::PaletteActions));
+            assert_eq!(sync.shortcut.as_deref(), Some("Ctrl Shift G"));
+            for keyword in [
+                "git", "sync", "pull", "push", "fetch", "merge", "github", "remote", "vault",
+            ] {
+                assert!(
+                    sync.keywords.iter().any(|k| k == keyword),
+                    "{locale:?} sync_vault keyword {keyword}"
+                );
+            }
+        }
+
+        let ru = commands(Locale::Ru)
+            .into_iter()
+            .find(|(command, _)| *command == Command::SyncVault)
+            .unwrap()
+            .1;
+        for keyword in [
+            "git",
+            "синхронизация",
+            "синхронизировать",
+            "хранилище",
+            "github",
+            "удалённый",
+        ] {
+            assert!(
+                ru.keywords.iter().any(|k| k == keyword),
+                "RU sync_vault keyword {keyword}"
+            );
+        }
+        let ru_commit = commands(Locale::Ru)
+            .into_iter()
+            .find(|(command, _)| *command == Command::CommitVault)
+            .unwrap()
+            .1;
+        for keyword in ["git", "коммит", "хранилище", "история"] {
+            assert!(
+                ru_commit.keywords.iter().any(|k| k == keyword),
+                "RU commit_vault keyword {keyword}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_ids_are_unique_and_git_keys_do_not_collide() {
+
+        // Every palette entry has a distinct id, and the two git sync commands
+        // each own exactly one id and key with no other command reusing them.
+        for locale in [Locale::En, Locale::Ru] {
+            let list = commands(locale);
+            let mut ids: Vec<&str> = list.iter().map(|(_, p)| p.id.as_str()).collect();
+            let total = ids.len();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), total, "{locale:?} palette has duplicate ids");
+
+            for (command, palette) in &list {
+                let key = command.key();
+                let is_git = matches!(command, Command::CommitVault | Command::SyncVault);
+                if is_git {
+                    assert!(
+                        key == "commit_vault" || key == "sync_vault",
+                        "unexpected key for git command: {key}"
+                    );
+                    assert_eq!(palette.id, key);
+                    let id_count = list.iter().filter(|(_, p)| p.id == palette.id).count();
+                    assert_eq!(id_count, 1, "{locale:?} duplicate git id {}", palette.id);
+                    let key_count = list
+                        .iter()
+                        .filter(|(c, _)| matches!(c, Command::CommitVault | Command::SyncVault) && c.key() == key)
+                        .count();
+                    assert_eq!(key_count, 1, "{locale:?} duplicate git key {key}");
+                } else {
+                    assert_ne!(key, "commit_vault");
+                    assert_ne!(key, "sync_vault");
+                    assert_ne!(palette.id, "commit_vault");
+                    assert_ne!(palette.id, "sync_vault");
+                }
+            }
         }
     }
 }

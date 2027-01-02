@@ -46,6 +46,7 @@ const PAGES: &[Row] = &[
     ("F5", Key::ShcReload),
     ("Ctrl E", Key::ShcExport),
     ("Ctrl Shift S", Key::ShcSync),
+    ("Ctrl Shift G", Key::ShcGitSync),
 ];
 
 const VIEW: &[Row] = &[
