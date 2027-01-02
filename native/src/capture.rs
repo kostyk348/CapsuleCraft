@@ -27,7 +27,7 @@ pub fn classify_drop(path: &Path) -> DropKind {
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    if name.ends_with(".eml.asc") || name.ends_with(".asc") {
+    if is_locked_name(&name) {
         return DropKind::Encrypted;
     }
     match path
@@ -44,6 +44,13 @@ pub fn classify_drop(path: &Path) -> DropKind {
         ) => DropKind::Document,
         _ => DropKind::Other,
     }
+}
+
+/// True when `name` looks like an encrypted page: a `.eml.asc` or `.asc`
+/// suffix (case-insensitive).
+pub fn is_locked_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".eml.asc") || lower.ends_with(".asc")
 }
 
 /// `page.eml` -> `page.eml.asc` (the locked form that stays in the vault).
@@ -131,6 +138,16 @@ mod tests {
         assert_eq!(unlocked_name("day.eml.asc"), "day.eml");
         assert_eq!(unlocked_name("day.asc"), "day.eml");
         assert_eq!(unlocked_name("day.eml"), "day.eml");
+    }
+
+    #[test]
+    fn is_locked_name_detects_asc_suffixes() {
+        assert!(is_locked_name("day.eml.asc"));
+        assert!(is_locked_name("DAY.EML.ASC"));
+        assert!(is_locked_name("day.asc"));
+        assert!(is_locked_name("day.ASC"));
+        assert!(!is_locked_name("day.eml"));
+        assert!(!is_locked_name("day.txt"));
     }
 
     #[test]
