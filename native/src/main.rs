@@ -694,6 +694,9 @@ struct NativeApp {
     cothink_mode: cothinker::CoThinkMode,
     cothink_focus: String,
     encrypt: modals::EncryptState,
+    /// Encrypted `.eml.asc` pages found on disk; refreshed on load, reload,
+    /// vault switch, lock and unlock so the sidebar can show and decrypt them.
+    locked_pages: Vec<vault::LockedPage>,
     /// `.eml.asc` picked for decryption, waiting for the passphrase modal.
     pending_decrypt_path: Option<PathBuf>,
     dragged_page: Option<usize>,
@@ -960,6 +963,7 @@ impl NativeApp {
         // what the user had on the previous run (by Message-ID, so vault
         // reorders don't break the pointer; a deleted page falls back to the
         // vault root).
+        let locked_pages = vault::scan_locked_pages(&vault.dir);
         let ui_state = UiState::load();
         let selected = launch
             .page
@@ -1047,6 +1051,7 @@ impl NativeApp {
             cothink_mode: cothinker::CoThinkMode::Critique,
             cothink_focus: String::new(),
             encrypt: modals::EncryptState::default(),
+            locked_pages,
             pending_decrypt_path: None,
             dragged_page: None,
             snapshot_job,
@@ -1692,6 +1697,12 @@ impl NativeApp {
             self.external_pending = false;
             self.reload();
         }
+    }
+
+    /// Re-scan encrypted `.eml.asc`/`.asc` pages of the vault. Called on
+    /// load, reload, vault switch, lock and unlock — not per frame.
+    fn refresh_locked_pages(&mut self) {
+        self.locked_pages = vault::scan_locked_pages(&self.vault.dir);
     }
 
     /// One vault mutation = one revision bump. Derived memos compare their
@@ -2955,6 +2966,7 @@ impl NativeApp {
             .map(|capsule| capsule.message_id.clone());
         self.vault.reload();
         self.bump_revision();
+        self.refresh_locked_pages();
         self.selected = selected_id
             .and_then(|id| self.capsule_index_by_id(&id))
             .or_else(|| self.vault.selected_root());
@@ -2970,6 +2982,7 @@ impl NativeApp {
         vault::set_active_vault_dir(&dir);
         self.vault = Vault::load(dir);
         self.bump_revision();
+        self.refresh_locked_pages();
         self.selected = self.vault.selected_root();
         self.collapsed.clear();
 
@@ -3371,10 +3384,17 @@ impl NativeApp {
 
     /// Palette: lock the selected page inside the vault.
     fn begin_lock_page(&mut self) {
+        if let Some(index) = self.selected {
+            self.begin_lock_page_at(index);
+        }
+    }
+
+    /// Context menu / palette: open the passphrase modal for one page.
+    fn begin_lock_page_at(&mut self, index: usize) {
         if !self.save_selected() {
             return;
         }
-        let Some(capsule) = self.selected.and_then(|i| self.vault.capsules.get(i)) else {
+        let Some(capsule) = self.vault.capsules.get(index) else {
             return;
         };
         let file_name = capsule.file_name.clone();
@@ -3385,17 +3405,31 @@ impl NativeApp {
     /// passphrase, and only then remove the plaintext .eml. Any failure
     /// leaves the page exactly as it was.
     fn finish_lock_page(&mut self, file_name: &str, passphrase: &str) {
-        let Some(capsule) = self.selected.and_then(|i| self.vault.capsules.get(i)) else {
+        if !self.save_selected() {
+            return;
+        }
+        let Some(index) = self
+            .vault
+            .capsules
+            .iter()
+            .position(|capsule| capsule.file_name == file_name)
+        else {
             return;
         };
-        let plain = capsule.export_eml();
+        let message_id = self.vault.capsules[index].message_id.clone();
+        // Encrypt the bytes on disk (not a re-rendered capsule) so the
+        // locked copy is exactly the file the user had.
+        let plain = match std::fs::read(self.vault.dir.join(file_name)) {
+            Ok(bytes) => bytes,
+            Err(_) => self.vault.capsules[index].export_eml().into_bytes(),
+        };
         let locked = (|| -> Result<PathBuf, String> {
-            let armored = crypto::encrypt_to_armored(plain.as_bytes(), passphrase)
+            let armored = crypto::encrypt_to_armored(&plain, passphrase)
                 .map_err(|e| e.to_string())?;
             // Roundtrip proof before anything is deleted.
             let back = crypto::decrypt_from_armored(&armored, passphrase)
                 .map_err(|e| e.to_string())?;
-            if back != plain.as_bytes() {
+            if back != plain {
                 return Err("roundtrip mismatch".into());
             }
             let target = unique_path(&self.vault.dir, &capture::locked_name(file_name));
@@ -3406,10 +3440,12 @@ impl NativeApp {
             Ok(target) => {
                 let plain_path = self.vault.dir.join(file_name);
                 if std::fs::remove_file(&plain_path).is_ok() {
-                    self.dirty = false;
+                    self.history.forget(&message_id);
                     self.snapshot = None;
+                    self.dirty = false;
                     self.vault.reload();
                     self.bump_revision();
+                    self.refresh_locked_pages();
                     self.selected = self.vault.selected_root();
                     self.refresh_links();
                     let name = target
@@ -3422,8 +3458,120 @@ impl NativeApp {
                     self.toast(t(self.locale, Key::LockFailed));
                 }
             }
-            Err(_) => self.toast(t(self.locale, Key::LockFailed)),
+            Err(err) => {
+                let msg = t(self.locale, Key::EncryptFailed).replace("{err}", &err);
+                self.toast(msg);
+            }
         }
+    }
+
+    /// Palette: encrypt every plaintext page in the vault with one passphrase.
+    fn begin_encrypt_all_pages(&mut self) {
+        if !self.save_selected() {
+            return;
+        }
+        let count = self.vault.capsules.len();
+        if count == 0 {
+            self.toast(t(self.locale, Key::EncryptAllNone));
+            return;
+        }
+        self.encrypt.open(modals::EncryptMode::LockAll { count });
+    }
+
+    /// Encrypt every `.eml` page in the vault: each page is encrypted, proven
+    /// by a decrypt roundtrip, written as `.eml.asc`, and only then its
+    /// plaintext removed. A per-page failure leaves that page untouched.
+    fn finish_encrypt_all_pages(&mut self, passphrase: &str) {
+        if !self.save_selected() {
+            return;
+        }
+        let file_names: Vec<String> = self
+            .vault
+            .capsules
+            .iter()
+            .map(|capsule| capsule.file_name.clone())
+            .collect();
+        let mut ok = 0usize;
+        let mut fail = 0usize;
+        for file_name in &file_names {
+            let plain = match std::fs::read(self.vault.dir.join(file_name)) {
+                Ok(bytes) => bytes,
+                Err(_) => self
+                    .vault
+                    .capsules
+                    .iter()
+                    .find(|capsule| &capsule.file_name == file_name)
+                    .map(|capsule| capsule.export_eml().into_bytes())
+                    .unwrap_or_default(),
+            };
+            let result = (|| -> Result<PathBuf, String> {
+                if plain.is_empty() {
+                    return Err("empty file".into());
+                }
+                let armored = crypto::encrypt_to_armored(&plain, passphrase)
+                    .map_err(|e| e.to_string())?;
+                let back = crypto::decrypt_from_armored(&armored, passphrase)
+                    .map_err(|e| e.to_string())?;
+                if back != plain {
+                    return Err("roundtrip mismatch".into());
+                }
+                let target =
+                    unique_path(&self.vault.dir, &capture::locked_name(file_name));
+                std::fs::write(&target, armored).map_err(|e| e.to_string())?;
+                Ok(target)
+            })();
+            match result {
+                Ok(target) => {
+                    if std::fs::remove_file(self.vault.dir.join(file_name)).is_ok() {
+                        ok += 1;
+                    } else {
+                        let _ = std::fs::remove_file(&target);
+                        fail += 1;
+                    }
+                }
+                Err(_) => fail += 1,
+            }
+        }
+        if ok > 0 {
+            self.history = history::HistoryStore::default();
+            self.vault.reload();
+            self.bump_revision();
+            self.refresh_locked_pages();
+            self.selected = self.vault.selected_root();
+            self.snapshot = None;
+            self.dirty = false;
+            self.refresh_links();
+        }
+        let msg = if ok > 0 && fail == 0 {
+            t(self.locale, Key::EncryptAllDone).replace("{n}", &ok.to_string())
+        } else if ok > 0 {
+            t(self.locale, Key::EncryptAllPartial)
+                .replace("{ok}", &ok.to_string())
+                .replace("{fail}", &fail.to_string())
+        } else if fail > 0 {
+            t(self.locale, Key::EncryptAllPartial)
+                .replace("{ok}", &ok.to_string())
+                .replace("{fail}", &fail.to_string())
+        } else {
+            t(self.locale, Key::EncryptAllNone).to_string()
+        };
+        self.toast(msg);
+    }
+
+    /// Open the decrypt modal for a known `.eml.asc` path (context menu,
+    /// locked-page click, dropped file).
+    fn begin_unlock_path(&mut self, path: PathBuf) {
+        if !self.save_selected() {
+            return;
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("capsule.eml.asc")
+            .to_string();
+        self.pending_decrypt_path = Some(path);
+        self.encrypt
+            .open(modals::EncryptMode::Decrypt { file_name });
     }
 
     /// Palette: pick an `.eml.asc`, then ask for the passphrase.
@@ -3439,14 +3587,7 @@ impl NativeApp {
         else {
             return;
         };
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("capsule.eml.asc")
-            .to_string();
-        self.pending_decrypt_path = Some(path);
-        self.encrypt
-            .open(modals::EncryptMode::Decrypt { file_name });
+        self.begin_unlock_path(path);
     }
 
     /// Called after the passphrase modal confirms in decrypt mode. A wrong
@@ -3467,7 +3608,8 @@ impl NativeApp {
                     Ok(()) => {
                         // Unlocking a page locked inside this vault moves it
                         // back: the .asc goes away once the .eml is written.
-                        if path.parent() == Some(self.vault.dir.as_path()) {
+                        // Subfolders count too, not just the vault root.
+                        if path.starts_with(&self.vault.dir) {
                             let _ = std::fs::remove_file(&path);
                         }
                         self.pending_decrypt_path = None;
@@ -4702,6 +4844,7 @@ impl NativeApp {
                     self.export_pages_to_folder(&targets);
                 }
             }
+            PageContextAction::Encrypt => self.begin_lock_page_at(row),
             PageContextAction::Delete => {
                 let in_multi = self
                     .vault
@@ -4933,6 +5076,9 @@ pub(crate) struct ShellAction {
     /// C6: a sidebar row/menu interaction handled the primary click this
     /// frame — clicking anywhere else clears the multi-selection.
     pub(crate) row_click: bool,
+    /// Sidebar: click on a locked (`.eml.asc`) row — ask the passphrase for
+    /// this file path (absolute; may live in a vault subfolder).
+    pub(crate) unlock_path: Option<PathBuf>,
 }
 
 impl ShellAction {
@@ -4976,6 +5122,7 @@ impl ShellAction {
         self.save_view |= other.save_view;
         self.context_action = other.context_action.or(self.context_action.take());
         self.row_click |= other.row_click;
+        self.unlock_path = other.unlock_path.or_else(|| self.unlock_path.take());
     }
 }
 
@@ -5007,6 +5154,15 @@ impl NativeApp {
         }
         self.maybe_refresh_links(Instant::now());
         self.ensure_memos();
+
+        // Share the cached locked-page listing with the sidebar for this frame
+        // (the sidebar is drawn deep inside egui closures with only the vault).
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("locked-pages"),
+                self.locked_pages.clone(),
+            );
+        });
 
         // Apply persistent zoom factor
         ctx.set_zoom_factor(self.ui_state.zoom_factor);
@@ -5865,6 +6021,10 @@ impl NativeApp {
         if let Some((page_action, row)) = shell.context_action.take() {
             self.handle_page_context_action(&ctx, page_action, row);
         }
+        // Click on a locked page row: open the passphrase modal for it.
+        if let Some(path) = shell.unlock_path.take() {
+            self.begin_unlock_path(path);
+        }
         if !modals_open && ctx.input(|i| i.pointer.primary_clicked()) && !shell.row_click {
             // Clicking elsewhere (main content, sidebar chrome, search field)
             // clears the multi-selection; row and menu clicks keep it.
@@ -6222,8 +6382,10 @@ impl NativeApp {
 
         let encrypt_action = modals::draw_encrypt_modal(&mut self.encrypt, self.locale, &ctx);
         match encrypt_action {
-            modals::EncryptAction::Confirm(passphrase) => {
-                if let Some(mode) = self.encrypt.mode.take() {
+            modals::EncryptAction::Confirm(mut passphrase) => {
+                let mode = self.encrypt.mode.take();
+                self.encrypt.error = None;
+                if let Some(mode) = mode {
                     match mode {
                         modals::EncryptMode::Encrypt { file_name } => {
                             self.finish_encrypt_capsule(&file_name, &passphrase);
@@ -6234,9 +6396,17 @@ impl NativeApp {
                         modals::EncryptMode::Lock { file_name } => {
                             self.finish_lock_page(&file_name, &passphrase);
                         }
+                        modals::EncryptMode::LockAll { .. } => {
+                            self.finish_encrypt_all_pages(&passphrase);
+                        }
                     }
                 }
-                self.encrypt.close();
+                crate::modals::encrypt::wipe_secret(&mut passphrase);
+                // A wrong passphrase reopens the modal with an error from
+                // inside the flow; keep it open in that case.
+                if self.encrypt.error.is_none() {
+                    self.encrypt.close();
+                }
             }
             modals::EncryptAction::Cancel | modals::EncryptAction::None => {}
         }
@@ -6520,6 +6690,7 @@ impl NativeApp {
             PaletteCommand::VoiceNoteToday => self.voice_note_today(),
             PaletteCommand::LockPage => self.begin_lock_page(),
             PaletteCommand::UnlockPage => self.begin_decrypt_asc(),
+            PaletteCommand::EncryptAllPages => self.begin_encrypt_all_pages(),
             PaletteCommand::CopyVaultPath => self.copy_vault_path(ctx),
             PaletteCommand::RevealVaultFolder => self.reveal_vault_folder(),
             PaletteCommand::TogglePin => self.toggle_pin_selected(),
@@ -8682,6 +8853,239 @@ mod app_tests {
         let index = std::fs::read_to_string(slate_out.join("index.html")).unwrap();
         assert!(index.contains("data-theme=\"slate\""));
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- #83: encrypted page UX ------------------------------------------
+
+    fn page_with_secret(app: &mut NativeApp, secret: &str) -> (String, String) {
+        app.new_page(None);
+        let idx = app.selected.expect("new page selected");
+        app.vault.capsules[idx].blocks = vec![serde_json::json!({
+            "id": "p1",
+            "type": "paragraph",
+            "data": { "text": secret }
+        })];
+        app.dirty = true;
+        let capsule = &app.vault.capsules[idx];
+        (capsule.file_name.clone(), capsule.message_id.clone())
+    }
+
+    #[test]
+    fn lock_page_writes_encrypted_and_removes_plaintext() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        // Keep one plaintext page in the vault so a valid page can be selected
+        // after the target is locked away.
+        app.new_page(None);
+        let (file_name, message_id) = page_with_secret(&mut app, "TOPSECRET");
+        app.finish_lock_page(&file_name, "pass-123");
+        let eml = dir.join(&file_name);
+        let asc = dir.join(format!("{file_name}.asc"));
+        assert!(!eml.exists(), "plaintext .eml must be removed");
+        assert!(asc.exists(), "encrypted .eml.asc must exist");
+        let cipher = std::fs::read_to_string(&asc).unwrap();
+        assert!(!cipher.contains("TOPSECRET"));
+        app.vault.reload();
+        assert!(!app.vault.capsules.iter().any(|c| c.file_name == file_name));
+        assert!(!app.history.can_undo(&message_id));
+        let selected = app.selected.expect("a remaining page stays selected");
+        assert!(selected < app.vault.capsules.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_with_wrong_password_keeps_locked_page() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let (file_name, _) = page_with_secret(&mut app, "TOPSECRET-LOCK");
+        app.finish_lock_page(&file_name, "pass-123");
+        let asc_name = format!("{file_name}.asc");
+        let asc = dir.join(&asc_name);
+        app.begin_unlock_path(asc.clone());
+        assert!(app.encrypt.open);
+        app.finish_decrypt_asc(&asc_name, "wrong");
+        assert!(app.encrypt.open, "modal reopens for another try");
+        assert_eq!(
+            app.encrypt.error.as_deref(),
+            Some(t(Locale::En, Key::CryptoFailed))
+        );
+        assert!(asc.exists(), ".asc stays in place");
+        assert!(!dir.join(&file_name).exists(), "no .eml appears");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlock_with_right_password_restores_page() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let (file_name, message_id) = page_with_secret(&mut app, "TOPSECRET-OPEN");
+        app.finish_lock_page(&file_name, "pass-123");
+        let asc_name = format!("{file_name}.asc");
+        let asc = dir.join(&asc_name);
+        app.begin_unlock_path(asc.clone());
+        app.finish_decrypt_asc(&asc_name, "pass-123");
+        assert!(dir.join(&file_name).exists(), ".eml restored");
+        assert!(!asc.exists(), ".asc removed");
+        let capsule = app
+            .vault
+            .capsules
+            .iter()
+            .find(|c| c.message_id == message_id)
+            .expect("page back in vault");
+        assert!(capsule
+            .blocks
+            .iter()
+            .any(|b| b.to_string().contains("TOPSECRET-OPEN")));
+        assert!(app.page_texts.iter().any(|text| text.contains("TOPSECRET-OPEN")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn encrypt_all_pages_locks_every_page() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let (first, _) = page_with_secret(&mut app, "SECRET-ONE");
+        let (second, _) = page_with_secret(&mut app, "SECRET-TWO");
+        assert_eq!(app.vault.capsules.len(), 2);
+        app.begin_encrypt_all_pages();
+        assert!(app.encrypt.open);
+        assert_eq!(app.encrypt.mode, Some(modals::EncryptMode::LockAll { count: 2 }));
+        app.finish_encrypt_all_pages("all-pass");
+        for name in [&first, &second] {
+            assert!(!dir.join(name).exists(), "{name} plaintext removed");
+            let asc = dir.join(format!("{name}.asc"));
+            assert!(asc.exists(), "{name}.asc written");
+            let cipher = std::fs::read_to_string(&asc).unwrap();
+            assert!(!cipher.contains("SECRET-ONE"));
+            assert!(!cipher.contains("SECRET-TWO"));
+        }
+        let mut plains = Vec::new();
+        for name in [&first, &second] {
+            let asc = dir.join(format!("{name}.asc"));
+            let cipher = std::fs::read_to_string(&asc).unwrap();
+            let plain = crypto::decrypt_from_armored(&cipher, "all-pass").expect("decrypts back");
+            plains.push(String::from_utf8(plain).unwrap());
+        }
+        assert!(plains.iter().any(|p| p.contains("SECRET-ONE")));
+        assert!(plains.iter().any(|p| p.contains("SECRET-TWO")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn palette_encrypt_all_command_opens_modal() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let ctx = egui::Context::default();
+        app.run_command(&ctx, PaletteCommand::EncryptAllPages);
+        assert!(!app.encrypt.open);
+        assert_eq!(
+            toast_text(&app),
+            t(Locale::En, Key::EncryptAllNone).to_string()
+        );
+        app.new_page(None);
+        app.run_command(&ctx, PaletteCommand::EncryptAllPages);
+        assert!(app.encrypt.open);
+        assert_eq!(app.encrypt.mode, Some(modals::EncryptMode::LockAll { count: 1 }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn context_menu_encrypt_opens_lock_modal() {
+        let (mut app, dir) = test_app();
+        app.new_page(None);
+        let file_name = app.vault.capsules[0].file_name.clone();
+        app.handle_page_context_action(
+            &egui::Context::default(),
+            views::sidebar::PageContextAction::Encrypt,
+            0,
+        );
+        assert!(app.encrypt.open);
+        assert_eq!(
+            app.encrypt.mode,
+            Some(modals::EncryptMode::Lock { file_name })
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn decrypt_from_subfolder_vault_removes_asc() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        let (file_name, _) = page_with_secret(&mut app, "NESTED-SECRET");
+        app.finish_lock_page(&file_name, "pass-123");
+        let asc = dir.join(format!("{file_name}.asc"));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let sub_asc = sub.join(asc.file_name().unwrap());
+        std::fs::rename(&asc, &sub_asc).unwrap();
+        let asc_name = sub_asc.file_name().unwrap().to_str().unwrap().to_string();
+        app.begin_unlock_path(sub_asc.clone());
+        app.finish_decrypt_asc(&asc_name, "pass-123");
+        assert!(dir.join(&file_name).exists(), ".eml restored in vault");
+        assert!(!sub_asc.exists(), "nested .asc removed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_page_leaks_nothing_and_survives_restart() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        // A keeper page so the vault is never empty after locking.
+        app.new_page(None);
+        let (file_name, message_id) = page_with_secret(&mut app, "TOPSECRET-LEAK");
+        app.finish_lock_page(&file_name, "pass-leak");
+        let asc_name = format!("{file_name}.asc");
+        let asc = dir.join(&asc_name);
+        assert!(asc.exists(), "encrypted file written");
+
+        // Search index, snippets and page list only carry plaintext capsules.
+        assert!(
+            app.search_index.rank("TOPSECRET-LEAK").is_empty(),
+            "locked plaintext must not be searchable"
+        );
+        assert!(!app.page_texts.iter().any(|t| t.contains("TOPSECRET-LEAK")));
+        assert!(!app.vault.capsules.iter().any(|c| c.message_id == message_id));
+        assert!(
+            app.locked_pages.iter().any(|p| p.file_name == asc_name),
+            "locked page listed for the sidebar"
+        );
+
+        // Markdown and site exports only iterate loaded capsules.
+        let md_out = dir.join("md-out");
+        export::export_vault_markdown(&app.vault.capsules, &md_out).unwrap();
+        for entry in std::fs::read_dir(&md_out).unwrap().flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(!text.contains("TOPSECRET-LEAK"), "markdown export leaked plaintext");
+        }
+        let site = site_export::build_site(&app.vault.capsules, &site_export::SiteOptions::default());
+        for (name, bytes) in &site {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains("TOPSECRET-LEAK"),
+                "site export {name} leaked plaintext"
+            );
+        }
+        // The raw file on disk is armored ciphertext.
+        let cipher = std::fs::read_to_string(&asc).unwrap();
+        assert!(!cipher.contains("TOPSECRET-LEAK"));
+
+        // Restart: a fresh app on the same vault sees the lock, not the page.
+        let mut restarted = NativeApp::new(cli::Launch {
+            vault: Some(dir.clone()),
+            view: Some(View::Page),
+            ..Default::default()
+        });
+        restarted.watcher = None;
+        assert!(restarted.vault.capsules.iter().all(|c| c.message_id != message_id));
+        assert!(restarted.locked_pages.iter().any(|p| p.file_name == asc_name));
+        assert!(!restarted.page_texts.iter().any(|t| t.contains("TOPSECRET-LEAK")));
+
+        // Unlock with the same passphrase restores the searchable page.
+        app.begin_unlock_path(asc.clone());
+        app.finish_decrypt_asc(&asc_name, "pass-leak");
+        assert!(app.locked_pages.is_empty(), "locked list refreshed after unlock");
+        assert!(app.page_texts.iter().any(|t| t.contains("TOPSECRET-LEAK")));
+        assert!(!app.search_index.rank("TOPSECRET-LEAK").is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

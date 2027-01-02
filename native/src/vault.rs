@@ -1,5 +1,7 @@
 //! Vault folder scanning, `.eml` persistence and the page tree.
 
+use crate::capture;
+use crate::crypto;
 use crate::mime::{assemble_eml, parse_eml, Capsule};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -268,6 +270,247 @@ impl Vault {
     pub fn selected_root(&self) -> Option<usize> {
         PageTree::build(&self.capsules).roots().first().copied()
     }
+}
+
+/// A locked (encrypted) page found inside a vault folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedPage {
+    pub file_name: String,
+    pub size: u64,
+    pub modified: i64,
+}
+
+fn is_locked_file_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".eml.asc") || lower.ends_with(".asc")
+}
+
+fn collect_locked_files(dir: &Path, base_dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            // Skip hidden folders (.git, .capsule_backup, etc.) and build caches
+            if name.starts_with('.')
+                || name == "node_modules"
+                || name == "target"
+                || name == "build"
+            {
+                continue;
+            }
+            collect_locked_files(&path, base_dir, out);
+        } else if path.is_file() {
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if is_locked_file_name(name) {
+                let rel_path = path
+                    .strip_prefix(base_dir)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((path, rel_path));
+            }
+        }
+    }
+}
+
+/// Recursively list encrypted pages (`.eml.asc` / `.asc`) in a vault folder.
+/// Hidden folders and build caches are skipped, mirroring `.eml` discovery.
+/// Results are sorted by vault-relative `file_name` (forward slashes).
+pub fn scan_locked_pages(vault_dir: &Path) -> Vec<LockedPage> {
+    let mut files = Vec::new();
+    collect_locked_files(vault_dir, vault_dir, &mut files);
+    let mut pages: Vec<LockedPage> = files
+        .into_iter()
+        .map(|(path, file_name)| {
+            let meta = fs::metadata(&path).ok();
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let modified = meta
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            LockedPage {
+                file_name,
+                size,
+                modified,
+            }
+        })
+        .collect();
+    pages.sort_by(|a, b| a.file_name.cmp(&b.file_name));
+    pages
+}
+
+const MAX_UNIQUE_ATTEMPTS: u32 = 10_000;
+
+fn unique_name_in_vault(vault_dir: &Path, desired: &str, tails: &[&str]) -> String {
+    let desired = desired.replace('\\', "/");
+    if !vault_dir.join(&desired).exists() {
+        return desired;
+    }
+    let (dir_prefix, base_name) = match desired.rsplit_once('/') {
+        Some((dir, name)) => (format!("{dir}/"), name.to_string()),
+        None => (String::new(), desired.clone()),
+    };
+    let lower = base_name.to_ascii_lowercase();
+    let (stem, tail) = tails
+        .iter()
+        .find_map(|tail| {
+            lower.ends_with(tail).then(|| {
+                let cut = base_name.len() - tail.len();
+                (base_name[..cut].to_string(), base_name[cut..].to_string())
+            })
+        })
+        .unwrap_or_else(|| (base_name.clone(), String::new()));
+    let mut counter = 2u32;
+    while counter < MAX_UNIQUE_ATTEMPTS {
+        let candidate = format!("{dir_prefix}{stem}-{counter}{tail}");
+        if !vault_dir.join(&candidate).exists() {
+            return candidate;
+        }
+        counter += 1;
+    }
+    format!("{dir_prefix}{stem}-{MAX_UNIQUE_ATTEMPTS}{tail}")
+}
+
+/// Unique vault-relative name for a decrypted `.eml`: inserts `-2`, `-3`, …
+/// before `.eml` when the desired name is already taken.
+pub fn unique_plain_name(vault_dir: &Path, desired: &str) -> String {
+    unique_name_in_vault(vault_dir, desired, &[".eml"])
+}
+
+/// Unique vault-relative name for a locked page: inserts `-2`, `-3`, … before
+/// `.eml.asc` (or `.asc`) when the desired name is already taken.
+pub fn unique_locked_name(vault_dir: &Path, desired: &str) -> String {
+    unique_name_in_vault(vault_dir, desired, &[".eml.asc", ".asc"])
+}
+
+fn normalize_relative_vault_name(file_name: &str) -> Result<String, String> {
+    let normalized = file_name.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return Err("Empty file name".to_string());
+    }
+    if Path::new(&normalized).is_absolute() {
+        return Err("File name must be relative to the vault".to_string());
+    }
+    let mut parts = Vec::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("File name may not contain '..'".to_string());
+        }
+        if part.contains(':') {
+            return Err("File name may not contain a drive prefix".to_string());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err("Empty file name".to_string());
+    }
+    Ok(parts.join("/"))
+}
+
+/// Encrypt one open vault page into its unique `.asc` sibling and only then
+/// remove the plaintext `.eml`. The input bytes are read straight from disk
+/// (never reassembled from a Capsule), the armored output is proven to
+/// decrypt back byte-for-byte (`crypto::seal_and_verify`), and any failure
+/// leaves the vault untouched. If input name already ends in `.asc`, it is
+/// rejected. Returns the vault-relative name of the written encrypted file.
+pub fn lock_page_file(
+    vault_dir: &Path,
+    file_name: &str,
+    passphrase: &str,
+) -> Result<String, String> {
+    let rel = normalize_relative_vault_name(file_name)?;
+    if rel.to_ascii_lowercase().ends_with(".asc") {
+        return Err("File is already locked (.asc)".to_string());
+    }
+    let source = vault_dir.join(&rel);
+    let plain =
+        fs::read(&source).map_err(|err| format!("Cannot read {}: {err}", source.display()))?;
+    let armored = crypto::seal_and_verify(&plain, passphrase).map_err(|err| err.to_string())?;
+    let desired = capture::locked_name(&rel);
+    let target_rel = unique_locked_name(vault_dir, &desired);
+    let target = vault_dir.join(&target_rel);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("Cannot create dir: {err}"))?;
+    }
+    if let Err(err) = fs::write(&target, armored) {
+        let _ = fs::remove_file(&target);
+        return Err(format!("Write failed: {err}"));
+    }
+    if let Err(err) = fs::remove_file(&source) {
+        let _ = fs::remove_file(&target);
+        return Err(format!("Remove failed: {err}"));
+    }
+    Ok(target_rel)
+}
+
+/// Decrypt an armored page into the vault under a unique `.eml` name.
+/// On a wrong passphrase / corrupted input the source is left untouched and an
+/// error is returned. The source file is deleted only when it lies inside
+/// `vault_dir` (canonicalized `starts_with` check); files picked from outside
+/// the vault stay where they are. Returns the vault-relative name written.
+pub fn unlock_page_file(
+    vault_dir: &Path,
+    source: &Path,
+    passphrase: &str,
+) -> Result<String, String> {
+    let text = fs::read_to_string(source)
+        .map_err(|err| format!("Cannot read {}: {err}", source.display()))?;
+    let plain = crypto::decrypt_from_armored(&text, passphrase).map_err(|err| err.to_string())?;
+    let source_name = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "Source has no file name".to_string())?;
+    let desired = capture::unlocked_name(source_name);
+    let target_rel = unique_plain_name(vault_dir, &desired);
+    let target = vault_dir.join(&target_rel);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|err| format!("Cannot create dir: {err}"))?;
+    }
+    if let Err(err) = fs::write(&target, &plain) {
+        let _ = fs::remove_file(&target);
+        return Err(format!("Write failed: {err}"));
+    }
+    let canon_source = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    let canon_vault = fs::canonicalize(vault_dir).unwrap_or_else(|_| vault_dir.to_path_buf());
+    if canon_source.starts_with(&canon_vault) {
+        let _ = fs::remove_file(source);
+    }
+    Ok(target_rel)
+}
+
+/// Lock every page in `file_names` inside `vault_dir`. Returns the source
+/// names that were locked and a list of `(name, error)` failures; partial
+/// success is allowed. An empty passphrase fails every entry without touching
+/// any file.
+pub fn lock_all_pages(
+    vault_dir: &Path,
+    file_names: &[String],
+    passphrase: &str,
+) -> (Vec<String>, Vec<(String, String)>) {
+    let mut locked = Vec::new();
+    let mut errors = Vec::new();
+    if passphrase.is_empty() {
+        for name in file_names {
+            errors.push((name.clone(), "empty passphrase".to_string()));
+        }
+        return (locked, errors);
+    }
+    for name in file_names {
+        match lock_page_file(vault_dir, name, passphrase) {
+            Ok(_) => locked.push(name.clone()),
+            Err(err) => errors.push((name.clone(), err)),
+        }
+    }
+    (locked, errors)
 }
 
 /// Android's app-private data dir, handed over by `android_main` before any
@@ -822,5 +1065,224 @@ mod tests {
         let dir = resolve_data_dir(None, None, None, None);
         assert!(dir.is_absolute(), "relative fallback: {dir:?}");
         assert!(dir.ends_with("com.capsuleos.app"));
+    }
+
+    fn temp_vault_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "capsuleos-lock-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn sample_eml(file_name: &str, subject: &str) -> String {
+        let capsule = Capsule::blank(
+            format!(
+                "<{}@capsuleos.local>",
+                subject.to_ascii_lowercase().replace(' ', "-")
+            ),
+            file_name.to_string(),
+            subject.to_string(),
+        );
+        assemble_eml(&capsule)
+    }
+
+    #[test]
+    fn lock_then_unlock_page_roundtrips_and_hides_plaintext() {
+        let dir = temp_vault_dir("roundtrip");
+        let raw = sample_eml("page.eml", "TOP SECRET LOCK TEST");
+        fs::write(dir.join("page.eml"), &raw).unwrap();
+        assert_eq!(Vault::load(dir.clone()).capsules.len(), 1);
+
+        let pass = "пароль-ёж";
+        let locked = lock_page_file(&dir, "page.eml", pass).expect("lock");
+        assert_eq!(locked, "page.eml.asc");
+        assert!(!dir.join("page.eml").exists());
+        assert!(dir.join("page.eml.asc").is_file());
+        let armored = fs::read_to_string(dir.join("page.eml.asc")).unwrap();
+        assert!(!armored.contains("TOP SECRET LOCK TEST"));
+        assert!(Vault::load(dir.clone()).capsules.is_empty());
+        let scanned = scan_locked_pages(&dir);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].file_name, "page.eml.asc");
+        assert_eq!(scanned[0].size, armored.len() as u64);
+
+        let unlocked = unlock_page_file(&dir, &dir.join("page.eml.asc"), pass).expect("unlock");
+        assert_eq!(unlocked, "page.eml");
+        assert_eq!(fs::read(dir.join("page.eml")).unwrap(), raw.as_bytes());
+        assert!(!dir.join("page.eml.asc").exists());
+        assert_eq!(Vault::load(dir.clone()).capsules.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_with_wrong_password_leaves_asc_intact() {
+        let dir = temp_vault_dir("wrongpass");
+        fs::write(dir.join("page.eml"), sample_eml("page.eml", "Wrong Pass")).unwrap();
+        assert_eq!(
+            lock_page_file(&dir, "page.eml", "right").unwrap(),
+            "page.eml.asc"
+        );
+        let err = unlock_page_file(&dir, &dir.join("page.eml.asc"), "wrong").unwrap_err();
+        assert!(!err.is_empty());
+        assert!(dir.join("page.eml.asc").is_file());
+        assert!(!dir.join("page.eml").exists());
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(entries.len(), 1, "only the .asc may remain: {entries:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locking_does_not_overwrite_existing_asc() {
+        let dir = temp_vault_dir("unique");
+        let first = sample_eml("page.eml", "First Version");
+        fs::write(dir.join("page.eml"), &first).unwrap();
+        assert_eq!(
+            lock_page_file(&dir, "page.eml", "p1").unwrap(),
+            "page.eml.asc"
+        );
+        let original_asc = fs::read_to_string(dir.join("page.eml.asc")).unwrap();
+
+        let second = sample_eml("page.eml", "Second Version");
+        fs::write(dir.join("page.eml"), &second).unwrap();
+        assert_eq!(
+            lock_page_file(&dir, "page.eml", "p2").unwrap(),
+            "page-2.eml.asc"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("page.eml.asc")).unwrap(),
+            original_asc,
+            "existing encrypted page must stay untouched"
+        );
+        assert!(!dir.join("page.eml").exists());
+        let second_asc = fs::read_to_string(dir.join("page-2.eml.asc")).unwrap();
+        assert_ne!(second_asc, original_asc);
+        assert_eq!(
+            crypto::decrypt_from_armored(&second_asc, "p2").unwrap(),
+            second.as_bytes()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locking_missing_source_leaves_no_debris() {
+        let dir = temp_vault_dir("missing");
+        assert!(lock_page_file(&dir, "nope.eml", "pass").is_err());
+        assert!(lock_page_file(&dir, "already.eml.asc", "pass").is_err());
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+        assert!(entries.is_empty(), "unexpected files: {entries:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_all_pages_locks_each_and_reports_partial_failures() {
+        let dir = temp_vault_dir("lockall");
+        let a = sample_eml("a.eml", "Alpha Page");
+        let b = sample_eml("b.eml", "Beta Page");
+        fs::write(dir.join("a.eml"), &a).unwrap();
+        fs::write(dir.join("b.eml"), &b).unwrap();
+
+        let names = vec!["a.eml".to_string(), "b.eml".to_string()];
+        let (locked, errors) = lock_all_pages(&dir, &names, "мастер-пароль");
+        assert_eq!(locked, names);
+        assert!(errors.is_empty());
+        assert!(!dir.join("a.eml").exists());
+        assert!(!dir.join("b.eml").exists());
+        assert!(dir.join("a.eml.asc").is_file());
+        assert!(dir.join("b.eml.asc").is_file());
+        let back_a = crypto::decrypt_from_armored(
+            &fs::read_to_string(dir.join("a.eml.asc")).unwrap(),
+            "мастер-пароль",
+        )
+        .unwrap();
+        assert_eq!(back_a, a.as_bytes());
+        let back_b = crypto::decrypt_from_armored(
+            &fs::read_to_string(dir.join("b.eml.asc")).unwrap(),
+            "мастер-пароль",
+        )
+        .unwrap();
+        assert_eq!(back_b, b.as_bytes());
+
+        // One valid + one missing: partial success, one error.
+        let c = sample_eml("c.eml", "Gamma Page");
+        fs::write(dir.join("c.eml"), &c).unwrap();
+        let mixed = vec!["c.eml".to_string(), "ghost.eml".to_string()];
+        let (locked, errors) = lock_all_pages(&dir, &mixed, "мастер-пароль");
+        assert_eq!(locked, vec!["c.eml".to_string()]);
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "ghost.eml");
+        assert!(!dir.join("c.eml").exists());
+        assert!(dir.join("c.eml.asc").is_file());
+
+        // Empty passphrase: nothing is locked or deleted.
+        let d = sample_eml("d.eml", "Delta Page");
+        fs::write(dir.join("d.eml"), &d).unwrap();
+        let (locked, errors) = lock_all_pages(&dir, &["d.eml".to_string()], "");
+        assert!(locked.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].0, "d.eml");
+        assert!(dir.join("d.eml").is_file());
+        assert!(!dir.join("d.eml.asc").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_locked_pages_recurses_and_ignores_plain_and_hidden() {
+        let dir = temp_vault_dir("scan");
+        fs::create_dir_all(dir.join("nested/deep")).unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join("root.eml.asc"), b"aaaa").unwrap();
+        fs::write(dir.join("nested/inner.asc"), b"bbbbbb").unwrap();
+        fs::write(dir.join("nested/deep/deep.eml.asc"), b"cc").unwrap();
+        fs::write(dir.join("plain.eml"), b"plain").unwrap();
+        fs::write(dir.join(".git/hidden.eml.asc"), b"hidden").unwrap();
+
+        let pages = scan_locked_pages(&dir);
+        let names: Vec<&str> = pages.iter().map(|p| p.file_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "nested/deep/deep.eml.asc",
+                "nested/inner.asc",
+                "root.eml.asc"
+            ]
+        );
+        assert_eq!(pages[0].size, 2);
+        assert_eq!(pages[1].size, 6);
+        assert_eq!(pages[2].size, 4);
+        assert!(pages.iter().all(|p| p.modified > 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlock_keeps_source_outside_the_vault() {
+        let dir = temp_vault_dir("outside-dst");
+        let outside_dir = temp_vault_dir("outside-src");
+        let source = outside_dir.join("external.eml.asc");
+        let raw = sample_eml("external.eml", "External Page");
+        let armored = crypto::seal_and_verify(raw.as_bytes(), "pass").unwrap();
+        fs::write(&source, armored).unwrap();
+
+        let written = unlock_page_file(&dir, &source, "pass").expect("unlock");
+        assert_eq!(written, "external.eml");
+        assert_eq!(fs::read(dir.join("external.eml")).unwrap(), raw.as_bytes());
+        assert!(source.is_file(), "source outside the vault must stay");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside_dir);
     }
 }
