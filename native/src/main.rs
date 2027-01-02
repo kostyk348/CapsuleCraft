@@ -55,6 +55,7 @@ mod theme;
 mod ui_state;
 mod util;
 mod git_info;
+mod git_sync;
 mod vault;
 mod viewer;
 mod views;
@@ -681,6 +682,13 @@ struct NativeApp {
     /// Result of the background sync thread, if one is running.
     imap_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     imap_last_sync: Option<Instant>,
+    /// #84: git sync modal visibility + input state.
+    show_git_modal: bool,
+    git_modal: modals::GitSyncModalState,
+    /// #84: cached offline git status for the sidebar/palette/modal.
+    git_status: git_sync::SyncStatus,
+    git_status_at: Option<Instant>,
+    git_status_dir: Option<PathBuf>,
     show_cothink_modal: bool,
     show_faq_modal: bool,
     show_verify_modal: bool,
@@ -1035,6 +1043,11 @@ impl NativeApp {
             imap_status: sync_imap::SyncStatus::Idle,
             imap_job: None,
             imap_last_sync: None,
+            show_git_modal: false,
+            git_modal: modals::GitSyncModalState::default(),
+            git_status: git_sync::SyncStatus::default(),
+            git_status_at: None,
+            git_status_dir: None,
             show_cothink_modal: false,
             show_faq_modal: false,
             show_verify_modal: false,
@@ -2972,6 +2985,9 @@ impl NativeApp {
         self.bump_revision();
         self.selected = self.vault.selected_root();
         self.collapsed.clear();
+        // #84: force the git status cache to re-probe the new vault folder.
+        self.git_status_at = None;
+        self.git_status_dir = None;
 
         // For project vaults: keep root open, collapse all child subfolders by default
         if vault::is_project_vault(&self.vault.dir) {
@@ -3767,15 +3783,16 @@ impl NativeApp {
         }
     }
 
-    /// Wave 6 (B9): optional `git add -A && git commit` of the vault; soft
-    /// failure when git is missing or the folder is not a repository.
+    /// Wave 6 (B9) + #84: `git add -A && git commit` of the vault. Uses the
+    /// sync engine's identity fallback so a fresh vault without `user.name` /
+    /// `user.email` still commits instead of failing.
     fn commit_vault_action(&mut self) {
         if !self.save_selected() {
             return;
         }
-        match crate::git_info::commit_vault(&self.vault.dir, "CapsuleCraft: vault snapshot") {
+        match crate::git_sync::commit_only(&self.vault.dir, None) {
             Ok(result) if result.committed => {
-                let hash = result.hash.unwrap_or_default();
+                let hash = result.commit_hash.unwrap_or_default();
                 let msg = format!("{} · {}", t(self.locale, Key::CommitDone), hash);
                 self.toast(msg);
             }
@@ -3785,6 +3802,71 @@ impl NativeApp {
                 self.toast(msg);
             }
         }
+        self.refresh_git_status(true);
+    }
+
+    /// Refresh the cached offline git status (TTL 5 s, or immediately when
+    /// `force` is set / the vault folder changed).
+    fn refresh_git_status(&mut self, force: bool) {
+        const TTL: Duration = Duration::from_secs(5);
+        let changed_dir = self.git_status_dir.as_deref() != Some(self.vault.dir.as_path());
+        let stale = force
+            || changed_dir
+            || self
+                .git_status_at
+                .map_or(true, |at| at.elapsed() >= TTL);
+        if !stale {
+            return;
+        }
+        self.git_status = crate::git_sync::sync_status(&self.vault.dir);
+        self.git_status_at = Some(Instant::now());
+        self.git_status_dir = Some(self.vault.dir.clone());
+    }
+
+    /// Open the git sync / remote setup modal.
+    fn open_git_sync_modal(&mut self) {
+        self.refresh_git_status(true);
+        self.git_modal = modals::GitSyncModalState::default();
+        self.git_modal.remote_input = self.git_status.remote_url.clone();
+        self.show_git_modal = true;
+    }
+
+    /// #84: one-click sync — save the open page, then commit → fetch → merge
+    /// → push. Conflicts abort the merge and keep local commits; a missing
+    /// remote opens the modal instead of failing silently.
+    fn git_sync_action(&mut self) {
+        if !self.save_selected() {
+            return;
+        }
+        match crate::git_sync::sync_vault(&self.vault.dir, None, None) {
+            Ok(outcome) => {
+                let msg = if outcome.message.is_empty() {
+                    t(self.locale, Key::GitSyncDone).to_string()
+                } else {
+                    format!("{} · {}", t(self.locale, Key::GitSyncDone), outcome.message)
+                };
+                self.toast(msg);
+            }
+            Err(crate::git_sync::SyncError::NeedsRemote) => {
+                self.open_git_sync_modal();
+                let msg = t(self.locale, Key::GitSyncNeedsRemote).to_string();
+                self.git_modal.error = Some(msg.clone());
+                self.toast(msg);
+            }
+            Err(crate::git_sync::SyncError::Conflict(files)) => {
+                let msg = if files.is_empty() {
+                    t(self.locale, Key::GitSyncConflict).to_string()
+                } else {
+                    format!("{}: {}", t(self.locale, Key::GitSyncConflict), files.join(", "))
+                };
+                self.toast(msg);
+            }
+            Err(crate::git_sync::SyncError::Git(err)) => {
+                let msg = format!("{}: {err}", t(self.locale, Key::GitSyncFailed));
+                self.toast(msg);
+            }
+        }
+        self.refresh_git_status(true);
     }
 
     /// Export the selected page as Markdown — for pasting into a README, a
@@ -4903,6 +4985,8 @@ pub(crate) struct ShellAction {
     pub(crate) faq: bool,
     pub(crate) open_imap: bool,
     pub(crate) sync_imap: bool,
+    /// #84: sidebar git status line clicked → open sync/remote modal.
+    pub(crate) open_git_sync: bool,
     pub(crate) import: bool,
     pub(crate) export_vault: bool,
     pub(crate) export_page: bool,
@@ -4954,6 +5038,7 @@ impl ShellAction {
         self.faq |= other.faq;
         self.open_imap |= other.open_imap;
         self.sync_imap |= other.sync_imap;
+        self.open_git_sync |= other.open_git_sync;
         self.appearance |= other.appearance;
         self.import |= other.import;
         self.export_vault |= other.export_vault;
@@ -5007,6 +5092,8 @@ impl NativeApp {
         }
         self.maybe_refresh_links(Instant::now());
         self.ensure_memos();
+        // #84: keep the sidebar git indicator fresh (cached, 5 s TTL).
+        self.refresh_git_status(false);
 
         // Apply persistent zoom factor
         ctx.set_zoom_factor(self.ui_state.zoom_factor);
@@ -5070,6 +5157,7 @@ impl NativeApp {
             || self.show_onboarding
             || self.show_mcp_modal
             || self.show_imap_modal
+            || self.show_git_modal
             || self.show_cothink_modal
             || self.show_faq_modal
             || self.show_verify_modal
@@ -5101,6 +5189,8 @@ impl NativeApp {
                 self.site_export_error = None;
             } else if self.show_integrations {
                 self.show_integrations = false;
+            } else if self.show_git_modal {
+                self.show_git_modal = false;
             }
         }
         if self.zen_mode && !modals_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -5119,6 +5209,10 @@ impl NativeApp {
         }
         if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.trigger_imap_sync();
+        }
+        // #84: Ctrl+Shift+G = git sync (commit + fetch + merge + push).
+        if cmd && shift && ctx.input(|i| i.key_pressed(egui::Key::G)) && !self.palette.open {
+            self.git_sync_action();
         }
         if cmd && ctx.input(|i| i.key_pressed(egui::Key::S)) {
             self.save_selected();
@@ -5555,6 +5649,7 @@ impl NativeApp {
         }
 
         let (vault_words, vault_threads) = self.vault_stats();
+        let git_status_line = self.git_status.indicator();
         let sidebar_action = if !self.zen_mode && !self.ui_state.sidebar_collapsed && !is_compact {
             let sidebar_resp = egui::Panel::left("sidebar")
                 .default_size(self.ui_state.sidebar_width)
@@ -5583,6 +5678,7 @@ impl NativeApp {
                         &self.ui_state,
                         vault_words,
                         vault_threads,
+                        &git_status_line,
                         self.locale,
                     )
                 });
@@ -5626,6 +5722,7 @@ impl NativeApp {
                         &self.ui_state,
                         vault_words,
                         vault_threads,
+                        &git_status_line,
                         self.locale,
                     );
                     shell.absorb(act);
@@ -5889,6 +5986,9 @@ impl NativeApp {
             let force_pick = ui.input(|i| i.modifiers.shift);
             self.sync_folder_action(force_pick);
         }
+        if shell.open_git_sync {
+            self.open_git_sync_modal();
+        }
         if let Some(sort) = shell.set_sort {
             self.ui_state.sort_mode = sort;
             self.ui_state.save();
@@ -6135,6 +6235,26 @@ impl NativeApp {
                 self.trigger_imap_sync();
             }
             modals::ImapModalAction::None => {}
+        }
+
+        match modals::draw_git_sync_modal(
+            self.show_git_modal,
+            &mut self.git_modal,
+            &self.git_status,
+            &self.vault.dir,
+            self.locale,
+            &ctx,
+        ) {
+            modals::GitSyncModalAction::Close => self.show_git_modal = false,
+            modals::GitSyncModalAction::SaveRemote => {
+                self.git_modal.remote_input = self.git_modal.remote_input.trim().to_string();
+                self.refresh_git_status(true);
+            }
+            modals::GitSyncModalAction::SyncNow => {
+                self.show_git_modal = false;
+                self.git_sync_action();
+            }
+            modals::GitSyncModalAction::None => {}
         }
 
         match modals::draw_cothink_modal(
@@ -6561,6 +6681,7 @@ impl NativeApp {
             PaletteCommand::SaveAsTemplate => self.save_selected_as_template_action(),
             PaletteCommand::NewUserTemplate(index) => self.new_page_from_user_template(index),
             PaletteCommand::CommitVault => self.commit_vault_action(),
+            PaletteCommand::SyncVault => self.git_sync_action(),
             PaletteCommand::ConnectMcp => self.show_mcp_modal = true,
             PaletteCommand::Integrations => self.show_integrations = true,
             PaletteCommand::SpeakPage => self.speak_selected_page(),

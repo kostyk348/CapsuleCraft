@@ -120,6 +120,8 @@ pub enum Command {
     SaveAsTemplate,
     NewUserTemplate(usize),
     CommitVault,
+    /// #84: one-click commit + fetch + merge + push to the git remote.
+    SyncVault,
 }
 
 /// Static palette commands plus one dynamic entry per user template from the
@@ -253,6 +255,7 @@ impl Command {
             Command::SaveAsTemplate => "save_as_template",
             Command::NewUserTemplate(_) => "new_user_template",
             Command::CommitVault => "commit_vault",
+            Command::SyncVault => "sync_vault",
         }
     }
 }
@@ -1264,6 +1267,30 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                     &["git", "коммит", "хранилище", "история"],
                 ),
                 shortcut: None,
+            },
+        ),
+        (
+            Command::SyncVault,
+            PaletteCommand {
+                id: "sync_vault".into(),
+                title: t(locale, Key::CommandSyncVault).into(),
+                hint: t(locale, Key::CommandSyncVaultHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &[
+                        "git", "sync", "pull", "push", "fetch", "merge", "github", "remote",
+                        "vault",
+                    ],
+                    &[
+                        "git",
+                        "синхронизация",
+                        "синхронизировать",
+                        "хранилище",
+                        "github",
+                        "удалённый",
+                    ],
+                ),
+                shortcut: Some("Ctrl Shift G".into()),
             },
         ),
         (

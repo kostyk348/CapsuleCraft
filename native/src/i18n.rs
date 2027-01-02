@@ -1104,6 +1104,28 @@ strings! {
     CommitNoChanges => ("Нечего коммитить", "Nothing to commit"),
     CommitFailed => ("Коммит не удался", "Commit failed"),
 
+    // ---- #84 git sync --------------------------------------------------------
+    CommandSyncVault => ("Синхронизировать хранилище (git)", "Sync vault (git)"),
+    CommandSyncVaultHint => ("commit + fetch + merge + push в git-remote; Ctrl Shift G", "Commit + fetch + merge + push to the git remote; Ctrl Shift G"),
+    GitSyncTitle => ("Синхронизация хранилища (git)", "Git vault sync"),
+    GitSyncDesc => ("Укажите URL удалённого репозитория (HTTPS или SSH). Токены не хранятся в приложении — аутентификацию выполняет git credential helper или SSH-ключ.", "Enter the remote repository URL (HTTPS or SSH). Tokens are never stored by the app — git's credential helper or your SSH key handles auth."),
+    GitSyncRemoteLabel => ("Remote origin", "Remote origin"),
+    GitSyncRemoteHint => ("https://github.com/user/vault.git или git@github.com:user/vault.git", "https://github.com/user/vault.git or git@github.com:user/vault.git"),
+    GitSyncSaveRemote => ("Сохранить remote", "Save remote"),
+    GitSyncSyncNow => ("Синхронизировать", "Sync now"),
+    GitSyncClose => ("Закрыть", "Close"),
+    GitSyncStatusLabel => ("Состояние", "Status"),
+    GitSyncOpen => ("Git: синхронизация хранилища", "Git: vault sync"),
+    GitSyncDone => ("Синхронизация завершена", "Sync complete"),
+    GitSyncFailed => ("Синхронизация не удалась", "Sync failed"),
+    GitSyncConflict => ("Конфликт: локальные изменения сохранены, merge отменён", "Conflict: local changes kept, merge aborted"),
+    GitSyncNeedsRemote => ("Сначала укажите URL git-remote", "Configure a git remote URL first"),
+    GitSyncRemoteSaved => ("Remote сохранён", "Remote saved"),
+    GitSyncRemoteInvalid => ("Некорректный URL remote", "Invalid remote URL"),
+    GitSyncLastSync => ("Последняя синхронизация", "Last sync"),
+    GitSyncNever => ("ещё не синхронизировалось", "never"),
+    ShcGitSync => ("Синхронизация с git", "Git sync"),
+
     // ---- #80 paste -> blocks -------------------------------------------------
     CommandPasteAsBlocks => ("Вставить как блоки", "Paste as blocks"),
     CommandPasteAsBlocksHint => ("Превратить буфер обмена (Markdown, CSV/TSV, таблицы) в блоки открытой страницы", "Turn the clipboard (Markdown, CSV/TSV, tables) into blocks on the open page"),

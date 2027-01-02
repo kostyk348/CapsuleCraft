@@ -202,6 +202,7 @@ pub fn draw_sidebar(
     ui_state: &UiState,
     words: usize,
     threads: usize,
+    git_status: &str,
     locale: Locale,
 ) -> ShellAction {
     let mut action = ShellAction::default();
@@ -227,7 +228,7 @@ pub fn draw_sidebar(
     ui.set_min_width(outer.width());
     let inner = outer.shrink2(vec2(14.0, 8.0));
     let header_h = 122.0;
-    let footer_h = 138.0;
+    let footer_h = 154.0;
 
     let header_rect = Rect::from_min_max(inner.min, pos2(inner.right(), inner.top() + header_h));
     let footer_rect = Rect::from_min_max(pos2(inner.left(), inner.bottom() - footer_h), inner.max);
@@ -808,7 +809,22 @@ pub fn draw_sidebar(
         .size(9.5)
         .color(theme::faint()),
     );
-    footer.add_space(8.0);
+    footer.add_space(2.0);
+    // #84: compact git sync state (branch, ahead/behind, dirty, remote).
+    // Click opens the sync/remote modal.
+    let git_resp = footer
+        .label(
+            RichText::new(git_status)
+                .family(theme::mono())
+                .size(9.0)
+                .color(theme::faint()),
+        )
+        .interact(Sense::click())
+        .on_hover_text(t(locale, Key::GitSyncOpen));
+    if git_resp.clicked() {
+        action.open_git_sync = true;
+    }
+    footer.add_space(6.0);
     footer.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         if icon_button(ui, Icon::Download, t(locale, Key::ImportEml), true, false).clicked() {
@@ -1275,6 +1291,7 @@ mod tests {
                                 &crate::ui_state::UiState::default(),
                                 0,
                                 0,
+                                "git: test",
                                 Locale::En,
                             );
                             // Absorb, not overwrite: settle frames after the
@@ -1390,6 +1407,7 @@ mod tests {
                                 &crate::ui_state::UiState::default(),
                                 0,
                                 0,
+                                "git: test",
                                 Locale::En,
                             );
                             let mut acc = action.borrow_mut();
@@ -1496,6 +1514,7 @@ mod tests {
                                 &crate::ui_state::UiState::default(),
                                 0,
                                 0,
+                                "git: test",
                                 Locale::En,
                             );
                         });
@@ -1565,6 +1584,7 @@ mod tests {
                         &crate::ui_state::UiState::default(),
                         0,
                         0,
+                        "git: test",
                         Locale::En,
                     );
                     let mut acc = action.borrow_mut();
@@ -1718,6 +1738,7 @@ mod tests {
                         &crate::ui_state::UiState::default(),
                         0,
                         0,
+                        "git: test",
                         Locale::En,
                     );
                 });
