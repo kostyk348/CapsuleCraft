@@ -5,8 +5,12 @@ use std::path::Path;
 
 use crate::git_sync::{self, SyncStatus};
 use crate::i18n::{t, Key, Locale};
+use crate::icons::Icon;
 use crate::theme;
 use crate::{primary_button, secondary_button};
+
+/// Fixed outer size kept in one place so the panel and its body agree.
+const PANEL_SIZE: egui::Vec2 = vec2(540.0, 380.0);
 
 #[derive(Debug, Clone, Default)]
 pub struct GitSyncModalState {
@@ -24,6 +28,25 @@ pub enum GitSyncModalAction {
     SyncNow,
 }
 
+/// Unix seconds → local `YYYY-MM-DD HH:MM`, `None` when the timestamp is absent
+/// or out of range.
+fn format_last_sync(ts: Option<u64>) -> Option<String> {
+    let secs = i64::try_from(ts?).ok()?;
+    let utc = chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)?;
+    Some(
+        utc.with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string(),
+    )
+}
+
+fn detail_line(ui: &mut egui::Ui, text: String) {
+    ui.add(
+        Label::new(RichText::new(text).size(11.5).color(theme::muted()))
+            .wrap(),
+    );
+}
+
 pub fn draw_git_sync_modal(
     show: bool,
     state: &mut GitSyncModalState,
@@ -36,14 +59,16 @@ pub fn draw_git_sync_modal(
         return GitSyncModalAction::None;
     }
     if !state.initialized {
-        if state.remote_input.is_empty() {
-            state.remote_input = status.remote_url.clone();
-        }
+        state.remote_input = status.remote_url.clone();
         state.initialized = true;
     }
 
     let mut action = GitSyncModalAction::None;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && ctx.memory(|m| m.focused().is_none()) {
+    // Escape closes only when the URL field is not focused, so it can still
+    // cancel text editing without dismissing the dialog.
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        && ctx.memory(|m| m.focused().is_none())
+    {
         action = GitSyncModalAction::Close;
     }
 
@@ -52,13 +77,20 @@ pub fn draw_git_sync_modal(
         .fixed_pos(ctx.content_rect().min)
         .show(ctx, |ui| {
             let (rect, resp) = ui.allocate_exact_size(ctx.content_rect().size(), Sense::click());
-            if resp.clicked() {
-                action = GitSyncModalAction::Close;
-            }
             ui.painter()
                 .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(150));
 
-            let panel = Rect::from_center_size(rect.center(), vec2(520.0, 320.0));
+            let panel = Rect::from_center_size(rect.center(), PANEL_SIZE);
+            // Only a click on the backdrop closes; clicks on panel chrome do not.
+            if resp.clicked() {
+                let outside = ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .map(|p| !panel.contains(p))
+                    .unwrap_or(true);
+                if outside {
+                    action = GitSyncModalAction::Close;
+                }
+            }
             ui.painter().rect(
                 panel,
                 theme::RADIUS,
@@ -73,12 +105,19 @@ pub fn draw_git_sync_modal(
                     .layout(Layout::top_down(Align::Min)),
             );
 
-            body.label(
-                RichText::new(t(locale, Key::GitSyncTitle))
-                    .family(theme::medium())
-                    .size(15.0)
-                    .color(theme::ink()),
-            );
+            body.horizontal(|ui| {
+                ui.label(
+                    RichText::new(t(locale, Key::GitSyncTitle))
+                        .family(theme::medium())
+                        .size(15.0)
+                        .color(theme::ink()),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if secondary_button(ui, Some(Icon::Close), "", 26.0).clicked() {
+                        action = GitSyncModalAction::Close;
+                    }
+                });
+            });
             body.add_space(4.0);
             body.add(
                 Label::new(
@@ -88,7 +127,7 @@ pub fn draw_git_sync_modal(
                 )
                 .wrap(),
             );
-            body.add_space(14.0);
+            body.add_space(12.0);
 
             body.label(
                 RichText::new(t(locale, Key::GitSyncRemoteLabel))
@@ -102,37 +141,95 @@ pub fn draw_git_sync_modal(
             );
             body.add_space(10.0);
 
-            body.label(
-                RichText::new(format!(
+            detail_line(
+                &mut body,
+                format!(
                     "{}: {}",
                     t(locale, Key::GitSyncStatusLabel),
                     status.indicator()
-                ))
-                .size(11.5)
-                .color(theme::muted()),
+                ),
             );
-            if let Some(err) = &state.error {
-                body.label(RichText::new(err).size(11.5).color(theme::bad()));
-            } else if !state.status_text.is_empty() {
-                body.label(
-                    RichText::new(&state.status_text)
-                        .size(11.5)
-                        .color(theme::muted()),
+            if !status.is_repo {
+                detail_line(&mut body, t(locale, Key::GitSyncNoRepo).to_string());
+            } else {
+                let branch = if status.branch.is_empty() {
+                    "HEAD".to_string()
+                } else {
+                    status.branch.clone()
+                };
+                detail_line(
+                    &mut body,
+                    format!("{}: {}", t(locale, Key::GitSyncBranch), branch),
+                );
+                detail_line(
+                    &mut body,
+                    format!(
+                        "{}: {} · {}: {}",
+                        t(locale, Key::GitSyncAhead),
+                        status.ahead,
+                        t(locale, Key::GitSyncBehind),
+                        status.behind
+                    ),
+                );
+                detail_line(
+                    &mut body,
+                    if status.dirty {
+                        t(locale, Key::GitSyncDirty).to_string()
+                    } else {
+                        t(locale, Key::GitSyncClean).to_string()
+                    },
+                );
+                let remote = if status.has_remote && !status.remote_url.is_empty() {
+                    status.remote_url.clone()
+                } else {
+                    t(locale, Key::GitSyncNoRemote).to_string()
+                };
+                detail_line(
+                    &mut body,
+                    format!("{}: {}", t(locale, Key::GitSyncRemoteUrl), remote),
                 );
             }
-            body.add_space(14.0);
+            let last_sync = format_last_sync(status.last_sync)
+                .unwrap_or_else(|| t(locale, Key::GitSyncNever).to_string());
+            detail_line(
+                &mut body,
+                format!("{}: {}", t(locale, Key::GitSyncLastSync), last_sync),
+            );
 
-            body.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                if secondary_button(ui, None, t(locale, Key::GitSyncClose), 28.0).clicked() {
-                    action = GitSyncModalAction::Close;
+            body.add_space(8.0);
+            if let Some(err) = &state.error {
+                body.add(
+                    Label::new(RichText::new(err).size(11.5).color(theme::bad())).wrap(),
+                );
+            } else if let Some(err) = &status.error {
+                body.add(
+                    Label::new(RichText::new(err).size(11.5).color(theme::bad())).wrap(),
+                );
+            } else if !state.status_text.is_empty() {
+                body.add(
+                    Label::new(
+                        RichText::new(&state.status_text)
+                            .size(11.5)
+                            .color(theme::muted()),
+                    )
+                    .wrap(),
+                );
+            }
+
+            body.add_space(14.0);
+            body.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if primary_button(ui, t(locale, Key::GitSyncSyncNow), 28.0).clicked() {
+                    action = GitSyncModalAction::SyncNow;
                 }
-                if secondary_button(ui, None, t(locale, Key::GitSyncSaveRemote), 28.0).clicked() {
+                ui.add_space(8.0);
+                if secondary_button(ui, None, t(locale, Key::GitSyncSaveRemote), 28.0).clicked()
+                {
                     match git_sync::set_remote(vault_dir, state.remote_input.trim()) {
                         Ok(url) => {
-                            state.remote_input = url.clone();
+                            state.remote_input = url;
                             state.error = None;
-                            state.status_text = t(locale, Key::GitSyncRemoteSaved).to_string();
+                            state.status_text =
+                                t(locale, Key::GitSyncRemoteSaved).to_string();
                             action = GitSyncModalAction::SaveRemote;
                         }
                         Err(err) => {
@@ -143,8 +240,9 @@ pub fn draw_git_sync_modal(
                         }
                     }
                 }
-                if primary_button(ui, t(locale, Key::GitSyncSyncNow), 28.0).clicked() {
-                    action = GitSyncModalAction::SyncNow;
+                ui.add_space(8.0);
+                if secondary_button(ui, None, t(locale, Key::GitSyncClose), 28.0).clicked() {
+                    action = GitSyncModalAction::Close;
                 }
             });
         });
