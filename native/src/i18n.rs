@@ -1087,8 +1087,8 @@ strings! {
     CommandSaveAsTemplateHint => ("Сделать открытую страницу шаблоном в папке Templates", "Turn the open page into a reusable template in the Templates folder"),
     CommandNewUserTemplate => ("Новая страница из шаблона", "New page from template"),
     CommandNewUserTemplateHint => ("Пользовательский шаблон хранилища", "User template stored in the vault"),
-    CommandCommitVault => ("Закоммитить хранилище (git)", "Commit vault (git)"),
-    CommandCommitVaultHint => ("git add -A && git commit, если git в PATH и хранилище — репозиторий", "git add -A && git commit when git is on PATH and the vault is a repo"),
+    CommandCommitVault => ("Git: закоммитить хранилище", "Git: Commit vault"),
+    CommandCommitVaultHint => ("Снимок всех изменений: git add -A && git commit (git должен быть в PATH)", "Snapshot all changes: git add -A && git commit (git must be on PATH)"),
     GitHistory => ("История git", "Git history"),
     GitNoHistory => ("Коммитов ещё нет", "No commits yet"),
     BundleMoved => ("Страниц перемещено", "Pages moved"),
@@ -1105,11 +1105,20 @@ strings! {
     CommitFailed => ("Коммит не удался", "Commit failed"),
 
     // ---- #84 git sync --------------------------------------------------------
-    CommandSyncVault => ("Синхронизировать хранилище (git)", "Sync vault (git)"),
-    CommandSyncVaultHint => ("commit + fetch + merge + push в git-remote; Ctrl Shift G", "Commit + fetch + merge + push to the git remote; Ctrl Shift G"),
+    CommandSyncVault => ("Git: синхронизировать хранилище", "Git: Sync vault"),
+    CommandSyncVaultHint => ("Коммит локальных правок, затем fetch, merge и push в remote (Ctrl Shift G)", "Commit local edits, then fetch, merge and push to the remote (Ctrl Shift G)"),
     GitSyncTitle => ("Синхронизация хранилища (git)", "Git vault sync"),
     GitSyncDesc => ("Укажите URL удалённого репозитория (HTTPS или SSH). Токены не хранятся в приложении — аутентификацию выполняет git credential helper или SSH-ключ.", "Enter the remote repository URL (HTTPS or SSH). Tokens are never stored by the app — git's credential helper or your SSH key handles auth."),
+    GitSyncCredNote => ("Токены не хранятся: аутентификацию выполняет git credential helper или SSH-ключ.", "No tokens stored: the git credential helper or your SSH key handles auth."),
     GitSyncRemoteLabel => ("Remote origin", "Remote origin"),
+    GitSyncRemoteUrl => ("URL удалённого репозитория", "Remote URL"),
+    GitSyncBranch => ("Ветка", "Branch"),
+    GitSyncAhead => ("Впереди", "Ahead"),
+    GitSyncBehind => ("Позади", "Behind"),
+    GitSyncDirty => ("Есть незакоммиченные изменения", "Uncommitted changes"),
+    GitSyncClean => ("Рабочее дерево чистое", "Working tree clean"),
+    GitSyncNoRepo => ("Хранилище ещё не git-репозиторий — сохранение remote или синхронизация создадут его", "Vault is not a git repository yet — saving a remote or syncing will initialise it"),
+    GitSyncNoRemote => ("не настроен", "not configured"),
     GitSyncRemoteHint => ("https://github.com/user/vault.git или git@github.com:user/vault.git", "https://github.com/user/vault.git or git@github.com:user/vault.git"),
     GitSyncSaveRemote => ("Сохранить remote", "Save remote"),
     GitSyncSyncNow => ("Синхронизировать", "Sync now"),
@@ -1323,5 +1332,81 @@ mod tests {
             plural(Locale::En, 7, Key::WordOne, Key::WordFew, Key::WordMany),
             "7 words"
         );
+    }
+
+    fn has_cyrillic(text: &str) -> bool {
+        text.chars().any(|c| ('\u{0400}'..='\u{04FF}').contains(&c))
+    }
+
+    #[test]
+    fn git_sync_strings_are_consistent() {
+        // #84: palette titles follow the "Git: ..." pattern in both locales.
+        assert_eq!(t(Locale::En, Key::CommandCommitVault), "Git: Commit vault");
+        assert_eq!(
+            t(Locale::Ru, Key::CommandCommitVault),
+            "Git: закоммитить хранилище"
+        );
+        assert_eq!(t(Locale::En, Key::CommandSyncVault), "Git: Sync vault");
+        assert_eq!(
+            t(Locale::Ru, Key::CommandSyncVault),
+            "Git: синхронизировать хранилище"
+        );
+        assert_eq!(t(Locale::Ru, Key::ShcGitSync), "Синхронизация с git");
+        assert_eq!(t(Locale::En, Key::ShcGitSync), "Git sync");
+
+        // Hints stay actionable: commit mentions add -A && commit, sync mentions
+        // the full pipeline and the Ctrl Shift G shortcut.
+        assert!(t(Locale::En, Key::CommandCommitVaultHint).contains("git add -A && git commit"));
+        assert!(t(Locale::Ru, Key::CommandCommitVaultHint).contains("git add -A && git commit"));
+        let en_sync_hint = t(Locale::En, Key::CommandSyncVaultHint).to_lowercase();
+        for part in ["commit", "fetch", "merge", "push", "ctrl shift g"] {
+            assert!(
+                en_sync_hint.contains(part),
+                "EN sync hint is missing {part:?}: {}",
+                t(Locale::En, Key::CommandSyncVaultHint)
+            );
+        }
+        let ru_sync_hint = t(Locale::Ru, Key::CommandSyncVaultHint).to_lowercase();
+        for part in ["коммит", "fetch", "merge", "push", "ctrl shift g"] {
+            assert!(
+                ru_sync_hint.contains(part),
+                "RU sync hint is missing {part:?}: {}",
+                t(Locale::Ru, Key::CommandSyncVaultHint)
+            );
+        }
+
+        // Modal description must explain that tokens are never stored.
+        assert!(t(Locale::En, Key::GitSyncDesc).contains("Tokens are never stored"));
+        assert!(t(Locale::Ru, Key::GitSyncDesc).contains("Токены не хранятся"));
+    }
+
+    #[test]
+    fn git_sync_new_keys_are_localized() {
+        let new_keys = [
+            Key::GitSyncCredNote,
+            Key::GitSyncRemoteUrl,
+            Key::GitSyncBranch,
+            Key::GitSyncAhead,
+            Key::GitSyncBehind,
+            Key::GitSyncDirty,
+            Key::GitSyncClean,
+            Key::GitSyncNoRepo,
+            Key::GitSyncNoRemote,
+            Key::GitSyncLastSync,
+            Key::GitSyncNever,
+        ];
+        for key in new_keys {
+            let ru = t(Locale::Ru, key);
+            let en = t(Locale::En, key);
+            assert!(!ru.is_empty(), "empty RU string for {:?}", key);
+            assert!(!en.is_empty(), "empty EN string for {:?}", key);
+            assert!(has_cyrillic(ru), "RU string for {:?} has no Cyrillic: {ru:?}", key);
+            assert!(
+                !has_cyrillic(en),
+                "EN string for {:?} contains Cyrillic: {en:?}",
+                key
+            );
+            assert_ne!(ru, en, "RU and EN identical for {:?}: {ru:?}", key);
+        }
     }
 }
