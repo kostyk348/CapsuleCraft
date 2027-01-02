@@ -85,14 +85,60 @@ fn looks_like_markdown(text: &str) -> bool {
     text.lines().any(|line| {
         let trimmed = line.trim();
         trimmed.starts_with("```")
-            || trimmed.starts_with("$$")
-            || trimmed.starts_with("\\[")
+            || is_display_math_start(trimmed)
+            || contains_llm_delimiters(trimmed)
             || trimmed.starts_with('>')
             || trimmed.starts_with('|')
             || parse_atx_heading(trimmed).is_some()
             || is_task_line(trimmed)
             || is_plain_list_line(trimmed)
     })
+}
+
+/// True when `line` starts a display-math construct: `$$…$$`, `\[…\]`, or a
+/// LaTeX display environment such as `\begin{equation}`.
+fn is_display_math_start(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("$$")
+        || trimmed.starts_with("\\[")
+        || parse_display_env_open(trimmed).is_some()
+}
+
+/// True when the text carries an LLM-style LaTeX delimiter (`\(`, `\)`, `\[`,
+/// `\]`, `$$`) that should be normalized inside paragraph text.
+fn contains_llm_delimiters(text: &str) -> bool {
+    text.contains("\\(")
+        || text.contains("\\)")
+        || text.contains("\\[")
+        || text.contains("\\]")
+        || text.contains("$$")
+}
+
+/// Supported LaTeX display-math environments recognised as `math` blocks.
+const DISPLAY_ENVS: &[&str] = &[
+    "equation",
+    "equation*",
+    "displaymath",
+    "align",
+    "align*",
+    "gather",
+    "gather*",
+    "multline",
+    "multline*",
+    "eqnarray",
+    "eqnarray*",
+];
+
+/// `\begin{env}rest` where `env` is a supported display-math environment →
+/// `(env, rest)`.
+fn parse_display_env_open(line: &str) -> Option<(&str, &str)> {
+    let rest = line.trim_start().strip_prefix("\\begin{")?;
+    let end = rest.find('}')?;
+    let env = &rest[..end];
+    if !DISPLAY_ENVS.contains(&env) {
+        return None;
+    }
+    Some((env, &rest[end + 1..]))
 }
 
 fn parse_markdown(text: &str) -> Option<Vec<Value>> {
@@ -117,8 +163,9 @@ fn parse_markdown(text: &str) -> Option<Vec<Value>> {
             continue;
         }
 
-        // 2. Display math ($$ … $$ or \[ … \]) standing on its own line(s).
-        if trimmed.starts_with("$$") || trimmed.starts_with("\\[") {
+        // 2. Display math ($$ … $$, \[ … \], \begin{env} … \end{env}) standing
+        //    on its own line(s).
+        if is_display_math_start(trimmed) {
             if let Some((content, next)) = collect_display_math(&lines, i) {
                 blocks.push(math_block(&content));
                 structured = true;
@@ -202,6 +249,11 @@ fn parse_markdown(text: &str) -> Option<Vec<Value>> {
         }
         let paragraph = para_lines.join("\n");
         if !paragraph.is_empty() {
+            if normalize_latex_delimiters(&paragraph) != paragraph {
+                // LLM-style delimiters normalized inside prose make the paste
+                // structured even without another Markdown construct.
+                structured = true;
+            }
             blocks.push(paragraph_block(&paragraph));
         }
     }
@@ -218,8 +270,7 @@ fn parse_markdown(text: &str) -> Option<Vec<Value>> {
 fn starts_block(lines: &[&str], idx: usize) -> bool {
     let trimmed = lines[idx].trim();
     trimmed.starts_with("```")
-        || trimmed.starts_with("$$")
-        || trimmed.starts_with("\\[")
+        || is_display_math_start(trimmed)
         || parse_atx_heading(trimmed).is_some()
         || is_pipe_table_start(lines, idx)
         || is_task_line(trimmed)
@@ -394,15 +445,62 @@ fn collect_fenced_code(lines: &[&str], start: usize) -> (String, String, usize) 
 }
 
 /// Collect a display-math block starting at `start`:
-/// `$$…$$` (single or multi-line) or `\[…\]`. Returns (content, next) or
-/// `None` when the content is empty (so the caller treats it as text).
+/// `$$…$$` (single or multi-line), `\[…\]`, or a LaTeX display
+/// environment (`\begin{equation}…\end{equation}`, `align`, `gather`, …).
+/// Returns (content, next) or `None` when the content is empty (so the
+/// caller treats it as text) or when a single-line delimiter is followed by
+/// trailing prose (the paragraph path normalizes that instead).
 fn collect_display_math(lines: &[&str], start: usize) -> Option<(String, usize)> {
     let opening = lines[start].trim();
 
+    if let Some((env, rest)) = parse_display_env_open(opening) {
+        let close = format!("\\end{{{env}}}");
+        // Single-line `\begin{env}content\end{env}`.
+        if let Some(end) = rest.find(&close) {
+            if !rest[end + close.len()..].trim().is_empty() {
+                return None;
+            }
+            let inner = rest[..end].trim();
+            if inner.is_empty() {
+                return None;
+            }
+            return Some((normalize_display_env_content(env, inner), start + 1));
+        }
+        // Multi-line environment body, closed by `\end{env}`.
+        let mut parts: Vec<&str> = Vec::new();
+        let first = rest.trim();
+        if !first.is_empty() {
+            parts.push(first);
+        }
+        let mut i = start + 1;
+        while i < lines.len() {
+            let trimmed = lines[i].trim();
+            if let Some(end) = trimmed.find(&close) {
+                let before = trimmed[..end].trim();
+                if !before.is_empty() {
+                    parts.push(before);
+                }
+                i += 1;
+                break;
+            }
+            parts.push(trimmed);
+            i += 1;
+        }
+        let inner = parts.join("\n");
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return None;
+        }
+        return Some((normalize_display_env_content(env, inner), i));
+    }
+
     if let Some(rest) = opening.strip_prefix("$$") {
-        // Single-line `$$content$$`.
-        if let Some(inner) = rest.strip_suffix("$$") {
-            let content = inner.trim().to_string();
+        // Single-line `$$content$$` (only when nothing follows the closer).
+        if let Some(end) = rest.find("$$") {
+            if !rest[end + 2..].trim().is_empty() {
+                return None;
+            }
+            let content = rest[..end].trim().to_string();
             if content.is_empty() {
                 return None;
             }
@@ -439,8 +537,11 @@ fn collect_display_math(lines: &[&str], start: usize) -> Option<(String, usize)>
     }
 
     if let Some(rest) = opening.strip_prefix("\\[") {
-        // Single-line `\[content\]`.
+        // Single-line `\[content\]` (only when nothing follows the closer).
         if let Some(end) = rest.find("\\]") {
+            if !rest[end + 2..].trim().is_empty() {
+                return None;
+            }
             let content = rest[..end].trim().to_string();
             if content.is_empty() {
                 return None;
@@ -474,6 +575,130 @@ fn collect_display_math(lines: &[&str], start: usize) -> Option<(String, usize)>
     }
 
     None
+}
+
+/// Turn the inner body of a LaTeX display environment into the `math` block
+/// content. `equation` / `equation*` / `displaymath` hold a plain formula, so
+/// the wrapper is dropped; row-based environments (`align`, `gather`,
+/// `multline`, `eqnarray`) keep a `latex-rust`-supported wrapper (starred
+/// variants lose their star, `eqnarray` maps to `align`).
+fn normalize_display_env_content(env: &str, inner: &str) -> String {
+    let base = env.trim_end_matches('*');
+    match base {
+        "align" | "gather" | "multline" => {
+            format!("\\begin{{{base}}}{inner}\n\\end{{{base}}}")
+        }
+        "eqnarray" => format!("\\begin{{align}}{inner}\n\\end{{align}}"),
+        _ => inner.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LLM LaTeX delimiter normalization (paragraph text)
+// ---------------------------------------------------------------------------
+
+/// Normalize LLM-style LaTeX delimiters inside paragraph prose:
+/// `\( … \)`, `\[ … \]` and inline `$$ … $$` become `$…$`. Content is
+/// trimmed and inner newlines/spaces collapse to one space. Empty or
+/// unclosed delimiters are left untouched (never a panic). Escaped `\\`
+/// pairs are passed through so `\\[2pt]` is not mistaken for `\[`.
+fn normalize_latex_delimiters(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == '\\' {
+                // Literal line break command / escaped backslash.
+                out.push('\\');
+                out.push('\\');
+                i += 2;
+                continue;
+            }
+            if next == '(' {
+                if let Some((content, after)) = find_delim(&chars, i + 2, ['\\', ')']) {
+                    let inner = collapse_math_whitespace(&content);
+                    if !inner.is_empty() {
+                        out.push('$');
+                        out.push_str(&inner);
+                        out.push('$');
+                        i = after;
+                        continue;
+                    }
+                }
+            } else if next == '[' {
+                if let Some((content, after)) = find_delim(&chars, i + 2, ['\\', ']']) {
+                    let inner = collapse_math_whitespace(&content);
+                    if !inner.is_empty() {
+                        out.push('$');
+                        out.push_str(&inner);
+                        out.push('$');
+                        i = after;
+                        continue;
+                    }
+                }
+            }
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
+            if let Some((content, after)) = find_delim(&chars, i + 2, ['$', '$']) {
+                let inner = collapse_math_whitespace(&content);
+                if !inner.is_empty() {
+                    out.push('$');
+                    out.push_str(&inner);
+                    out.push('$');
+                    i = after;
+                    continue;
+                }
+            }
+            out.push_str("$$");
+            i += 2;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+/// Find the two-char closing delimiter `close` starting at `from`, skipping
+/// escaped `\\` pairs when the closer starts with a backslash. Returns the
+/// raw inner content and the index just past the closer.
+fn find_delim(chars: &[char], from: usize, close: [char; 2]) -> Option<(String, usize)> {
+    let mut j = from;
+    while j + 1 < chars.len() {
+        if close[0] == '\\' && chars[j] == '\\' && chars[j + 1] == '\\' {
+            j += 2;
+            continue;
+        }
+        if chars[j] == close[0] && chars[j + 1] == close[1] {
+            return Some((chars[from..j].iter().collect(), j + 2));
+        }
+        j += 1;
+    }
+    None
+}
+
+/// Trim and collapse every whitespace run (including newlines) to one space.
+fn collapse_math_whitespace(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -791,6 +1016,7 @@ fn heading_block(level: u8, text: &str) -> Value {
 }
 
 fn paragraph_block(text: &str) -> Value {
+    let text = normalize_latex_delimiters(text);
     json!({
         "id": new_block_id("paragraph"),
         "type": "paragraph",
@@ -1206,5 +1432,154 @@ mod tests {
         let csv = crate::blocks::grid::to_csv(&rows);
         assert_eq!(csv, "Item,Qty\nBolt,12\nNut,4");
         assert_eq!(crate::blocks::grid::parse_csv(&csv), rows);
+    }
+
+    // -----------------------------------------------------------------------
+    // LLM LaTeX delimiter normalization (#82)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inline_paren_math_becomes_dollar_paragraph() {
+        let blocks = parse_pasted_blocks("Inline \\(x\\) with backslashes.")
+            .expect("normalized delimiters make the paste structured");
+        assert_eq!(types(&blocks), vec!["paragraph"]);
+        assert_eq!(
+            blocks[0]["data"]["text"],
+            json!("Inline $x$ with backslashes.")
+        );
+        let text = blocks[0]["data"]["text"].as_str().unwrap();
+        assert!(!text.contains("\\("));
+        assert!(!text.contains("\\)"));
+    }
+
+    #[test]
+    fn inline_paren_math_multiline_collapses_and_keeps_dollars() {
+        let blocks =
+            parse_pasted_blocks("Value \\(a +\n  b\\) and $c$ stay inline.").expect("blocks");
+        assert_eq!(types(&blocks), vec!["paragraph"]);
+        assert_eq!(
+            blocks[0]["data"]["text"],
+            json!("Value $a + b$ and $c$ stay inline.")
+        );
+    }
+
+    #[test]
+    fn empty_or_unclosed_paren_delimiters_do_not_panic() {
+        // Empty `\(\)` is left as-is and yields no structure.
+        let empty = parse_pasted_blocks("\\(\\)");
+        assert!(empty.is_none());
+        // Unclosed `\(x` must not panic.
+        let unclosed = parse_pasted_blocks("text \\(x");
+        assert!(unclosed.is_none() || types(&unclosed.unwrap()) == vec!["paragraph"]);
+        // Unterminated nested delimiter does not panic either.
+        let _ = parse_pasted_blocks("a \\(b \\[c d");
+    }
+
+    #[test]
+    fn inline_double_dollar_in_sentence_becomes_single_dollar() {
+        let blocks = parse_pasted_blocks("получаем $$x=1$$ и всё").expect("blocks");
+        assert_eq!(types(&blocks), vec!["paragraph"]);
+        assert_eq!(blocks[0]["data"]["text"], json!("получаем $x=1$ и всё"));
+    }
+
+    #[test]
+    fn inline_bracket_math_in_sentence_becomes_dollar() {
+        let blocks = parse_pasted_blocks("before \\[x^2\\] after").expect("blocks");
+        assert_eq!(types(&blocks), vec!["paragraph"]);
+        assert_eq!(blocks[0]["data"]["text"], json!("before $x^2$ after"));
+
+        // Starts like display math but has trailing prose → normalized inline.
+        let blocks = parse_pasted_blocks("\\[x\\] tail").expect("blocks");
+        assert_eq!(types(&blocks), vec!["paragraph"]);
+        assert_eq!(blocks[0]["data"]["text"], json!("$x$ tail"));
+    }
+
+    #[test]
+    fn display_equation_environment_single_and_multiline() {
+        let blocks = parse_pasted_blocks(
+            "\\begin{equation}a^2 + b^2 = c^2\\end{equation}\n\n\\begin{equation}\n  E = mc^2\n\\end{equation}",
+        )
+        .unwrap();
+        assert_eq!(types(&blocks), vec!["math", "math"]);
+        assert_eq!(blocks[0]["data"]["content"], json!("a^2 + b^2 = c^2"));
+        assert_eq!(blocks[1]["data"]["content"], json!("E = mc^2"));
+        for block in &blocks {
+            assert_eq!(block["data"]["display"], json!(true));
+            let content = block["data"]["content"].as_str().unwrap();
+            assert!(!content.contains("\\begin"));
+            assert!(!content.contains("\\end"));
+            assert!(latex_rust::parse(content).is_ok(), "parse failed: {content}");
+        }
+    }
+
+    #[test]
+    fn display_env_variants_star_align_gather_parse() {
+        let blocks = parse_pasted_blocks(
+            "\\begin{equation*}x^2\\end{equation*}\n\n\\begin{displaymath}\ny = 2\n\\end{displaymath}\n\n\\begin{align}\na &= b \\\\\n c &= d\n\\end{align}\n\n\\begin{align*}\nu &= v \\\\ w &= z\n\\end{align*}\n\n\\begin{gather}\np = q \\\\ r = s\n\\end{gather}",
+        )
+        .unwrap();
+        assert_eq!(types(&blocks), vec!["math"; 5]);
+        assert_eq!(blocks[0]["data"]["content"], json!("x^2"));
+        assert_eq!(blocks[1]["data"]["content"], json!("y = 2"));
+        for block in &blocks {
+            assert_eq!(block["data"]["display"], json!(true));
+            let content = block["data"]["content"].as_str().unwrap();
+            assert!(
+                latex_rust::parse(content).is_ok(),
+                "latex-rust rejected content: {content}"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_display_environment_is_not_a_math_block() {
+        assert!(parse_pasted_blocks("\\begin{equation}\\end{equation}").is_none());
+    }
+
+    #[test]
+    fn fenced_code_with_latex_delimiters_is_not_normalized() {
+        let blocks =
+            parse_pasted_blocks("```latex\n\\(x+y\\) and \\[z\\] and $$w$$\n```").unwrap();
+        assert_eq!(types(&blocks), vec!["code_repl"]);
+        assert_eq!(
+            blocks[0]["data"]["code"],
+            json!("\\(x+y\\) and \\[z\\] and $$w$$")
+        );
+    }
+
+    #[test]
+    fn mixed_llm_output_preserves_block_order() {
+        let text = "Рассмотри \\(\\hat{x}_{un}\\) здесь.\n\n\\[\n\\int_0^1 x\\,dx\n\\]\n\n\\begin{equation}\nE = mc^2\n\\end{equation}\n\n$$\na^2 + b^2 = c^2\n$$\n\nИ ещё $$y=2$$ в тексте.";
+        let blocks = parse_pasted_blocks(text).unwrap();
+        assert_eq!(
+            types(&blocks),
+            vec!["paragraph", "math", "math", "math", "paragraph"]
+        );
+        assert_eq!(
+            blocks[0]["data"]["text"],
+            json!("Рассмотри $\\hat{x}_{un}$ здесь.")
+        );
+        assert_eq!(blocks[1]["data"]["content"], json!("\\int_0^1 x\\,dx"));
+        assert_eq!(blocks[2]["data"]["content"], json!("E = mc^2"));
+        assert_eq!(blocks[3]["data"]["content"], json!("a^2 + b^2 = c^2"));
+        assert_eq!(blocks[4]["data"]["text"], json!("И ещё $y=2$ в тексте."));
+    }
+
+    #[test]
+    fn escaped_linebreak_bracket_is_not_mistaken_for_delimiter() {
+        let blocks = parse_pasted_blocks("Row one \\\\[2pt] stays\n\nNext \\(x\\).").unwrap();
+        assert_eq!(types(&blocks), vec!["paragraph", "paragraph"]);
+        assert_eq!(
+            blocks[0]["data"]["text"],
+            json!("Row one \\\\[2pt] stays")
+        );
+        assert_eq!(blocks[1]["data"]["text"], json!("Next $x$."));
+    }
+
+    #[test]
+    fn plain_prose_without_delimiters_still_returns_none() {
+        assert!(parse_pasted_blocks("plain text").is_none());
+        assert!(parse_pasted_blocks("Inline $x$ stays plain.").is_none());
+        assert!(parse_pasted_blocks("Inline math $x^2 + y^2$ stays plain.").is_none());
     }
 }

@@ -28,6 +28,10 @@ use super::math;
 /// stay literal text (the block-level parser uses the same 4096-char cap).
 pub const MAX_INLINE_MATH_CHARS: usize = 4096;
 
+/// Horizontal breathing room on each side of an inline formula, in logical
+/// points, so scripts/accents never touch the neighbouring text glyphs.
+const MATH_SIDE_PAD: f32 = 2.5;
+
 /// What an [`InlineSegment`] holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InlineSegmentKind {
@@ -200,7 +204,26 @@ pub fn scan(text: &str) -> Vec<InlineSegment> {
             }
         }
 
-        // 5. Inline math: $...$
+        // 5. Inline math: $...$ or (LLM-style) \(...\)
+        if bytes[i] == b'\\' && text[i..].starts_with("\\(") {
+            if let Some(end) = match_paren_math(text, i) {
+                push_text(&mut out, text_start, i);
+                out.push(InlineSegment {
+                    kind: InlineSegmentKind::InlineMath,
+                    start: i,
+                    end,
+                    inner_start: i + 2,
+                    inner_end: end - 2,
+                    url_start: end,
+                    url_end: end,
+                });
+                i = end;
+                text_start = end;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'$' {
             if let Some(end) = match_inline_math(text, i) {
                 push_text(&mut out, text_start, i);
@@ -227,6 +250,55 @@ pub fn scan(text: &str) -> Vec<InlineSegment> {
 
     push_text(&mut out, text_start, len);
     out
+}
+
+/// If a valid `\(…\)` inline-math construct starts at byte `start`, return the
+/// byte index just past its closing `\)`.
+///
+/// Same rules as `$…$`: single line, no whitespace right after `\(` or right
+/// before `\)`, non-empty, at most [`MAX_INLINE_MATH_CHARS`] inner chars.
+fn match_paren_math(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    debug_assert!(text[start..].starts_with("\\("));
+
+    let content_start = start + 2;
+    if content_start >= len {
+        return None;
+    }
+    let first = text[content_start..].chars().next()?;
+    if first.is_whitespace() {
+        return None;
+    }
+
+    let mut j = content_start;
+    let mut chars = 0usize;
+    while j < len {
+        let b = bytes[j];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' && j + 1 < len && bytes[j + 1] == b')' {
+            if j == content_start {
+                return None;
+            }
+            let last = text[content_start..j].chars().next_back()?;
+            if last.is_whitespace() {
+                return None;
+            }
+            if chars == 0 || chars > MAX_INLINE_MATH_CHARS {
+                return None;
+            }
+            return Some(j + 2);
+        }
+        let c = text[j..].chars().next()?;
+        chars += 1;
+        if chars > MAX_INLINE_MATH_CHARS {
+            return None;
+        }
+        j += c.len_utf8();
+    }
+    None
 }
 
 /// If a valid `$…$` inline-math construct starts at byte `start`, return the
@@ -341,8 +413,8 @@ struct PlacedText {
 
 struct PlacedMath {
     shapes: math::RenderedShapes,
-    /// Logical (points) slot rectangle in preview-local coordinates.
-    slot: Rect,
+    /// Logical (points) rect of the raster image in preview-local coordinates.
+    rect: Rect,
 }
 
 struct LinkHit {
@@ -361,6 +433,12 @@ struct Flow {
     y: f32,
     line_h: f32,
     base_line_h: f32,
+    /// Distance from the line top to the text baseline (from a probe glyph).
+    base_ascent: f32,
+    /// Text descent below the baseline for a plain prose line.
+    base_descent: f32,
+    /// Baseline y of the current line in preview-local coordinates.
+    baseline: f32,
     avail: f32,
     size: f32,
     wrap: bool,
@@ -368,7 +446,8 @@ struct Flow {
 }
 
 impl Flow {
-    fn new(avail: f32, size: f32, base_line_h: f32, wrap: bool) -> Self {
+    fn new(avail: f32, size: f32, base_line_h: f32, base_ascent: f32, wrap: bool) -> Self {
+        let base_ascent = base_ascent.clamp(1.0, base_line_h);
         Self {
             texts: Vec::new(),
             maths: Vec::new(),
@@ -377,6 +456,9 @@ impl Flow {
             y: 0.0,
             line_h: base_line_h,
             base_line_h,
+            base_ascent,
+            base_descent: (base_line_h - base_ascent).max(0.0),
+            baseline: base_ascent,
             avail,
             size,
             wrap,
@@ -388,6 +470,7 @@ impl Flow {
         self.y += self.line_h;
         self.x = 0.0;
         self.line_h = self.base_line_h;
+        self.baseline = self.y + self.base_ascent;
     }
 
     /// Place a text piece formatted through `links::layout_job`. Link chunks
@@ -522,26 +605,43 @@ impl Flow {
         self.max_w = self.max_w.max(self.x);
     }
 
-    fn place_math(&mut self, rendered: math::RenderedShapes, inv: f32) {
-        let (_, rect) = rendered.as_ref();
-        let w = rect.width() * inv;
-        let h = rect.height() * inv;
+    /// Place an inline-math raster in the flow, aligned on the text baseline.
+    /// Small side margins keep adjacent glyphs from touching the ink; the
+    /// raster itself already carries a 1px AA margin around the formula.
+    fn place_math(&mut self, rendered: math::RenderedShapes) {
+        let raster = rendered.as_ref();
+        let size = raster.size_pt();
+        let w = size.x + MATH_SIDE_PAD * 2.0;
+        let h = size.y;
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
             return;
         }
         if self.wrap && self.x > 0.0 && self.x + w > self.avail + 0.5 {
             self.break_line();
         }
-        if h + 2.0 > self.line_h {
-            self.line_h = h + 2.0;
+        let ascent = raster.baseline_pt();
+        let descent = (h - ascent).max(0.0);
+        // First item on the line and taller above the baseline than prose:
+        // push the whole line down so accents/numerators are not clipped.
+        if self.x == 0.0 {
+            let need = (ascent + 0.5 - self.base_ascent).max(0.0);
+            if need > 0.0 {
+                self.y += need;
+                self.baseline += need;
+                let text_bottom = self.baseline + self.base_descent;
+                self.line_h = (text_bottom - self.y).max(self.line_h - need);
+            }
         }
-        // The typesetter returns shapes + bounding rect without a baseline.
-        // We centre the formula vertically in the line box — an approximate
-        // inline baseline that keeps tall fractions/sums readable.
-        let top = self.y + (self.line_h - h) / 2.0;
-        let slot = Rect::from_min_size(pos2(self.x, top), vec2(w, h));
-        self.maths.push(PlacedMath { shapes: rendered, slot });
+        let top = self.baseline - ascent;
+        let rect = Rect::from_min_size(pos2(self.x + MATH_SIDE_PAD, top), size);
+        self.maths.push(PlacedMath {
+            shapes: rendered,
+            rect,
+        });
         self.x += w;
+        let bottom = self.baseline + descent + 1.0;
+        let line_bottom = (self.y + self.line_h).max(bottom);
+        self.line_h = line_bottom - self.y;
         self.max_w = self.max_w.max(self.x);
     }
 }
@@ -583,13 +683,23 @@ pub fn draw_preview(ui: &mut Ui, text: &str, size: f32, wrap_body: bool) -> Prev
         f32::INFINITY
     };
     let ppp = ui.ctx().pixels_per_point().clamp(0.5, 4.0);
-    let inv = 1.0 / ppp;
     let font_id = FontId::new(size, egui::FontFamily::Proportional);
     let base_line_h = ui.fonts_mut(|fonts| fonts.row_height(&font_id)).max(size);
     let painter = ui.painter().clone();
     let segments = scan(text);
 
-    let mut flow = Flow::new(avail, size, base_line_h, wrap_body);
+    // Text baseline offset from the top of a line, measured from a probe
+    // glyph (`Glyph::pos.y` is the baseline relative to its row). Inline math
+    // is aligned to this baseline so `x^2` and `\frac` sit on the text line.
+    let probe = painter.layout_no_wrap("x".to_string(), font_id.clone(), theme::ink());
+    let base_ascent = probe
+        .rows
+        .first()
+        .and_then(|row| row.glyphs.first().map(|g| row.pos.y + g.pos.y))
+        .filter(|a| a.is_finite() && *a > 0.0)
+        .unwrap_or(base_line_h * 0.75);
+
+    let mut flow = Flow::new(avail, size, base_line_h, base_ascent, wrap_body);
 
     for seg in &segments {
         match seg.kind {
@@ -623,7 +733,7 @@ pub fn draw_preview(ui: &mut Ui, text: &str, size: f32, wrap_body: bool) -> Prev
                     Some(rendered) => {
                         let before_x = flow.x;
                         let before_y = flow.y;
-                        flow.place_math(rendered, inv);
+                        flow.place_math(rendered);
                         if flow.x == before_x && flow.y == before_y {
                             // Degenerate geometry: keep the literal source.
                             flow.place_text(&painter, &text[seg.start..seg.end], None);
@@ -675,19 +785,9 @@ pub fn draw_preview(ui: &mut Ui, text: &str, size: f32, wrap_body: bool) -> Prev
     }
 
     for item in &flow.maths {
-        let slot = item.slot.translate(offset);
-        let (shapes, shapes_rect) = item.shapes.as_ref();
-        let scaled_center = pos2(shapes_rect.center().x * inv, shapes_rect.center().y * inv);
-        let delta = slot.center() - scaled_center;
+        let rect = item.rect.translate(offset);
         let clipped = ui.painter().with_clip_rect(ui.clip_rect());
-        for shape in shapes {
-            let mut shape = shape.clone();
-            if (inv - 1.0).abs() > f32::EPSILON {
-                shape.scale(inv);
-            }
-            shape.translate(delta);
-            clipped.add(shape);
-        }
+        math::paint_raster(ui.ctx(), &clipped, item.shapes.as_ref(), rect);
     }
 
     if let Some(hi) = hovered {
@@ -929,6 +1029,68 @@ mod tests {
             egui::CentralPanel::default().show(ui, |ui| {
                 assert_eq!(draw_preview(ui, "$x $", 15.5, true), PreviewAction::None);
                 assert_eq!(draw_preview(ui, "$5", 15.5, true), PreviewAction::None);
+            });
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+    }
+
+    #[test]
+    fn paren_delimited_inline_math_is_scanned() {
+        let text = "area \\(x^2 + 1\\) ok";
+        let segs = scan(text);
+        assert_eq!(
+            kinds(text),
+            vec![
+                InlineSegmentKind::Text,
+                InlineSegmentKind::InlineMath,
+                InlineSegmentKind::Text
+            ]
+        );
+        let math = &segs[1];
+        assert_eq!(&text[math.start..math.end], "\\(x^2 + 1\\)");
+        assert_eq!(math.inner(text), "x^2 + 1");
+        assert!(has_rich_content(text));
+        let joined: String = segs.iter().map(|s| &text[s.start..s.end]).collect();
+        assert_eq!(joined, text, "segments must stay contiguous and lossless");
+    }
+
+    #[test]
+    fn paren_delimited_math_respects_rules() {
+        // Whitespace right after the opener / before the closer is rejected.
+        for text in ["\\( x\\)", "\\(x \\)", "\\( x \\)"] {
+            assert!(!has_rich_content(text), "{text:?} must stay literal");
+        }
+        // Empty, unterminated and multi-line constructs stay literal.
+        for text in ["\\(\\)", "\\(x", "\\(x\ny\\)", "\\(x\r\ny\\)"] {
+            assert!(!has_rich_content(text), "{text:?} must stay literal");
+        }
+        // Commands inside are content, not a closer.
+        let text = "\\(\\frac{a}{b}\\)";
+        let segs = scan(text);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].kind, InlineSegmentKind::InlineMath);
+        assert_eq!(segs[0].inner(text), "\\frac{a}{b}");
+
+        // Length cap applies to the inner source.
+        let ok = format!("\\({}\\)", "a".repeat(MAX_INLINE_MATH_CHARS));
+        assert_eq!(kinds(&ok), vec![InlineSegmentKind::InlineMath]);
+        let over = format!("\\({}\\)", "a".repeat(MAX_INLINE_MATH_CHARS + 1));
+        assert!(!has_rich_content(&over));
+
+        // Backtick code spans still win over \(...\)
+        assert!(!has_rich_content("use `\\(x\\)` here"));
+    }
+
+    #[test]
+    fn preview_with_paren_math_paints_without_panic() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(preview_raw(Vec::new()), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                assert_eq!(
+                    draw_preview(ui, "inline \\(\\frac{a}{b}\\) text", 15.5, true),
+                    PreviewAction::None
+                );
             });
         });
         out.textures_delta.clear();
