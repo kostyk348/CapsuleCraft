@@ -11,10 +11,13 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use egui::{
-    pos2, vec2, Align, Color32, FontId, Frame, Label, Layout, Margin, Pos2, Rect, RichText, Sense,
-    TextEdit, Ui,
+    pos2, vec2, Align, Color32, ColorImage, FontId, Frame, Label, Layout, Margin, Painter, Pos2,
+    Rect, RichText, Sense, TextEdit, Ui,
 };
-use latex_rust::{latex_to_shapes, Color, Dim, EguiOptions, MathFont};
+use latex_rust::{
+    layout_with_em_size_pt, parse, shapes as latex_shapes, Color, Dim, EguiOptions, MathFont,
+    MathStyle,
+};
 use serde_json::{json, Value};
 
 use crate::i18n::{t, Key, Locale};
@@ -35,8 +38,9 @@ const MAX_SOURCE_BYTES: usize = MAX_SOURCE_CHARS * 4;
 /// layout so a pasted megabyte `.tex` file cannot stall the UI.
 const MAX_FALLBACK_CHARS: usize = 300;
 
-/// Em size passed to the typesetter, in points.
-const FONT_SIZE_PT: i64 = 17;
+/// Em size passed to the typesetter for display blocks, in points. 19pt reads
+/// well on 1x panels while keeping sub/superscripts (70% script scale) legible.
+const FONT_SIZE_PT: i64 = 19;
 
 /// Bounded shape cache: when it reaches this many entries, one existing entry
 /// is evicted per insert (never a wholesale clear, which would thrash a page
@@ -44,11 +48,60 @@ const FONT_SIZE_PT: i64 = 17;
 const CACHE_CAPACITY: usize = 256;
 
 /// Vertical breathing room around the typeset formula, in logical points.
-const PAD: f32 = 6.0;
+const PAD: f32 = 11.0;
 
-/// Cached shapes are generated at origin `(0, 0)` in device pixels (the
-/// typesetter multiplies by `pixels_per_point`) and re-positioned per draw.
-pub(crate) type RenderedShapes = Arc<(Vec<egui::Shape>, Rect)>;
+/// Supersampling factor per axis: 4x4 = 16 coverage samples per device pixel.
+/// epaint does not antialias meshes, so the rasterizer resolves glyph outlines
+/// itself and hands egui a texture whose edges carry fractional alpha.
+const SS: usize = 4;
+const SS_F: f32 = SS as f32;
+const SS_TOTAL: usize = SS * SS;
+
+/// Hard limits on the rasterized texture so a pathological formula cannot
+/// exhaust memory: at most this many device pixels per side and in total.
+const MAX_RASTER_SIDE: usize = 8192;
+const MAX_RASTER_PIXELS: usize = 16_000_000;
+
+/// Bound on per-Context texture handles (one per distinct raster key).
+const TEXTURE_CACHE_CAPACITY: usize = 160;
+
+/// A typeset formula rasterized with supersampling, in device pixels.
+///
+/// `image` is premultiplied RGBA (`ColorImage` is premultiplied), generated at
+/// `ppp` device pixels per logical point. Draw it through [`paint_raster`],
+/// which uploads/caches the egui texture in the `Context`.
+pub(crate) struct MathRaster {
+    /// Cache key (content, em, ppp, ink, display). Also names the texture.
+    pub(crate) key: u64,
+    /// Premultiplied RGBA coverage image, `size_px` device pixels.
+    pub(crate) image: Arc<ColorImage>,
+    /// Raster dimensions in device pixels.
+    pub(crate) size_px: [usize; 2],
+    /// Device pixels per logical point the raster was generated for.
+    pub(crate) ppp: f32,
+    /// Layout bounding rect relative to the image origin, in device pixels.
+    pub(crate) layout_px: Rect,
+    /// Distance from the image top to the formula baseline, in device pixels.
+    pub(crate) baseline_px: f32,
+}
+
+impl MathRaster {
+    /// Raster size in logical points.
+    pub(crate) fn size_pt(&self) -> egui::Vec2 {
+        vec2(
+            self.size_px[0] as f32 / self.ppp,
+            self.size_px[1] as f32 / self.ppp,
+        )
+    }
+
+    /// Baseline offset from the image top, in logical points.
+    pub(crate) fn baseline_pt(&self) -> f32 {
+        self.baseline_px / self.ppp
+    }
+}
+
+/// Cached raster, keyed by everything that affects the pixels.
+pub(crate) type RenderedShapes = Arc<MathRaster>;
 
 /// Concrete outcome of rendering one LaTeX source string.
 enum Rendered {
@@ -150,8 +203,8 @@ fn insert_shape(
     rendered
 }
 
-/// Typeset `content`, or return the cached shapes if the same inputs were
-/// already rendered. `ppp` must already be clamped to the sane range.
+/// Typeset + rasterize `content`, or return the cached raster if the same
+/// inputs were already rendered. `ppp` must already be clamped.
 fn shapes_for(
     content: &str,
     font_size_pt: i64,
@@ -164,18 +217,20 @@ fn shapes_for(
         content,
         key,
         Dim::from_i64(font_size_pt),
+        font_size_pt as f32,
         ppp,
         ink,
         display,
     )
 }
 
-/// Shared cache lookup + typesetting for both the block (integer points) and
-/// inline (fractional em) entry points.
+/// Shared cache lookup + typeset + supersampled rasterization for both the
+/// block (integer points) and inline (fractional em) entry points.
 fn shapes_cached(
     content: &str,
     key: u64,
     em: Dim,
+    em_pt: f32,
     ppp: f32,
     ink: Color32,
     display: bool,
@@ -187,18 +242,9 @@ fn shapes_cached(
         }
     }
 
-    let font = cached_font()?;
-    let mut options = EguiOptions::new();
-    options.font_size_pt = em;
-    let [r, g, b, _a] = ink.to_array();
-    options.color = Color::rgb(r, g, b);
-    options.display = display;
-
-    // The lock is not held across typesetting: a slow formula must not block
-    // other threads reading the cache.
-    let (shapes, rect) = latex_to_shapes(content, font, &options, Pos2::ZERO, ppp)
-        .map_err(|err| err.to_string())?;
-    let rendered: RenderedShapes = Arc::new((shapes, rect));
+    // The lock is not held across typesetting/rasterizing: a slow formula must
+    // not block other threads reading the cache.
+    let rendered = build_raster(key, content, &em, em_pt, ppp, ink, display)?;
     if let Ok(mut map) = cache.lock() {
         // Another thread may have rendered the same key while this one was
         // busy: `insert_shape` keeps the entry already in the map so every
@@ -208,16 +254,449 @@ fn shapes_cached(
     Ok(rendered)
 }
 
-/// Inline-math helper (issue #80 phase 2): cached typeset shapes for an
-/// arbitrary em size in points (e.g. 12.0 / 15.5 / 17.0), in inline
-/// (`display = false`) style at origin `(0, 0)` in device pixels.
+/// Lay the formula out with `latex-rust`, emit its egui primitives (glyph
+/// meshes, rules/rects, fraction bars as line segments), then rasterize them
+/// at `ppp` device pixels per point with 4x4 supersampling so every edge gets
+/// fractional alpha. Returns the premultiplied RGBA image plus the geometry
+/// needed to align it (layout rect and baseline in device pixels).
+fn build_raster(
+    key: u64,
+    content: &str,
+    em: &Dim,
+    em_pt: f32,
+    ppp: f32,
+    ink: Color32,
+    display: bool,
+) -> Result<RenderedShapes, String> {
+    let font = cached_font()?;
+    let ast = parse(content).map_err(|err| err.to_string())?;
+    let style = if display {
+        MathStyle::Display
+    } else {
+        MathStyle::Text
+    };
+    let tree = layout_with_em_size_pt(&ast, font, style, em).map_err(|err| err.to_string())?;
+    let mut options = EguiOptions::new();
+    options.font_size_pt = em.clone();
+    let [r, g, b, _a] = ink.to_array();
+    options.color = Color::rgb(r, g, b);
+    options.display = display;
+    let (shapes, layout_rect) = latex_shapes(&tree, font, &options, Pos2::ZERO, ppp)
+        .map_err(|err| err.to_string())?;
+
+    let em_px = em_pt * ppp;
+    let baseline_px = f32::from_bits(tree.height.to_ieee32_bits()) * em_px;
+
+    // Union of the layout box and everything the primitives actually paint
+    // (glyph outlines can overhang the layout box), plus a 1px AA margin.
+    let mut bounds = layout_rect;
+    shapes_bounds(&shapes, &mut bounds);
+    let x0 = bounds.min.x.floor() - 1.0;
+    let y0 = bounds.min.y.floor() - 1.0;
+    let x1 = bounds.max.x.ceil() + 1.0;
+    let y1 = bounds.max.y.ceil() + 1.0;
+    let wf = (x1 - x0).max(1.0);
+    let hf = (y1 - y0).max(1.0);
+    let w = wf.round() as usize;
+    let h = hf.round() as usize;
+    if w > MAX_RASTER_SIDE
+        || h > MAX_RASTER_SIDE
+        || (w as u64) * (h as u64) > MAX_RASTER_PIXELS as u64
+    {
+        return Err(format!(
+            "formula too large to rasterize ({w}x{h} px exceeds {MAX_RASTER_SIDE}px side / {MAX_RASTER_PIXELS} pixel limit)"
+        ));
+    }
+
+    let mut masks = Masks::new(w, h);
+    rasterize_shapes(&shapes, x0, y0, w, h, &mut masks);
+    let pixels = masks.composite();
+    let image = ColorImage::new([w, h], pixels);
+    let origin_shift = vec2(x0, y0);
+    Ok(Arc::new(MathRaster {
+        key,
+        image: Arc::new(image),
+        size_px: [w, h],
+        ppp,
+        layout_px: layout_rect.translate(-origin_shift),
+        baseline_px: baseline_px - y0,
+    }))
+}
+
+/// Grow `out` to cover every primitive in `shapes` (recursing into groups).
+fn shapes_bounds(shapes: &[egui::Shape], out: &mut Rect) {
+    for shape in shapes {
+        match shape {
+            egui::Shape::Vec(list) => shapes_bounds(list, out),
+            egui::Shape::Mesh(mesh) => {
+                for vertex in &mesh.vertices {
+                    *out = out.union(Rect::from_min_max(vertex.pos, vertex.pos));
+                }
+            }
+            egui::Shape::Rect(rs) => {
+                *out = out.union(rs.rect.expand(rs.stroke.width * 0.5));
+            }
+            egui::Shape::LineSegment { points, stroke } => {
+                let r = Rect::from_two_pos(points[0], points[1]).expand(stroke.width * 0.5);
+                *out = out.union(r);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Per-color coverage masks: one `u16` per device pixel, one bit per (4x4)
+/// subsample. OR-ing coverage bits across shapes removes seams on shared
+/// edges; each distinct paint color gets its own layer (usually just one).
+struct Masks {
+    w: usize,
+    h: usize,
+    layers: Vec<(Color32, Vec<u16>)>,
+}
+
+impl Masks {
+    fn new(w: usize, h: usize) -> Self {
+        Self {
+            w,
+            h,
+            layers: Vec::new(),
+        }
+    }
+
+    fn layer(&mut self, color: Color32) -> &mut [u16] {
+        if let Some(idx) = self.layers.iter().position(|(c, _)| *c == color) {
+            return &mut self.layers[idx].1;
+        }
+        self.layers.push((color, vec![0u16; self.w * self.h]));
+        let last = self.layers.len() - 1;
+        &mut self.layers[last].1
+    }
+
+    /// Resolve coverage masks into premultiplied RGBA pixels.
+    fn composite(&self) -> Vec<Color32> {
+        let n = self.w * self.h;
+        let mut pixels = vec![Color32::TRANSPARENT; n];
+        if let Some((color, bits)) = self.layers.first() {
+            let cr = color.r() as u32;
+            let cg = color.g() as u32;
+            let cb = color.b() as u32;
+            let ca = color.a() as f32 / 255.0;
+            for (i, &mask) in bits.iter().enumerate() {
+                if mask == 0 {
+                    continue;
+                }
+                let cov = mask.count_ones() as f32 / SS_TOTAL as f32;
+                let alpha = (cov * ca * 255.0).round().clamp(0.0, 255.0) as u8;
+                let a = alpha as u32;
+                pixels[i] = Color32::from_rgba_premultiplied(
+                    ((cr * a + 127) / 255) as u8,
+                    ((cg * a + 127) / 255) as u8,
+                    ((cb * a + 127) / 255) as u8,
+                    alpha,
+                );
+            }
+        }
+        if self.layers.len() > 1 {
+            // Multi-color formula (\color / \colorbox): plain source-over.
+            for i in 0..n {
+                let mut dst = [0.0f32; 4];
+                for (color, bits) in &self.layers {
+                    let mask = bits[i];
+                    if mask == 0 {
+                        continue;
+                    }
+                    let cov = mask.count_ones() as f32 / SS_TOTAL as f32;
+                    let sa = cov * (color.a() as f32 / 255.0);
+                    let inv = 1.0 - sa;
+                    dst[0] = color.r() as f32 / 255.0 * sa + dst[0] * inv;
+                    dst[1] = color.g() as f32 / 255.0 * sa + dst[1] * inv;
+                    dst[2] = color.b() as f32 / 255.0 * sa + dst[2] * inv;
+                    dst[3] = sa + dst[3] * inv;
+                }
+                pixels[i] = Color32::from_rgba_premultiplied(
+                    (dst[0] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (dst[1] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (dst[2] * 255.0).round().clamp(0.0, 255.0) as u8,
+                    (dst[3] * 255.0).round().clamp(0.0, 255.0) as u8,
+                );
+            }
+        }
+        pixels
+    }
+}
+
+fn rasterize_shapes(shapes: &[egui::Shape], x0: f32, y0: f32, w: usize, h: usize, out: &mut Masks) {
+    for shape in shapes {
+        match shape {
+            egui::Shape::Vec(list) => rasterize_shapes(list, x0, y0, w, h, out),
+            egui::Shape::Mesh(mesh) => {
+                let verts = &mesh.vertices;
+                for tri in mesh.indices.chunks_exact(3) {
+                    let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                    if i0 >= verts.len() || i1 >= verts.len() || i2 >= verts.len() {
+                        continue;
+                    }
+                    let color = verts[i0].color;
+                    if color.a() == 0 {
+                        continue;
+                    }
+                    let mask = out.layer(color);
+                    fill_triangle(
+                        mask,
+                        w,
+                        h,
+                        x0,
+                        y0,
+                        verts[i0].pos,
+                        verts[i1].pos,
+                        verts[i2].pos,
+                    );
+                }
+            }
+            egui::Shape::Rect(rs) => {
+                if rs.fill.a() > 0 {
+                    let mask = out.layer(rs.fill);
+                    fill_rect(mask, w, h, x0, y0, rs.rect);
+                }
+                if rs.stroke.width > 0.0 && rs.stroke.color.a() > 0 {
+                    let half = rs.stroke.width * 0.5;
+                    let outer = rs.rect.expand(half);
+                    let inner = rs.rect.shrink(half);
+                    let mask = out.layer(rs.stroke.color);
+                    fill_ring(mask, w, h, x0, y0, outer, inner);
+                }
+            }
+            egui::Shape::LineSegment { points, stroke } => {
+                if stroke.width <= 0.0 || stroke.color.a() == 0 {
+                    continue;
+                }
+                let mask = out.layer(stroke.color);
+                fill_capsule(
+                    mask,
+                    w,
+                    h,
+                    x0,
+                    y0,
+                    points[0],
+                    points[1],
+                    stroke.width * 0.5,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Clamp a device-space box to a range of subsample indices.
+fn sub_bounds(
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    min: Pos2,
+    max: Pos2,
+) -> Option<(usize, usize, usize, usize)> {
+    let sw = (w * SS) as f32;
+    let sh = (h * SS) as f32;
+    let sx0 = ((min.x - x0) * SS_F).floor().clamp(0.0, sw) as usize;
+    let sx1 = ((max.x - x0) * SS_F).ceil().clamp(0.0, sw) as usize;
+    let sy0 = ((min.y - y0) * SS_F).floor().clamp(0.0, sh) as usize;
+    let sy1 = ((max.y - y0) * SS_F).ceil().clamp(0.0, sh) as usize;
+    if sx0 >= sx1 || sy0 >= sy1 {
+        return None;
+    }
+    Some((sx0, sx1, sy0, sy1))
+}
+
+#[inline]
+fn set_bit(mask: &mut [u16], w: usize, sx: usize, sy: usize) {
+    mask[(sy / SS) * w + (sx / SS)] |= 1u16 << ((sy % SS) * SS + (sx % SS));
+}
+
+fn fill_rect(mask: &mut [u16], w: usize, h: usize, x0: f32, y0: f32, r: Rect) {
+    if r.max.x <= r.min.x || r.max.y <= r.min.y {
+        return;
+    }
+    let Some((sx0, sx1, sy0, sy1)) = sub_bounds(w, h, x0, y0, r.min, r.max) else {
+        return;
+    };
+    for sy in sy0..sy1 {
+        let py = y0 + (sy as f32 + 0.5) / SS_F;
+        if py < r.min.y || py > r.max.y {
+            continue;
+        }
+        for sx in sx0..sx1 {
+            let px = x0 + (sx as f32 + 0.5) / SS_F;
+            if px >= r.min.x && px <= r.max.x {
+                set_bit(mask, w, sx, sy);
+            }
+        }
+    }
+}
+
+/// Stroke ring: inside `outer` but outside `inner`.
+fn fill_ring(mask: &mut [u16], w: usize, h: usize, x0: f32, y0: f32, outer: Rect, inner: Rect) {
+    if outer.max.x <= outer.min.x || outer.max.y <= outer.min.y {
+        return;
+    }
+    let Some((sx0, sx1, sy0, sy1)) = sub_bounds(w, h, x0, y0, outer.min, outer.max) else {
+        return;
+    };
+    let inner_valid = inner.max.x > inner.min.x && inner.max.y > inner.min.y;
+    for sy in sy0..sy1 {
+        let py = y0 + (sy as f32 + 0.5) / SS_F;
+        if py < outer.min.y || py > outer.max.y {
+            continue;
+        }
+        for sx in sx0..sx1 {
+            let px = x0 + (sx as f32 + 0.5) / SS_F;
+            if px < outer.min.x || px > outer.max.x {
+                continue;
+            }
+            let in_inner = inner_valid
+                && px >= inner.min.x
+                && px <= inner.max.x
+                && py >= inner.min.y
+                && py <= inner.max.y;
+            if !in_inner {
+                set_bit(mask, w, sx, sy);
+            }
+        }
+    }
+}
+
+fn fill_triangle(
+    mask: &mut [u16],
+    w: usize,
+    h: usize,
+    x0: f32,
+    y0: f32,
+    a: Pos2,
+    b: Pos2,
+    c: Pos2,
+) {
+    // Skip degenerate triangles: the inclusive edge test would fill their box.
+    let area = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    if area.abs() < 1e-6 {
+        return;
+    }
+    let min = pos2(a.x.min(b.x).min(c.x), a.y.min(b.y).min(c.y));
+    let max = pos2(a.x.max(b.x).max(c.x), a.y.max(b.y).max(c.y));
+    let Some((sx0, sx1, sy0, sy1)) = sub_bounds(w, h, x0, y0, min, max) else {
+        return;
+    };
+    for sy in sy0..sy1 {
+        let py = y0 + (sy as f32 + 0.5) / SS_F;
+        for sx in sx0..sx1 {
+            let px = x0 + (sx as f32 + 0.5) / SS_F;
+            let d1 = (px - b.x) * (a.y - b.y) - (a.x - b.x) * (py - b.y);
+            let d2 = (px - c.x) * (b.y - c.y) - (b.x - c.x) * (py - c.y);
+            let d3 = (px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y);
+            let has_neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+            let has_pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+            if !(has_neg && has_pos) {
+                set_bit(mask, w, sx, sy);
+            }
+        }
+    }
+}
+
+/// Round-capped line (capsule) of radius `r` around `a`–`b`.
+fn fill_capsule(mask: &mut [u16], w: usize, h: usize, x0: f32, y0: f32, a: Pos2, b: Pos2, r: f32) {
+    if r <= 0.0 {
+        return;
+    }
+    let min = pos2(a.x.min(b.x) - r, a.y.min(b.y) - r);
+    let max = pos2(a.x.max(b.x) + r, a.y.max(b.y) + r);
+    let Some((sx0, sx1, sy0, sy1)) = sub_bounds(w, h, x0, y0, min, max) else {
+        return;
+    };
+    let d = b - a;
+    let len2 = d.x * d.x + d.y * d.y;
+    let r2 = r * r;
+    for sy in sy0..sy1 {
+        let py = y0 + (sy as f32 + 0.5) / SS_F;
+        for sx in sx0..sx1 {
+            let px = x0 + (sx as f32 + 0.5) / SS_F;
+            let t = if len2 > 0.0 {
+                (((px - a.x) * d.x + (py - a.y) * d.y) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let qx = a.x + d.x * t;
+            let qy = a.y + d.y * t;
+            let rx = px - qx;
+            let ry = py - qy;
+            if rx * rx + ry * ry <= r2 {
+                set_bit(mask, w, sx, sy);
+            }
+        }
+    }
+}
+
+fn texture_cache_id() -> egui::Id {
+    egui::Id::new("capsulecraft-math-raster-textures-v1")
+}
+
+/// Upload the raster to the egui texture manager (once per Context+key) and
+/// return its texture id. Texture handles live in `Context` temp data, never in
+/// the global raster cache so headless tests with fresh contexts stay valid.
+fn raster_texture(ctx: &egui::Context, raster: &MathRaster) -> Option<egui::TextureId> {
+    let max_side = ctx.input(|i| i.max_texture_side).max(1);
+    if raster.size_px[0] > max_side || raster.size_px[1] > max_side {
+        return None;
+    }
+    let cache_id = texture_cache_id();
+    if let Some(id) = ctx
+        .data(|d| d.get_temp::<HashMap<u64, egui::TextureHandle>>(cache_id))
+        .and_then(|map| map.get(&raster.key).map(|h| h.id()))
+    {
+        return Some(id);
+    }
+    let handle = ctx.load_texture(
+        format!("math-raster-{:016x}", raster.key),
+        (*raster.image).clone(),
+        egui::TextureOptions::LINEAR,
+    );
+    let id = handle.id();
+    ctx.data_mut(|d| {
+        let map = d.get_temp_mut_or_default::<HashMap<u64, egui::TextureHandle>>(cache_id);
+        if map.len() >= TEXTURE_CACHE_CAPACITY {
+            if let Some(oldest) = map.keys().next().copied() {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(raster.key, handle);
+    });
+    Some(id)
+}
+
+/// Paint `raster` into `rect` (logical points) via the texture cache.
+pub(crate) fn paint_raster(
+    ctx: &egui::Context,
+    painter: &Painter,
+    raster: &MathRaster,
+    rect: Rect,
+) {
+    if let Some(tex) = raster_texture(ctx, raster) {
+        painter.image(
+            tex,
+            rect,
+            Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+}
+
+/// Inline-math helper (issue #80 phase 2): cached supersampled raster for an
+/// arbitrary em size in points (e.g. 12.0 / 15.5 / 19.0), in inline
+/// (`display = false`) style, generated at `ppp` device pixels per point.
 ///
 /// Returns `None` for empty source, sources over [`MAX_SOURCE_CHARS`], a
-/// non-positive/NaN em size, a missing math font or any parser/layout error —
-/// callers fall back to the literal `$…$` text, never a panic. The caller
-/// scales the result by `1 / ppp` and positions it; latex-rust emits shapes
-/// plus a bounding rect without a baseline, so inline vertical alignment is
-/// approximate (see `blocks::inline`).
+/// non-positive/NaN em size, a missing math font, any parser/layout error or a
+/// formula too large to rasterize — callers fall back to the literal `$…$`
+/// text, never a panic. The raster carries its baseline (`MathRaster::baseline_pt`)
+/// so callers align it on the surrounding text baseline.
 pub(crate) fn inline_shapes(
     content: &str,
     font_size_pt: f32,
@@ -238,7 +717,7 @@ pub(crate) fn inline_shapes(
     let hundredths = (clamped * 100.0).round() as i64;
     let em = Dim::ratio(hundredths, 100);
     let key = cache_key_em(source, clamped, ppp, ink, false);
-    shapes_cached(source, key, em, ppp, ink, false).ok()
+    shapes_cached(source, key, em, clamped, ppp, ink, false).ok()
 }
 
 /// Render a source string: empty → placeholder, oversized/parse error → error
@@ -304,25 +783,28 @@ fn draw_preview(
             with_cursor(response, interactive)
         }
         Rendered::Shapes(rendered) => {
-            let (shapes, rect) = rendered.as_ref();
-            // Typesetter output is in device pixels; egui paints in logical
-            // points. Scale by 1/ppp, then translate the bounding box's center
-            // onto the allocated slot's center.
-            let inv = 1.0 / ppp;
-            let size = rect.size() * inv;
+            let raster = rendered.as_ref();
+            let size = raster.size_pt();
+            // Layout-box center in logical points (the raster itself carries a
+            // little padding around the ink).
+            let layout_center = pos2(
+                raster.layout_px.center().x / ppp,
+                raster.layout_px.center().y / ppp,
+            );
+            // A formula wider than the available column is scaled down to fit
+            // instead of being clipped by the block's clip rect.
+            let fit = if size.x > available && size.x > 0.0 {
+                (available / size.x).clamp(0.01, 1.0)
+            } else {
+                1.0
+            };
+            let shown = size * fit;
             let (slot, response) =
-                ui.allocate_exact_size(vec2(available, size.y + PAD * 2.0), sense);
-            let scaled_center = pos2(rect.center().x * inv, rect.center().y * inv);
-            let offset = slot.center() - scaled_center;
+                ui.allocate_exact_size(vec2(available, shown.y + PAD * 2.0), sense);
+            let image_min = slot.center() - layout_center.to_vec2() * fit;
+            let image_rect = Rect::from_min_size(image_min, shown);
             let painter = ui.painter().with_clip_rect(slot.intersect(ui.clip_rect()));
-            for shape in shapes {
-                let mut shape = shape.clone();
-                if (inv - 1.0).abs() > f32::EPSILON {
-                    shape.scale(inv);
-                }
-                shape.translate(offset);
-                painter.add(shape);
-            }
+            paint_raster(ui.ctx(), &painter, raster, image_rect);
             with_cursor(response, interactive)
         }
         Rendered::Error(err) => {
@@ -513,8 +995,11 @@ mod tests {
     fn renders_and_caches_valid_formula_shapes() {
         let first = shapes_for("\\frac{a}{b}", FONT_SIZE_PT, 1.0, ink(), true)
             .expect("valid formula must typeset");
-        assert!(!first.0.is_empty(), "typesetter emitted no shapes");
-        assert!(first.1.width() > 0.0 && first.1.height() > 0.0);
+        assert!(
+            !first.image.pixels.is_empty(),
+            "typesetter rasterized no pixels"
+        );
+        assert!(first.size_pt().x > 0.0 && first.size_pt().y > 0.0);
         let second = shapes_for("\\frac{a}{b}", FONT_SIZE_PT, 1.0, ink(), true)
             .expect("cached formula must typeset");
         assert!(
@@ -742,7 +1227,14 @@ mod tests {
     #[test]
     fn shape_cache_evicts_one_entry_instead_of_clearing() {
         let fake = || -> RenderedShapes {
-            Arc::new((Vec::new(), Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0))))
+            Arc::new(MathRaster {
+                key: 0,
+                image: Arc::new(ColorImage::new([1, 1], vec![Color32::TRANSPARENT])),
+                size_px: [1, 1],
+                ppp: 1.0,
+                layout_px: Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0)),
+                baseline_px: 1.0,
+            })
         };
         let mut map: HashMap<u64, RenderedShapes> = HashMap::new();
         for key in 0..CACHE_CAPACITY as u64 {
@@ -776,17 +1268,20 @@ mod tests {
         for size in [12.0_f32, 15.5, 17.0] {
             let rendered = inline_shapes("x^2", size, 1.0, ink())
                 .unwrap_or_else(|| panic!("x^2 must typeset at {size} pt"));
-            assert!(!rendered.0.is_empty(), "no shapes at {size} pt");
             assert!(
-                rendered.1.width() > 0.0 && rendered.1.height() > 0.0,
-                "empty bounding rect at {size} pt"
+                !rendered.image.pixels.is_empty(),
+                "no raster pixels at {size} pt"
+            );
+            assert!(
+                rendered.size_pt().x > 0.0 && rendered.size_pt().y > 0.0,
+                "empty raster at {size} pt"
             );
             let again = inline_shapes("x^2", size, 1.0, ink()).expect("cached hit");
             assert!(
                 Arc::ptr_eq(&rendered, &again),
                 "identical inline inputs must hit the cache at {size} pt"
             );
-            widths.push(rendered.1.width());
+            widths.push(rendered.size_pt().x);
         }
         // A larger em produces a wider formula.
         assert!(
@@ -850,5 +1345,177 @@ mod tests {
             cache_key_em("x", 1000.0, 1.0, ink(), false),
             cache_key_em("x", 96.0, 1.0, ink(), false)
         );
+    }
+
+    fn shape_has_textured_mesh(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Mesh(mesh) => mesh.texture_id != egui::TextureId::default(),
+            egui::Shape::Vec(list) => list.iter().any(shape_has_textured_mesh),
+            _ => false,
+        }
+    }
+
+    fn has_textured_mesh(shapes: &[egui::epaint::ClippedShape]) -> bool {
+        shapes
+            .iter()
+            .any(|clipped| shape_has_textured_mesh(&clipped.shape))
+    }
+
+    /// Supersampling: glyph edges land on fractional alpha, not only 0/255.
+    #[test]
+    fn raster_has_antialiased_edges_with_intermediate_alpha() {
+        let raster = shapes_for("\\sqrt{x^2+y^2}", FONT_SIZE_PT, 1.0, ink(), true)
+            .expect("valid formula must rasterize");
+        let mut transparent = 0usize;
+        let mut opaque = 0usize;
+        let mut partial = 0usize;
+        for pixel in &raster.image.pixels {
+            match pixel.a() {
+                0 => transparent += 1,
+                255 => opaque += 1,
+                _ => partial += 1,
+            }
+        }
+        assert!(opaque > 0, "formula must paint solid ink pixels");
+        assert!(transparent > 0, "raster must keep a transparent margin");
+        assert!(
+            partial > 20,
+            "expected fractional-alpha edge pixels (real AA), got {partial} \
+             (opaque={opaque}, transparent={transparent})"
+        );
+    }
+
+    /// ppp 1.0/1.25/1.5/2.0 produce distinct cache entries whose device raster
+    /// scales with ppp while the logical size stays constant.
+    #[test]
+    fn raster_ppp_variants_are_distinct_and_keep_logical_size() {
+        let source = "\\frac{a}{b}";
+        let mut logical = Vec::new();
+        let mut keys = Vec::new();
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let raster = shapes_for(source, FONT_SIZE_PT, ppp, ink(), true).expect("typeset");
+            assert_eq!(raster.ppp, ppp);
+            assert_eq!(
+                raster.key,
+                cache_key(source, FONT_SIZE_PT, ppp, ink(), true)
+            );
+            assert_eq!(
+                raster.size_px[0] * raster.size_px[1],
+                raster.image.pixels.len(),
+                "image pixels must match size_px at ppp {ppp}"
+            );
+            let again = shapes_for(source, FONT_SIZE_PT, ppp, ink(), true).unwrap();
+            assert!(Arc::ptr_eq(&raster, &again), "cache hit at ppp {ppp}");
+            keys.push(raster.key);
+            logical.push(raster.size_pt());
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), 4, "each ppp must be its own cache entry");
+
+        // Device raster grows with ppp, logical size is invariant (±1px round).
+        let lo = shapes_for(source, FONT_SIZE_PT, 1.0, ink(), true).unwrap();
+        let hi = shapes_for(source, FONT_SIZE_PT, 2.0, ink(), true).unwrap();
+        assert!(
+            hi.size_px[0] as f32 > lo.size_px[0] as f32 * 1.8,
+            "2x raster must be ~twice as wide in device px: {:?} vs {:?}",
+            lo.size_px,
+            hi.size_px
+        );
+        for size in &logical {
+            assert!(
+                (size.x - logical[0].x).abs() < 2.0 && (size.y - logical[0].y).abs() < 2.0,
+                "logical size must not depend on ppp: {logical:?}"
+            );
+        }
+    }
+
+    /// Raster stays compact around the formula and keeps layout/baseline sane.
+    #[test]
+    fn raster_bounds_stay_compact_around_the_formula() {
+        let raster = shapes_for("x", FONT_SIZE_PT, 1.0, ink(), true).expect("typeset");
+        let size = raster.size_pt();
+        let em = FONT_SIZE_PT as f32;
+        assert!(size.x < em * 3.0, "raster too wide: {size:?}");
+        assert!(size.y < em * 2.5, "raster too tall: {size:?}");
+        let image = Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(raster.size_px[0] as f32, raster.size_px[1] as f32),
+        );
+        assert!(
+            image.contains_rect(raster.layout_px),
+            "layout {:?} must sit inside the raster {:?}",
+            raster.layout_px,
+            image
+        );
+        assert!(
+            raster.baseline_px > 0.0 && raster.baseline_px < raster.size_px[1] as f32,
+            "baseline {} must lie inside the raster",
+            raster.baseline_px
+        );
+    }
+
+    /// A formula too wide to fit a texture falls back to the error view
+    /// instead of allocating an unbounded raster.
+    #[test]
+    fn excessive_raster_size_falls_back_to_error() {
+        let wide = "x+".repeat(1200);
+        assert!(wide.chars().count() < MAX_SOURCE_CHARS);
+        match render_source(&wide, ink(), true, 2.0) {
+            Rendered::Error(err) => {
+                assert!(err.contains("too large"), "unexpected error: {err}")
+            }
+            Rendered::Shapes(_) => panic!("expected the oversized raster to be rejected"),
+            Rendered::Empty => panic!("unexpected empty"),
+        }
+    }
+
+    /// Headless block draw uploads the raster texture once and then reuses it.
+    #[test]
+    fn headless_block_draw_uploads_texture_once() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
+        let mut block = json!({
+            "id": "math-tex",
+            "type": "math",
+            "data": { "content": "\\int_0^1 x^2 \\, dx", "display": true }
+        });
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = draw_math_block(ui, &mut block, Locale::En);
+                });
+            },
+        );
+        assert!(
+            !out.textures_delta.set.is_empty(),
+            "first draw must upload the raster texture"
+        );
+        assert!(
+            has_textured_mesh(&out.shapes),
+            "formula must be painted through the raster texture"
+        );
+        out.textures_delta.clear();
+
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let _ = draw_math_block(ui, &mut block, Locale::En);
+                });
+            },
+        );
+        assert!(
+            out2.textures_delta.set.is_empty(),
+            "second frame must reuse the cached texture"
+        );
+        assert!(has_textured_mesh(&out2.shapes));
     }
 }
