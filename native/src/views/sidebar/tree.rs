@@ -25,6 +25,7 @@ pub enum PageContextAction {
     TogglePin,
     CopyLink,
     Export,
+    Encrypt,
     Delete,
 }
 
@@ -449,6 +450,19 @@ pub fn draw_page_nodes(
                 .clicked()
                 {
                     menu_action = Some(PageContextAction::Export);
+                }
+                if menu_row(
+                    ui,
+                    Some(Icon::Lock),
+                    t(locale, Key::CmdLockPage),
+                    None,
+                    false,
+                    true,
+                    false,
+                )
+                .clicked()
+                {
+                    menu_action = Some(PageContextAction::Encrypt);
                 }
                 menu_separator(ui);
                 if menu_row(

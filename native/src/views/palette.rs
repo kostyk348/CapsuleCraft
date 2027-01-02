@@ -111,6 +111,7 @@ pub enum Command {
     VoiceNoteToday,
     LockPage,
     UnlockPage,
+    EncryptAllPages,
     SavePlanningView,
     // ---- wave 6: C8 vault move/copy/bundle, B9 git commit, B5 user templates ----
     MovePageToVault,
@@ -245,6 +246,7 @@ impl Command {
             Command::VoiceNoteToday => "voice_note_today",
             Command::LockPage => "lock_page",
             Command::UnlockPage => "unlock_page",
+            Command::EncryptAllPages => "encrypt_all_pages",
             Command::SavePlanningView => "save_planning_view",
             Command::MovePageToVault => "move_page_to_vault",
             Command::CopyPageToVault => "copy_page_to_vault",
@@ -675,8 +677,18 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 hint: t(locale, Key::EncryptHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
                 keywords: kw(
-                    &["encrypt", "gpg", "openpgp", "asc", "password", "security"],
-                    &["шифровать", "шифрование", "пароль"],
+                    &[
+                        "encrypt", "gpg", "openpgp", "asc", "password", "security", "note",
+                        "page",
+                    ],
+                    &[
+                        "шифровать",
+                        "зашифровать",
+                        "шифрование",
+                        "пароль",
+                        "заметка",
+                        "страница",
+                    ],
                 ),
                 shortcut: None,
             },
@@ -689,8 +701,17 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
                 hint: t(locale, Key::EncryptHint).into(),
                 group: t(locale, Key::PaletteActions).into(),
                 keywords: kw(
-                    &["decrypt", "gpg", "openpgp", "asc", "password"],
-                    &["расшифровать"],
+                    &[
+                        "decrypt", "encrypt", "gpg", "openpgp", "asc", "password", "note",
+                        "page",
+                    ],
+                    &[
+                        "расшифровать",
+                        "шифровать",
+                        "пароль",
+                        "заметка",
+                        "страница",
+                    ],
                 ),
                 shortcut: None,
             },
@@ -1059,8 +1080,22 @@ pub fn commands(locale: Locale) -> Vec<(Command, PaletteCommand)> {
         (Command::ExportWeekEml, PaletteCommand { id: "export_week".into(), title: t(locale, Key::CmdExportWeek).into(), hint: String::new(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["export","week","email","eml"], &["экспорт","неделя","письмо"]), shortcut: None }),
         (Command::OcrImageFile, PaletteCommand { id: "ocr_image".into(), title: t(locale, Key::CmdOcrImage).into(), hint: t(locale, Key::CmdOcrHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["ocr","image","screenshot","scan","recognize","text"], &["ocr","картинка","скриншот","скан","распознать","текст"]), shortcut: Some("Ctrl+Shift+O".into()) }),
         (Command::VoiceNoteToday, PaletteCommand { id: "voice_note_today".into(), title: t(locale, Key::CmdVoiceNote).into(), hint: t(locale, Key::CmdVoiceHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["voice","record","mic","audio","dictate","whisper"], &["голос","запись","микрофон","аудио","диктовка"]), shortcut: Some("Ctrl+Shift+V".into()) }),
-        (Command::LockPage, PaletteCommand { id: "lock_page".into(), title: t(locale, Key::CmdLockPage).into(), hint: t(locale, Key::CmdLockHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["lock","encrypt","password","pgp","secret","private"], &["запереть","шифрование","пароль","секрет","приватно"]), shortcut: None }),
-        (Command::UnlockPage, PaletteCommand { id: "unlock_page".into(), title: t(locale, Key::CmdUnlockPage).into(), hint: t(locale, Key::EncryptHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["unlock","decrypt","password","pgp","asc"], &["отпереть","расшифровать","пароль"]), shortcut: None }),
+        (Command::LockPage, PaletteCommand { id: "lock_page".into(), title: t(locale, Key::CmdLockPage).into(), hint: t(locale, Key::CmdLockHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["lock","encrypt","password","pgp","secret","private","note","page"], &["запереть","зашифровать","шифровать","шифрование","пароль","секрет","приватно","заметка","страница"]), shortcut: None }),
+        (Command::UnlockPage, PaletteCommand { id: "unlock_page".into(), title: t(locale, Key::CmdUnlockPage).into(), hint: t(locale, Key::EncryptHint).into(), group: t(locale, Key::PaletteActions).into(), keywords: kw(&["unlock","decrypt","encrypt","password","pgp","asc","note","page"], &["отпереть","расшифровать","шифровать","пароль","заметка","страница"]), shortcut: None }),
+        (
+            Command::EncryptAllPages,
+            PaletteCommand {
+                id: "encrypt_all_pages".into(),
+                title: t(locale, Key::CmdEncryptAllPages).into(),
+                hint: t(locale, Key::CmdEncryptAllHint).into(),
+                group: t(locale, Key::PaletteActions).into(),
+                keywords: kw(
+                    &["encrypt", "vault", "all", "pages", "password", "pgp"],
+                    &["зашифровать", "всё", "хранилище", "страницы", "пароль"],
+                ),
+                shortcut: None,
+            },
+        ),
         (
             Command::SavePlanningView,
             PaletteCommand {
@@ -2047,6 +2082,64 @@ mod tests {
             .1;
         for keyword in ["export", "site", "wiki", "html", "web", "экспорт", "сайт", "вики", "публикация"] {
             assert!(ru.keywords.iter().any(|k| k == keyword), "RU keyword {keyword}");
+        }
+    }
+
+    #[test]
+    fn encrypt_commands_are_listed_and_searchable() {
+        for locale in [Locale::En, Locale::Ru] {
+            let all = commands(locale);
+            for id in [
+                "lock_page",
+                "unlock_page",
+                "encrypt_all_pages",
+                "export_encrypted",
+                "import_encrypted",
+            ] {
+                assert!(
+                    all.iter().any(|(_, entry)| entry.id == id),
+                    "{id} must be listed in {locale:?}"
+                );
+            }
+            let (_, all_pages) = all
+                .iter()
+                .find(|(_, entry)| entry.id == "encrypt_all_pages")
+                .unwrap();
+            assert!(all_pages.keywords.iter().any(|k| k == "encrypt"));
+            if locale == Locale::Ru {
+                assert!(all_pages.keywords.iter().any(|k| k == "зашифровать"));
+            }
+            assert!(!all_pages.title.is_empty());
+        }
+        let en = commands(Locale::En)
+            .into_iter()
+            .find(|(_, entry)| entry.id == "encrypt_all_pages")
+            .unwrap()
+            .1;
+        let ru = commands(Locale::Ru)
+            .into_iter()
+            .find(|(_, entry)| entry.id == "encrypt_all_pages")
+            .unwrap()
+            .1;
+        assert!(!en.title.is_empty());
+        assert!(!ru.title.is_empty());
+        assert_ne!(en.title, ru.title);
+
+        // The action must be discoverable by plain words like "encrypt",
+        // "password", "note", "page", and their Russian equivalents.
+        let ru_kw: Vec<String> = commands(Locale::Ru)
+            .into_iter()
+            .filter(|(_, entry)| {
+                matches!(
+                    entry.id.as_str(),
+                    "lock_page" | "unlock_page" | "encrypt_all_pages" | "export_encrypted"
+                        | "import_encrypted"
+                )
+            })
+            .flat_map(|(_, entry)| entry.keywords)
+            .collect();
+        for kw in ["encrypt", "password", "note", "page", "зашифровать", "шифровать", "пароль", "заметка"] {
+            assert!(ru_kw.iter().any(|k| k == kw), "RU keyword {kw} missing");
         }
     }
 }
