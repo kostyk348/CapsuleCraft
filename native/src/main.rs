@@ -3835,10 +3835,14 @@ impl NativeApp {
     /// → push. Conflicts abort the merge and keep local commits; a missing
     /// remote opens the modal instead of failing silently.
     fn git_sync_action(&mut self) {
+        self.git_sync_action_with_remote(None);
+    }
+
+    fn git_sync_action_with_remote(&mut self, remote: Option<String>) {
         if !self.save_selected() {
             return;
         }
-        match crate::git_sync::sync_vault(&self.vault.dir, None, None) {
+        match crate::git_sync::sync_vault(&self.vault.dir, remote.as_deref(), None) {
             Ok(outcome) => {
                 let msg = if outcome.message.is_empty() {
                     t(self.locale, Key::GitSyncDone).to_string()
@@ -6251,8 +6255,12 @@ impl NativeApp {
                 self.refresh_git_status(true);
             }
             modals::GitSyncModalAction::SyncNow => {
+                let url = self.git_modal.remote_input.trim().to_string();
                 self.show_git_modal = false;
-                self.git_sync_action();
+                // Use the URL typed in the modal even if "Save remote" was not
+                // clicked first: sync is a one-click action.
+                let remote = if url.is_empty() { None } else { Some(url) };
+                self.git_sync_action_with_remote(remote);
             }
             modals::GitSyncModalAction::None => {}
         }
