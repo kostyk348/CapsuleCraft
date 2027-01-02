@@ -694,6 +694,9 @@ struct NativeApp {
     cothink_mode: cothinker::CoThinkMode,
     cothink_focus: String,
     encrypt: modals::EncryptState,
+    /// Encrypted `.eml.asc` pages found on disk; refreshed on load, reload,
+    /// vault switch, lock and unlock so the sidebar can show and decrypt them.
+    locked_pages: Vec<vault::LockedPage>,
     /// `.eml.asc` picked for decryption, waiting for the passphrase modal.
     pending_decrypt_path: Option<PathBuf>,
     dragged_page: Option<usize>,
@@ -960,6 +963,7 @@ impl NativeApp {
         // what the user had on the previous run (by Message-ID, so vault
         // reorders don't break the pointer; a deleted page falls back to the
         // vault root).
+        let locked_pages = vault::scan_locked_pages(&vault.dir);
         let ui_state = UiState::load();
         let selected = launch
             .page
@@ -1047,6 +1051,7 @@ impl NativeApp {
             cothink_mode: cothinker::CoThinkMode::Critique,
             cothink_focus: String::new(),
             encrypt: modals::EncryptState::default(),
+            locked_pages,
             pending_decrypt_path: None,
             dragged_page: None,
             snapshot_job,
@@ -1692,6 +1697,12 @@ impl NativeApp {
             self.external_pending = false;
             self.reload();
         }
+    }
+
+    /// Re-scan encrypted `.eml.asc`/`.asc` pages of the vault. Called on
+    /// load, reload, vault switch, lock and unlock — not per frame.
+    fn refresh_locked_pages(&mut self) {
+        self.locked_pages = vault::scan_locked_pages(&self.vault.dir);
     }
 
     /// One vault mutation = one revision bump. Derived memos compare their
@@ -2955,6 +2966,7 @@ impl NativeApp {
             .map(|capsule| capsule.message_id.clone());
         self.vault.reload();
         self.bump_revision();
+        self.refresh_locked_pages();
         self.selected = selected_id
             .and_then(|id| self.capsule_index_by_id(&id))
             .or_else(|| self.vault.selected_root());
@@ -2970,6 +2982,7 @@ impl NativeApp {
         vault::set_active_vault_dir(&dir);
         self.vault = Vault::load(dir);
         self.bump_revision();
+        self.refresh_locked_pages();
         self.selected = self.vault.selected_root();
         self.collapsed.clear();
 
@@ -3432,6 +3445,7 @@ impl NativeApp {
                     self.dirty = false;
                     self.vault.reload();
                     self.bump_revision();
+                    self.refresh_locked_pages();
                     self.selected = self.vault.selected_root();
                     self.refresh_links();
                     let name = target
@@ -3522,6 +3536,7 @@ impl NativeApp {
             self.history = history::HistoryStore::default();
             self.vault.reload();
             self.bump_revision();
+            self.refresh_locked_pages();
             self.selected = self.vault.selected_root();
             self.snapshot = None;
             self.dirty = false;
@@ -5061,6 +5076,9 @@ pub(crate) struct ShellAction {
     /// C6: a sidebar row/menu interaction handled the primary click this
     /// frame — clicking anywhere else clears the multi-selection.
     pub(crate) row_click: bool,
+    /// Sidebar: click on a locked (`.eml.asc`) row — ask the passphrase for
+    /// this file path (absolute; may live in a vault subfolder).
+    pub(crate) unlock_path: Option<PathBuf>,
 }
 
 impl ShellAction {
@@ -5104,6 +5122,7 @@ impl ShellAction {
         self.save_view |= other.save_view;
         self.context_action = other.context_action.or(self.context_action.take());
         self.row_click |= other.row_click;
+        self.unlock_path = other.unlock_path.or_else(|| self.unlock_path.take());
     }
 }
 
@@ -5135,6 +5154,15 @@ impl NativeApp {
         }
         self.maybe_refresh_links(Instant::now());
         self.ensure_memos();
+
+        // Share the cached locked-page listing with the sidebar for this frame
+        // (the sidebar is drawn deep inside egui closures with only the vault).
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("locked-pages"),
+                self.locked_pages.clone(),
+            );
+        });
 
         // Apply persistent zoom factor
         ctx.set_zoom_factor(self.ui_state.zoom_factor);
@@ -5992,6 +6020,10 @@ impl NativeApp {
         // C6: page-tree context menu actions (right-click / Menu key).
         if let Some((page_action, row)) = shell.context_action.take() {
             self.handle_page_context_action(&ctx, page_action, row);
+        }
+        // Click on a locked page row: open the passphrase modal for it.
+        if let Some(path) = shell.unlock_path.take() {
+            self.begin_unlock_path(path);
         }
         if !modals_open && ctx.input(|i| i.pointer.primary_clicked()) && !shell.row_click {
             // Clicking elsewhere (main content, sidebar chrome, search field)
@@ -8992,6 +9024,68 @@ mod app_tests {
         app.finish_decrypt_asc(&asc_name, "pass-123");
         assert!(dir.join(&file_name).exists(), ".eml restored in vault");
         assert!(!sub_asc.exists(), "nested .asc removed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn locked_page_leaks_nothing_and_survives_restart() {
+        let (mut app, dir) = test_app();
+        app.locale = Locale::En;
+        // A keeper page so the vault is never empty after locking.
+        app.new_page(None);
+        let (file_name, message_id) = page_with_secret(&mut app, "TOPSECRET-LEAK");
+        app.finish_lock_page(&file_name, "pass-leak");
+        let asc_name = format!("{file_name}.asc");
+        let asc = dir.join(&asc_name);
+        assert!(asc.exists(), "encrypted file written");
+
+        // Search index, snippets and page list only carry plaintext capsules.
+        assert!(
+            app.search_index.rank("TOPSECRET-LEAK").is_empty(),
+            "locked plaintext must not be searchable"
+        );
+        assert!(!app.page_texts.iter().any(|t| t.contains("TOPSECRET-LEAK")));
+        assert!(!app.vault.capsules.iter().any(|c| c.message_id == message_id));
+        assert!(
+            app.locked_pages.iter().any(|p| p.file_name == asc_name),
+            "locked page listed for the sidebar"
+        );
+
+        // Markdown and site exports only iterate loaded capsules.
+        let md_out = dir.join("md-out");
+        export::export_vault_markdown(&app.vault.capsules, &md_out).unwrap();
+        for entry in std::fs::read_dir(&md_out).unwrap().flatten() {
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            assert!(!text.contains("TOPSECRET-LEAK"), "markdown export leaked plaintext");
+        }
+        let site = site_export::build_site(&app.vault.capsules, &site_export::SiteOptions::default());
+        for (name, bytes) in &site {
+            assert!(
+                !String::from_utf8_lossy(bytes).contains("TOPSECRET-LEAK"),
+                "site export {name} leaked plaintext"
+            );
+        }
+        // The raw file on disk is armored ciphertext.
+        let cipher = std::fs::read_to_string(&asc).unwrap();
+        assert!(!cipher.contains("TOPSECRET-LEAK"));
+
+        // Restart: a fresh app on the same vault sees the lock, not the page.
+        let mut restarted = NativeApp::new(cli::Launch {
+            vault: Some(dir.clone()),
+            view: Some(View::Page),
+            ..Default::default()
+        });
+        restarted.watcher = None;
+        assert!(restarted.vault.capsules.iter().all(|c| c.message_id != message_id));
+        assert!(restarted.locked_pages.iter().any(|p| p.file_name == asc_name));
+        assert!(!restarted.page_texts.iter().any(|t| t.contains("TOPSECRET-LEAK")));
+
+        // Unlock with the same passphrase restores the searchable page.
+        app.begin_unlock_path(asc.clone());
+        app.finish_decrypt_asc(&asc_name, "pass-leak");
+        assert!(app.locked_pages.is_empty(), "locked list refreshed after unlock");
+        assert!(app.page_texts.iter().any(|t| t.contains("TOPSECRET-LEAK")));
+        assert!(!app.search_index.rank("TOPSECRET-LEAK").is_empty());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

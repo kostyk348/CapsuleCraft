@@ -43,9 +43,13 @@ impl SyncPlan {
     }
 }
 
-/// True for vault pages; ignore everything else (notes, temp files).
+/// True for vault pages — plaintext `.eml` and encrypted `.eml.asc`/`.asc`
+/// (locked pages are files of the vault too, so a mirror must carry them
+/// instead of dropping them as "non-page"); everything else (notes, temp
+/// files) is ignored.
 pub fn is_eml(name: &str) -> bool {
-    name.to_ascii_lowercase().ends_with(".eml")
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".eml") || lower.ends_with(".asc")
 }
 
 /// Lists the `.eml` pages of a folder with mtime/size facts. A missing or
@@ -221,10 +225,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         std::fs::write(tmp.join("page.eml"), "x").unwrap();
+        std::fs::write(tmp.join("locked.eml.asc"), "-----BEGIN PGP MESSAGE-----").unwrap();
         std::fs::write(tmp.join("notes.txt"), "y").unwrap();
         let records = scan_dir(&tmp);
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].file, "page.eml");
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].file, "locked.eml.asc");
+        assert_eq!(records[1].file, "page.eml");
         assert!(scan_dir(&tmp.join("does-not-exist")).is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -95,11 +95,13 @@ impl VaultWatch {
     }
 }
 
-/// Only `.eml` files matter; editor temp files and `.DS_Store` do not.
+/// Page files matter: plaintext `.eml` and encrypted `.eml.asc`/`.asc`
+/// (locks and unlocks must refresh the tree even when done outside the app);
+/// editor temp files and `.DS_Store` do not.
 pub fn is_eml(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("eml"))
+        .map(|ext| ext.eq_ignore_ascii_case("eml") || ext.eq_ignore_ascii_case("asc"))
         .unwrap_or(false)
 }
 
@@ -111,6 +113,7 @@ mod tests {
     fn only_eml_files_count() {
         assert!(is_eml(Path::new("C:/vault/page.eml")));
         assert!(is_eml(Path::new("C:/vault/PAGE.EML")));
+        assert!(is_eml(Path::new("C:/vault/page.eml.asc")));
         assert!(!is_eml(Path::new("C:/vault/page.txt")));
         assert!(!is_eml(Path::new("C:/vault/.DS_Store")));
         assert!(!is_eml(Path::new("C:/vault/page")));

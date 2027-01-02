@@ -740,6 +740,19 @@ pub fn draw_sidebar(
                 }
             }
 
+            // Locked (encrypted) pages found on disk: they are not capsules
+            // and never enter the search index, so the sidebar shows them in
+            // their own section — click opens the passphrase modal.
+            if query.is_empty() {
+                let locked: Vec<crate::vault::LockedPage> = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<Vec<crate::vault::LockedPage>>(egui::Id::new("locked-pages")))
+                    .unwrap_or_default();
+                if !locked.is_empty() {
+                    draw_locked_pages_section(ui, &vault.dir, &locked, locale, &mut action);
+                }
+            }
+
             ui.ctx().data_mut(|data| {
                 data.remove_temp::<bool>(egui::Id::unique("sidebar-should-scroll"));
             });
@@ -847,6 +860,85 @@ pub fn draw_sidebar(
     });
 
     action
+}
+
+/// Encrypted `.eml.asc`/`.asc` rows: a click asks for the passphrase to
+/// decrypt the page back into the vault. `lock` badge marks the row as
+/// encrypted; hovering explains what a click does.
+fn draw_locked_pages_section(
+    ui: &mut egui::Ui,
+    vault_dir: &std::path::Path,
+    locked: &[crate::vault::LockedPage],
+    locale: Locale,
+    action: &mut ShellAction,
+) {
+    ui.add_space(10.0);
+    menu_header(
+        ui,
+        &format!("{} · {}", t(locale, Key::LockedPagesHeader), locked.len()),
+    );
+    for page in locked {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+        let response = ui.interact(
+            rect,
+            egui::Id::new(("locked-page-row", page.file_name.clone())),
+            Sense::click(),
+        );
+        if response.hovered() {
+            ui.painter().rect_filled(rect, theme::RADIUS, theme::wash());
+        }
+        let ink = if response.hovered() {
+            theme::ink()
+        } else {
+            theme::sidebar_ink()
+        };
+        icons::paint(
+            ui.painter(),
+            Rect::from_center_size(
+                pos2(rect.left() + 13.0, rect.center().y),
+                vec2(12.0, 12.0),
+            ),
+            Icon::Lock,
+            ink,
+        );
+        let badge = t(locale, Key::EncryptBadge);
+        let badge_font = FontId::new(7.5, theme::mono_bold());
+        let badge_galley = ui
+            .painter()
+            .layout_no_wrap(badge.to_string(), badge_font, theme::faint());
+        let badge_w = badge_galley.size().x;
+        ui.painter().galley(
+            pos2(rect.right() - 8.0 - badge_w, rect.center().y - badge_galley.size().y / 2.0),
+            badge_galley,
+            theme::faint(),
+        );
+        let label_x = rect.left() + 26.0;
+        let clip = Rect::from_min_max(
+            pos2(label_x, rect.top()),
+            pos2(rect.right() - 12.0 - badge_w, rect.bottom()),
+        );
+        let name = page
+            .file_name
+            .strip_suffix(".asc")
+            .unwrap_or(&page.file_name);
+        ui.painter().with_clip_rect(clip).text(
+            pos2(label_x, rect.center().y),
+            Align2::LEFT_CENTER,
+            name,
+            FontId::new(12.0, theme::medium()),
+            ink,
+        );
+        if response.clicked() {
+            action.unlock_path = Some(vault_dir.join(&page.file_name));
+        }
+        response
+            .on_hover_text(format!(
+                "{} — {}",
+                t(locale, Key::LockedUnlockHint),
+                page.file_name
+            ))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
 }
 
 /// B3: sidebar "Views" section — saved planning views (cached by the shell
@@ -1894,6 +1986,51 @@ mod tests {
         assert!(
             egui::Popup::is_any_open(&ctx),
             "Shift+F10 on the selected row must open its context menu"
+        );
+    }
+
+    /// Encrypted pages live on disk as `.eml.asc` and are not capsules; the
+    /// sidebar must still list them and a click must request the unlock path.
+    #[test]
+    fn locked_page_row_click_emits_unlock_path() {
+        let ctx = egui::Context::default();
+        let vault = Vault {
+            dir: std::path::PathBuf::from("/vault"),
+            capsules: Vec::new(),
+            load_errors: Vec::new(),
+        };
+        let tree = PageTree::build(&vault.capsules);
+        let id_index: HashMap<String, usize> = HashMap::new();
+        let locked = vec![crate::vault::LockedPage {
+            file_name: "notes/secret.eml.asc".into(),
+            size: 12,
+            modified: 0,
+        }];
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("locked-pages"), locked));
+        let mut multi = MultiSelect::default();
+        run_multi_frame(&ctx, &vault, &tree, &id_index, None, &mut multi, &[], vec![]);
+        run_multi_frame(&ctx, &vault, &tree, &id_index, None, &mut multi, &[], vec![]);
+        let row = ctx
+            .read_response(egui::Id::new((
+                "locked-page-row",
+                "notes/secret.eml.asc".to_string(),
+            )))
+            .expect("locked row rendered")
+            .rect;
+        let action = mod_click(
+            &ctx,
+            &vault,
+            &tree,
+            &id_index,
+            None,
+            &mut multi,
+            &[],
+            row.center(),
+            Default::default(),
+        );
+        assert_eq!(
+            action.unlock_path,
+            Some(std::path::PathBuf::from("/vault/notes/secret.eml.asc"))
         );
     }
 
